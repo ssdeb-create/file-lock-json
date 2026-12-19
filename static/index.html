@@ -7,7 +7,7 @@
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
   <title>Local File Studio — Converter, Compressor, Expander &amp; Merger</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261220-auth1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261220-auth2" />
 </head>
 <body>
   <header class="topbar">
@@ -31,8 +31,9 @@
           <span class="dot"></span> Zero-Retention Encrypted
         </span>
         <span id="accountBadge" class="account-pill">Guest Mode</span>
-        <button id="openAuthBtn" class="ghost-btn" type="button">Sign In</button>
+        <button id="openAuthBtn" class="ghost-btn" type="button">Sign In / Sign Up</button>
         <button id="jumpHistoryBtn" class="ghost-btn hidden" type="button">History (7d)</button>
+        <button id="openChangePwBtn" class="ghost-btn hidden" type="button">Change Password</button>
         <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign Out</button>
         <button id="infoBtn" class="ghost-btn" type="button">Privacy &amp; Hosting Info</button>
       </div>
@@ -40,29 +41,29 @@
   </header>
 
   <main class="container">
-    <!-- SIGN IN / CONTINUE AS GUEST GATE -->
+    <!-- SIGN IN / SIGN UP / CONTINUE AS GUEST GATE -->
     <section id="authGateCard" class="workspace-card auth-gate-card">
       <div class="auth-gate-head">
         <div>
-          <h2>Sign In or Continue as Guest</h2>
+          <h2>Sign In / Sign Up — or Continue as Guest</h2>
           <p class="subtitle-dark">
-            Sign in with a verified email to keep <strong>7-day task history</strong> &amp; <strong>1-day download retention</strong> for created files
+            Returning users can <strong>Sign In</strong> and 1st-time users can <strong>Sign Up</strong> with a verified email to keep <strong>7-day task history</strong> &amp; <strong>1-day download retention</strong> for created files
             (uploaded files are <strong>never</strong> stored). Or continue as Guest for instant tab-close wipe.
           </p>
-        </div>
-        <div class="auth-mode-switch" role="tablist" aria-label="Account Mode">
-          <button id="authTabSignIn" type="button" class="auth-tab-btn active" role="tab" aria-selected="true">Sign In</button>
-          <button id="authTabRegister" type="button" class="auth-tab-btn" role="tab" aria-selected="false">Create Account &amp; Verify</button>
         </div>
       </div>
 
       <div id="authNoticeBox" class="alert-success hidden" role="status"></div>
       <div id="authErrorBox" class="alert-error hidden" role="alert"></div>
 
-      <!-- SIGN IN VIEW (2 data entry boxes + Forgot Password) -->
-      <div id="authLoginView" class="auth-panel">
-        <form id="loginForm" class="auth-form" novalidate>
-          <div class="auth-fields-grid">
+      <div class="auth-dual-grid">
+        <!-- SIGN IN VIEW (2 data entry boxes + Forgot Password) -->
+        <div id="authLoginView" class="auth-panel auth-col-card">
+          <div class="auth-col-head">
+            <h3>Sign In</h3>
+            <span class="auth-col-badge">Returning Users</span>
+          </div>
+          <form id="loginForm" class="auth-form" novalidate>
             <div class="opt-field">
               <label for="loginEmailInput">Email ID (User ID)</label>
               <input id="loginEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
@@ -74,32 +75,34 @@
                 <button id="loginPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
               </div>
             </div>
-          </div>
-          <div class="auth-actions-row">
-            <button id="loginSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign In</button>
-            <button id="forgotPwToggleBtn" type="button" class="text-btn">Forgot Password?</button>
-          </div>
-        </form>
+            <div class="auth-actions-row">
+              <button id="loginSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign In</button>
+              <button id="forgotPwToggleBtn" type="button" class="text-btn">Forgot Password?</button>
+            </div>
+          </form>
 
-        <div id="forgotPwBox" class="sub-auth-box hidden">
-          <div class="sub-auth-head">
-            <strong>Forgot Password</strong>
-            <button id="forgotPwCancelBtn" type="button" class="text-btn">Back to Sign In</button>
-          </div>
-          <p class="helper-note mt-0">Enter your verified Email ID and we will send your password to your email.</p>
-          <div class="inline-action-row">
-            <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
-            <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send Password to Mail</button>
+          <div id="forgotPwBox" class="sub-auth-box hidden">
+            <div class="sub-auth-head">
+              <strong>Forgot Password</strong>
+              <button id="forgotPwCancelBtn" type="button" class="text-btn">Close</button>
+            </div>
+            <p class="helper-note mt-0">Enter your verified Email ID and we will send your password from our no-reply mailer.</p>
+            <div class="inline-action-row">
+              <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
+              <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send Password to Mail</button>
+            </div>
           </div>
         </div>
-      </div>
 
-      <!-- REGISTER & VERIFY EMAIL VIEW -->
-      <div id="authRegisterView" class="auth-panel hidden">
-        <form id="registerForm" class="auth-form" novalidate>
-          <div class="auth-fields-grid">
+        <!-- SIGN UP VIEW (1st-Time Users) -->
+        <div id="authRegisterView" class="auth-panel auth-col-card">
+          <div class="auth-col-head">
+            <h3>Sign Up</h3>
+            <span class="auth-col-badge new-user">1st-Time Users</span>
+          </div>
+          <form id="registerForm" class="auth-form" novalidate>
             <div class="opt-field">
-              <label for="regEmailInput">Email ID (Will be verified)</label>
+              <label for="regEmailInput">Email ID (Verified via no-reply mail)</label>
               <input id="regEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
             </div>
             <div class="opt-field">
@@ -113,21 +116,21 @@
               <label for="regConfirmInput">Confirm Password</label>
               <input id="regConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
             </div>
-          </div>
 
-          <ul id="pwRulesList" class="pw-rules">
-            <li id="ruleLen">At least 16 characters</li>
-            <li id="ruleUpper">Uppercase letter (A-Z)</li>
-            <li id="ruleLower">Lowercase letter (a-z)</li>
-            <li id="ruleDigit">Number / digit (0-9)</li>
-            <li id="ruleSpecial">Special character (!@#$%...)</li>
-          </ul>
+            <ul id="pwRulesList" class="pw-rules">
+              <li id="ruleLen">16+ chars</li>
+              <li id="ruleUpper">Uppercase (A-Z)</li>
+              <li id="ruleLower">Lowercase (a-z)</li>
+              <li id="ruleDigit">Digit (0-9)</li>
+              <li id="ruleSpecial">Special (!@#...)</li>
+            </ul>
 
-          <div class="auth-actions-row">
-            <button id="regSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Create Account &amp; Send Verification Mail</button>
-            <button id="showVerifyBtn" type="button" class="text-btn">Already have a verification code?</button>
-          </div>
-        </form>
+            <div class="auth-actions-row">
+              <button id="regSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign Up &amp; Send Verification Mail</button>
+              <button id="showVerifyBtn" type="button" class="text-btn">Have a code?</button>
+            </div>
+          </form>
+        </div>
       </div>
 
       <!-- EMAIL VERIFICATION CODE BOX -->
@@ -136,7 +139,7 @@
           <strong>Verify Your Email ID</strong>
           <button id="hideVerifyBtn" type="button" class="text-btn">Close</button>
         </div>
-        <p class="helper-note mt-0">Enter the 6-digit verification code sent to your email (or click the verification link in your inbox).</p>
+        <p class="helper-note mt-0">Enter the 6-digit verification code sent from our no-reply email (or click the verification link in your inbox).</p>
         <div class="auth-fields-grid mt-12">
           <div class="opt-field">
             <label for="verifyEmailInput">Email ID</label>
@@ -553,6 +556,45 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261220-auth1"></script>
+  <dialog id="changePwDialog" class="info-dialog">
+    <div class="dialog-head">
+      <h3>Change Password</h3>
+      <button id="closeChangePwBtn" class="text-btn" type="button">Close</button>
+    </div>
+    <div class="dialog-body">
+      <div id="changePwNoticeBox" class="alert-success hidden" role="status"></div>
+      <div id="changePwErrorBox" class="alert-error hidden" role="alert"></div>
+      <form id="changePwForm" class="auth-form" novalidate>
+        <div class="opt-field">
+          <label for="curPwInput">Current Password</label>
+          <div class="pw-input-wrap">
+            <input id="curPwInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter current password" required />
+            <button id="curPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <div class="opt-field">
+          <label for="newPwInput">New Password (16+ characters)</label>
+          <div class="pw-input-wrap">
+            <input id="newPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="At least 16 chars (Aa1!)" required />
+            <button id="newPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <div class="opt-field">
+          <label for="confirmNewPwInput">Confirm New Password</label>
+          <input id="confirmNewPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter new password" required />
+        </div>
+        <ul id="cpwRulesList" class="pw-rules">
+          <li id="cpwRuleLen">16+ chars</li>
+          <li id="cpwRuleUpper">Uppercase (A-Z)</li>
+          <li id="cpwRuleLower">Lowercase (a-z)</li>
+          <li id="cpwRuleDigit">Digit (0-9)</li>
+          <li id="cpwRuleSpecial">Special (!@#...)</li>
+        </ul>
+        <button id="changePwSubmitBtn" type="submit" class="primary-btn">Update Password &amp; Send No-Reply Mail</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=20261220-auth2"></script>
 </body>
 </html>

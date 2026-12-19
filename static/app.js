@@ -21,15 +21,12 @@
   const accountBadge = document.getElementById("accountBadge");
   const openAuthBtn = document.getElementById("openAuthBtn");
   const jumpHistoryBtn = document.getElementById("jumpHistoryBtn");
+  const openChangePwBtn = document.getElementById("openChangePwBtn");
   const logoutBtn = document.getElementById("logoutBtn");
 
   const authGateCard = document.getElementById("authGateCard");
-  const authTabSignIn = document.getElementById("authTabSignIn");
-  const authTabRegister = document.getElementById("authTabRegister");
   const authNoticeBox = document.getElementById("authNoticeBox");
   const authErrorBox = document.getElementById("authErrorBox");
-  const authLoginView = document.getElementById("authLoginView");
-  const authRegisterView = document.getElementById("authRegisterView");
 
   const loginForm = document.getElementById("loginForm");
   const loginEmailInput = document.getElementById("loginEmailInput");
@@ -49,11 +46,32 @@
   const regConfirmInput = document.getElementById("regConfirmInput");
   const regSubmitBtn = document.getElementById("regSubmitBtn");
   const showVerifyBtn = document.getElementById("showVerifyBtn");
-  const ruleLen = document.getElementById("ruleLen");
-  const ruleUpper = document.getElementById("ruleUpper");
-  const ruleLower = document.getElementById("ruleLower");
-  const ruleDigit = document.getElementById("ruleDigit");
-  const ruleSpecial = document.getElementById("ruleSpecial");
+  const regRules = {
+    len: document.getElementById("ruleLen"),
+    upper: document.getElementById("ruleUpper"),
+    lower: document.getElementById("ruleLower"),
+    digit: document.getElementById("ruleDigit"),
+    special: document.getElementById("ruleSpecial"),
+  };
+
+  const changePwDialog = document.getElementById("changePwDialog");
+  const closeChangePwBtn = document.getElementById("closeChangePwBtn");
+  const changePwNoticeBox = document.getElementById("changePwNoticeBox");
+  const changePwErrorBox = document.getElementById("changePwErrorBox");
+  const changePwForm = document.getElementById("changePwForm");
+  const curPwInput = document.getElementById("curPwInput");
+  const curPwToggle = document.getElementById("curPwToggle");
+  const newPwInput = document.getElementById("newPwInput");
+  const newPwToggle = document.getElementById("newPwToggle");
+  const confirmNewPwInput = document.getElementById("confirmNewPwInput");
+  const changePwSubmitBtn = document.getElementById("changePwSubmitBtn");
+  const cpwRules = {
+    len: document.getElementById("cpwRuleLen"),
+    upper: document.getElementById("cpwRuleUpper"),
+    lower: document.getElementById("cpwRuleLower"),
+    digit: document.getElementById("cpwRuleDigit"),
+    special: document.getElementById("cpwRuleSpecial"),
+  };
 
   const verifyEmailBox = document.getElementById("verifyEmailBox");
   const hideVerifyBtn = document.getElementById("hideVerifyBtn");
@@ -198,15 +216,12 @@
     authNoticeBox.classList.add("hidden");
   }
 
-  function switchAuthMode(tab) {
-    clearAuthAlerts();
-    const isLogin = tab === "login";
-    authTabSignIn.classList.toggle("active", isLogin);
-    authTabSignIn.setAttribute("aria-selected", isLogin ? "true" : "false");
-    authTabRegister.classList.toggle("active", !isLogin);
-    authTabRegister.setAttribute("aria-selected", !isLogin ? "true" : "false");
-    authLoginView.classList.toggle("hidden", !isLogin);
-    authRegisterView.classList.toggle("hidden", isLogin);
+  function switchAuthMode(target) {
+    if (target === "register" && regEmailInput) {
+      regEmailInput.focus();
+    } else if (target === "login" && loginEmailInput) {
+      loginEmailInput.focus();
+    }
   }
 
   function openVerifyBox(prefillEmail = "") {
@@ -214,19 +229,27 @@
     verifyEmailBox.classList.remove("hidden");
   }
 
-  function updatePasswordChecklist() {
-    const pw = regPasswordInput.value || "";
-    const lenOk = pw.length >= 16;
-    const upperOk = /[A-Z]/.test(pw) || Array.from(pw).some((c) => c.toUpperCase() !== c.toLowerCase() && c === c.toUpperCase());
-    const lowerOk = /[a-z]/.test(pw) || Array.from(pw).some((c) => c.toUpperCase() !== c.toLowerCase() && c === c.toLowerCase());
-    const digitOk = /\d/.test(pw);
-    const specialOk = Array.from(pw).some((c) => !/[A-Za-z0-9\s]/.test(c));
-    ruleLen.classList.toggle("ok", lenOk);
-    ruleUpper.classList.toggle("ok", upperOk);
-    ruleLower.classList.toggle("ok", lowerOk);
-    ruleDigit.classList.toggle("ok", digitOk);
-    ruleSpecial.classList.toggle("ok", specialOk);
+  function checkPasswordChecklist(pw, ruleNodes) {
+    const val = pw || "";
+    const lenOk = val.length >= 16;
+    const upperOk = /[A-Z]/.test(val) || Array.from(val).some((c) => c.toUpperCase() !== c.toLowerCase() && c === c.toUpperCase());
+    const lowerOk = /[a-z]/.test(val) || Array.from(val).some((c) => c.toUpperCase() !== c.toLowerCase() && c === c.toLowerCase());
+    const digitOk = /\d/.test(val);
+    const specialOk = Array.from(val).some((c) => !/[A-Za-z0-9\s]/.test(c));
+    ruleNodes.len.classList.toggle("ok", lenOk);
+    ruleNodes.upper.classList.toggle("ok", upperOk);
+    ruleNodes.lower.classList.toggle("ok", lowerOk);
+    ruleNodes.digit.classList.toggle("ok", digitOk);
+    ruleNodes.special.classList.toggle("ok", specialOk);
     return lenOk && upperOk && lowerOk && digitOk && specialOk;
+  }
+
+  function bindPwToggle(btn, input) {
+    btn.addEventListener("click", () => {
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      btn.textContent = show ? "Hide" : "Show";
+    });
   }
 
   function applyAuthUI(user) {
@@ -238,6 +261,7 @@
       accountBadge.classList.add("signed-in");
       openAuthBtn.classList.add("hidden");
       jumpHistoryBtn.classList.remove("hidden");
+      openChangePwBtn.classList.remove("hidden");
       logoutBtn.classList.remove("hidden");
       historyCard.classList.remove("hidden");
       wipeNowBtn.textContent = "Clear View";
@@ -248,6 +272,7 @@
       accountBadge.classList.remove("signed-in");
       openAuthBtn.classList.remove("hidden");
       jumpHistoryBtn.classList.add("hidden");
+      openChangePwBtn.classList.add("hidden");
       logoutBtn.classList.add("hidden");
       historyCard.classList.add("hidden");
       historyList.replaceChildren();
@@ -1304,22 +1329,74 @@
     resultsCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
-  authTabSignIn.addEventListener("click", () => switchAuthMode("login"));
-  authTabRegister.addEventListener("click", () => switchAuthMode("register"));
+  bindPwToggle(loginPwToggle, loginPasswordInput);
+  bindPwToggle(regPwToggle, regPasswordInput);
+  bindPwToggle(curPwToggle, curPwInput);
+  bindPwToggle(newPwToggle, newPwInput);
 
-  loginPwToggle.addEventListener("click", () => {
-    const show = loginPasswordInput.type === "password";
-    loginPasswordInput.type = show ? "text" : "password";
-    loginPwToggle.textContent = show ? "Hide" : "Show";
+  regPasswordInput.addEventListener("input", () => checkPasswordChecklist(regPasswordInput.value, regRules));
+  newPwInput.addEventListener("input", () => checkPasswordChecklist(newPwInput.value, cpwRules));
+
+  openChangePwBtn.addEventListener("click", () => {
+    changePwErrorBox.classList.add("hidden");
+    changePwNoticeBox.classList.add("hidden");
+    curPwInput.value = "";
+    newPwInput.value = "";
+    confirmNewPwInput.value = "";
+    checkPasswordChecklist("", cpwRules);
+    changePwDialog.showModal();
   });
 
-  regPwToggle.addEventListener("click", () => {
-    const show = regPasswordInput.type === "password";
-    regPasswordInput.type = show ? "text" : "password";
-    regPwToggle.textContent = show ? "Hide" : "Show";
-  });
+  closeChangePwBtn.addEventListener("click", () => changePwDialog.close());
 
-  regPasswordInput.addEventListener("input", updatePasswordChecklist);
+  changePwForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    changePwErrorBox.classList.add("hidden");
+    changePwNoticeBox.classList.add("hidden");
+    const curPw = curPwInput.value;
+    const newPw = newPwInput.value;
+    const confPw = confirmNewPwInput.value;
+    if (!curPw) {
+      changePwErrorBox.textContent = "Please enter your current password.";
+      changePwErrorBox.classList.remove("hidden");
+      return;
+    }
+    if (!checkPasswordChecklist(newPw, cpwRules)) {
+      changePwErrorBox.textContent = "New password must be 16+ characters with uppercase, lowercase, digit, and special character.";
+      changePwErrorBox.classList.remove("hidden");
+      return;
+    }
+    if (newPw !== confPw) {
+      changePwErrorBox.textContent = "New password and confirmation do not match.";
+      changePwErrorBox.classList.remove("hidden");
+      return;
+    }
+    changePwSubmitBtn.disabled = true;
+    changePwSubmitBtn.textContent = "Updating...";
+    try {
+      const { res, data } = await apiJson("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({ current_password: curPw, new_password: newPw }),
+      });
+      if (!res.ok) {
+        changePwErrorBox.textContent = data.error || "Could not change password.";
+        changePwErrorBox.classList.remove("hidden");
+        return;
+      }
+      curPwInput.value = "";
+      newPwInput.value = "";
+      confirmNewPwInput.value = "";
+      checkPasswordChecklist("", cpwRules);
+      changePwNoticeBox.textContent = data.message || "Password updated successfully.";
+      changePwNoticeBox.classList.remove("hidden");
+    } catch {
+      changePwErrorBox.textContent = "Network error while changing password.";
+      changePwErrorBox.classList.remove("hidden");
+    } finally {
+      changePwSubmitBtn.disabled = false;
+      changePwSubmitBtn.textContent = "Update Password & Send No-Reply Mail";
+    }
+  });
 
   forgotPwToggleBtn.addEventListener("click", () => {
     clearAuthAlerts();
@@ -1448,7 +1525,7 @@
       showAuthError("Please enter a valid Email ID.");
       return;
     }
-    if (!updatePasswordChecklist()) {
+    if (!checkPasswordChecklist(password, regRules)) {
       showAuthError("Password must be 16+ characters with uppercase, lowercase, digit, and special character.");
       return;
     }
@@ -1469,14 +1546,14 @@
       }
       regPasswordInput.value = "";
       regConfirmInput.value = "";
-      updatePasswordChecklist();
+      checkPasswordChecklist("", regRules);
       openVerifyBox(data.email || email);
       showAuthNotice(data.message || "Verification email sent. Check your inbox for the 6-digit code or link.");
     } catch {
       showAuthError("Network error while creating account.");
     } finally {
       regSubmitBtn.disabled = false;
-      regSubmitBtn.textContent = "Create Account & Send Verification Mail";
+      regSubmitBtn.textContent = "Sign Up & Send Verification Mail";
     }
   });
 

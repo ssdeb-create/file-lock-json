@@ -3023,12 +3023,13 @@ async def api_auth_verify(request):
     try:
         body = await request.json()
         token = str(body.get("token", "")).strip()
+        base_url = _get_base_url(request)
         if token:
-            user, raw_session = await run_in_threadpool(AUTH_SERVICE.verify_email_token, token)
+            user, raw_session = await run_in_threadpool(AUTH_SERVICE.verify_email_token, token, base_url)
         else:
             email = str(body.get("email", ""))
             code = str(body.get("code", ""))
-            user, raw_session = await run_in_threadpool(AUTH_SERVICE.verify_email_code, email, code)
+            user, raw_session = await run_in_threadpool(AUTH_SERVICE.verify_email_code, email, code, base_url)
         resp = JSONResponse({"authenticated": True, "user": user, "message": "Email verified! You are now signed in."})
         _set_auth_cookie(resp, raw_session, request)
         return resp
@@ -3080,6 +3081,36 @@ async def api_auth_forgot_password(request):
         return JSONResponse({"error": str(exc)}, status_code=503)
     except Exception as exc:
         return JSONResponse({"error": f"Password recovery failed: {exc}"}, status_code=400)
+
+
+async def api_auth_change_password(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required to change password."}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "auth_change_pw", 10, 600.0):
+        return JSONResponse({"error": "Too many password change attempts. Please wait."}, status_code=429)
+    try:
+        body = await request.json()
+        current_password = str(body.get("current_password", ""))
+        new_password = str(body.get("new_password", ""))
+        updated_user, raw_session, email_notified = await run_in_threadpool(
+            AUTH_SERVICE.change_password,
+            user["id"],
+            current_password,
+            new_password,
+            _get_base_url(request),
+        )
+        msg = "Password updated successfully."
+        if email_notified:
+            msg += f" A no-reply confirmation email was sent to {updated_user['email']}."
+        resp = JSONResponse({"ok": True, "user": updated_user, "email_notified": email_notified, "message": msg})
+        _set_auth_cookie(resp, raw_session, request)
+        return resp
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Password change failed: {exc}"}, status_code=400)
 
 
 async def api_auth_logout(request):
@@ -3528,6 +3559,7 @@ routes = [
     Route("/api/auth/verify", api_auth_verify, methods=["POST"]),
     Route("/api/auth/login", api_auth_login, methods=["POST"]),
     Route("/api/auth/forgot-password", api_auth_forgot_password, methods=["POST"]),
+    Route("/api/auth/change-password", api_auth_change_password, methods=["POST"]),
     Route("/api/auth/logout", api_auth_logout, methods=["POST"]),
     Route("/api/history", api_history_list, methods=["GET"]),
     Route("/api/history/files/{file_id}", api_history_download_file, methods=["GET"]),

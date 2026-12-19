@@ -1092,3 +1092,49 @@ body {
 .del-small-btn:hover {
   background: #fee2e2;
 }
+
+.auth-dual-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.auth-col-card {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.auth-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.auth-col-head h3 {
+  margin: 0;
+  font-size: 1.04rem;
+}
+
+.auth-col-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--surface-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.auth-col-badge.new-user {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: #bfdbfe;
+}
+
+@media (max-width: 780px) {
+  .auth-dual-grid {
+    grid-template-columns: 1fr;
+  }
+}

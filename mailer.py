@@ -83,15 +83,37 @@ class EmailService:
         else:
             raise EmailConfigError(f"Unsupported LFC_EMAIL_PROVIDER: '{provider}'.")
 
+    def _no_reply_address(self) -> str:
+        custom = os.environ.get("LFC_NO_REPLY_EMAIL", "").strip()
+        if custom:
+            return custom
+        sender = os.environ.get("LFC_EMAIL_FROM", "").strip()
+        if sender and ("no-reply" in sender.lower() or "noreply" in sender.lower()):
+            return sender
+        return "no-reply@file-lock-json.onrender.com"
+
+    @staticmethod
+    def _no_reply_footer_text() -> str:
+        return "\n\n---\nThis is an automated no-reply email from Local File Studio. Please do not reply to this address."
+
+    @staticmethod
+    def _no_reply_footer_html() -> str:
+        return (
+            "<hr style=\"border:none;border-top:1px solid #e2e8f0;margin:18px 0 12px;\"/>"
+            "<p style=\"margin:0;font-size:12px;color:#64748b;\">"
+            "<strong>No-Reply Automated Message:</strong> Please do not reply directly to this email.</p>"
+        )
+
     def send_verification_email(self, to_email: str, code: str, verify_url: str) -> None:
-        subject = "Verify your Local File Studio email address"
+        subject = "[No-Reply] Verify your Local File Studio sign-up email"
         text_body = (
             "Welcome to Local File Studio!\n\n"
-            f"Your 6-digit email verification code is: {code}\n"
+            f"Your 6-digit sign-up email verification code is: {code}\n"
             "This code expires in 15 minutes.\n\n"
-            "Or click the link below to verify your email:\n"
+            "Or click the link below to complete your sign-up:\n"
             f"{verify_url}\n\n"
-            "If you did not create this account, you can safely ignore this email."
+            "If you did not sign up for this account, you can safely ignore this email."
+            + self._no_reply_footer_text()
         )
         safe_email = html.escape(to_email)
         safe_code = html.escape(code)
@@ -99,7 +121,7 @@ class EmailService:
         html_body = (
             "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
             "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
-            "<h2 style=\"margin:0 0 12px;\">Verify your Email Address</h2>"
+            "<h2 style=\"margin:0 0 12px;\">Verify your Email to Complete Sign Up</h2>"
             f"<p style=\"margin:0 0 14px;color:#334155;\">Confirm ownership of <strong>{safe_email}</strong> "
             "to unlock 7-day task history and 1-day output downloads.</p>"
             "<div style=\"background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:16px;"
@@ -112,18 +134,78 @@ class EmailService:
             f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2563eb;color:#ffffff;"
             "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Verify Email Address</a></p>"
             "<p style=\"margin:0;font-size:12px;color:#64748b;\">Expires in 15 minutes. If you did not request this, ignore this email.</p>"
-            "</div>"
+            + self._no_reply_footer_html()
+            + "</div>"
+        )
+        self.send_email(to_email, subject, text_body, html_body)
+
+    def send_signup_confirmation_email(self, to_email: str, app_url: str) -> None:
+        subject = "[No-Reply] Welcome to Local File Studio — Sign Up Confirmed"
+        text_body = (
+            f"Hello {to_email},\n\n"
+            "Your Local File Studio account sign-up is verified and active.\n"
+            "As a signed-in user:\n"
+            "- Your uploaded files are NEVER stored and are shredded immediately.\n"
+            "- Created/modified output files are retained securely for 1 day (24 hours).\n"
+            "- Your task history (job title & filenames) is kept for 7 days.\n\n"
+            f"Open Local File Studio: {app_url}"
+            + self._no_reply_footer_text()
+        )
+        safe_email = html.escape(to_email)
+        safe_url = html.escape(app_url, quote=True)
+        html_body = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+            "<h2 style=\"margin:0 0 12px;\">Sign Up Confirmed</h2>"
+            f"<p style=\"margin:0 0 12px;color:#334155;\">Welcome <strong>{safe_email}</strong>! Your account is now verified and active.</p>"
+            "<ul style=\"margin:0 0 16px;padding-left:18px;color:#334155;\">"
+            "<li>Uploaded files are <strong>never</strong> stored and are shredded immediately.</li>"
+            "<li>Created or modified outputs are encrypted and retained for <strong>1 day (24 hours)</strong>.</li>"
+            "<li>Task history (job title &amp; filenames) is kept for <strong>7 days</strong>.</li>"
+            "</ul>"
+            "<p style=\"margin:0 0 16px;\">"
+            f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2563eb;color:#ffffff;"
+            "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Open Local File Studio</a></p>"
+            + self._no_reply_footer_html()
+            + "</div>"
+        )
+        self.send_email(to_email, subject, text_body, html_body)
+
+    def send_password_changed_email(self, to_email: str, login_url: str) -> None:
+        subject = "[No-Reply] Your Local File Studio password was changed"
+        text_body = (
+            f"Hello {to_email},\n\n"
+            "This is a confirmation that the password for your Local File Studio account was just changed.\n\n"
+            "If you made this change, no further action is needed.\n"
+            f"If you did not authorize this change, use Forgot Password at {login_url} to recover access immediately."
+            + self._no_reply_footer_text()
+        )
+        safe_email = html.escape(to_email)
+        safe_url = html.escape(login_url, quote=True)
+        html_body = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+            "<h2 style=\"margin:0 0 12px;\">Password Changed Successfully</h2>"
+            f"<p style=\"margin:0 0 12px;color:#334155;\">The password for <strong>{safe_email}</strong> was just updated.</p>"
+            "<p style=\"margin:0 0 16px;color:#334155;\">If you made this change, no further action is required. "
+            "If this was not you, recover your account right away from the Sign In screen.</p>"
+            "<p style=\"margin:0 0 16px;\">"
+            f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2563eb;color:#ffffff;"
+            "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Open Local File Studio</a></p>"
+            + self._no_reply_footer_html()
+            + "</div>"
         )
         self.send_email(to_email, subject, text_body, html_body)
 
     def send_password_recovery_email(self, to_email: str, recovered_password: str, login_url: str) -> None:
-        subject = "Your Local File Studio account password"
+        subject = "[No-Reply] Your Local File Studio account password"
         text_body = (
             f"Hello {to_email},\n\n"
             "You requested password recovery for your Local File Studio account.\n\n"
             f"Your password is:\n{recovered_password}\n\n"
             f"Sign in here: {login_url}\n\n"
             "Security tip: Delete this email after signing in and never share your password."
+            + self._no_reply_footer_text()
         )
         safe_email = html.escape(to_email)
         safe_pw = html.escape(recovered_password)
@@ -140,7 +222,8 @@ class EmailService:
             f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2563eb;color:#ffffff;"
             "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Return to Sign In</a></p>"
             "<p style=\"margin:0;font-size:12px;color:#64748b;\">For your security, please delete this email once you have signed back in.</p>"
-            "</div>"
+            + self._no_reply_footer_html()
+            + "</div>"
         )
         self.send_email(to_email, subject, text_body, html_body)
 
@@ -178,6 +261,9 @@ class EmailService:
             "subject": subject,
             "body": text_body,
             "html": html_body,
+            "from_name": "Local File Studio (No-Reply)",
+            "reply_to": self._no_reply_address(),
+            "no_reply": True,
         }
         if token:
             payload["token"] = token
@@ -194,9 +280,11 @@ class EmailService:
             {
                 "from": sender,
                 "to": [to_email],
+                "reply_to": self._no_reply_address(),
                 "subject": subject,
                 "text": text_body,
                 "html": html_body,
+                "headers": {"Auto-Submitted": "auto-generated"},
             },
             headers={"Authorization": f"Bearer {api_key}"},
         )
@@ -204,15 +292,17 @@ class EmailService:
     def _send_via_brevo(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
         api_key = os.environ.get("LFC_BREVO_API_KEY", "").strip()
         sender_email = os.environ.get("LFC_EMAIL_FROM", "").strip()
-        sender_name = os.environ.get("LFC_EMAIL_FROM_NAME", "Local File Studio").strip()
+        sender_name = os.environ.get("LFC_EMAIL_FROM_NAME", "Local File Studio (No-Reply)").strip()
         self._post_json(
             "https://api.brevo.com/v3/smtp/email",
             {
                 "sender": {"name": sender_name, "email": sender_email},
+                "replyTo": {"name": "No-Reply", "email": self._no_reply_address()},
                 "to": [{"email": to_email}],
                 "subject": subject,
                 "textContent": text_body,
                 "htmlContent": html_body,
+                "headers": {"Auto-Submitted": "auto-generated"},
             },
             headers={"api-key": api_key},
         )
@@ -227,8 +317,10 @@ class EmailService:
 
         msg = EmailMessage()
         msg["Subject"] = subject
-        msg["From"] = sender
+        msg["From"] = f"Local File Studio (No-Reply) <{sender}>" if "<" not in sender else sender
         msg["To"] = to_email
+        msg["Reply-To"] = self._no_reply_address()
+        msg["Auto-Submitted"] = "auto-generated"
         msg.set_content(text_body)
         msg.add_alternative(html_body, subtype="html")
 

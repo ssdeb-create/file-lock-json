@@ -316,7 +316,7 @@ class AuthRetentionService:
         )
         return raw_token
 
-    def verify_email_code(self, raw_email: str, raw_code: str) -> tuple[dict[str, Any], str]:
+    def verify_email_code(self, raw_email: str, raw_code: str, base_url: str = "") -> tuple[dict[str, Any], str]:
         self._require_ready()
         email = normalize_email(raw_email)
         code = re.sub(r"\s+", "", raw_code or "")
@@ -359,9 +359,14 @@ class AuthRetentionService:
         user = self.db.fetchone("SELECT id, email, is_verified, created_at FROM users WHERE id = ?", (rec["user_id"],))
         assert user is not None
         session_token = self._issue_auth_session(user["id"])
+        if self.email_service.is_configured():
+            try:
+                self.email_service.send_signup_confirmation_email(user["email"], base_url or "/")
+            except Exception:
+                pass
         return self._public_user(user), session_token
 
-    def verify_email_token(self, token: str) -> tuple[dict[str, Any], str]:
+    def verify_email_token(self, token: str, base_url: str = "") -> tuple[dict[str, Any], str]:
         self._require_ready()
         cleaned = (token or "").strip()
         if not cleaned or len(cleaned) < 20:
@@ -389,6 +394,11 @@ class AuthRetentionService:
         user = self.db.fetchone("SELECT id, email, is_verified, created_at FROM users WHERE id = ?", (rec["user_id"],))
         assert user is not None
         session_token = self._issue_auth_session(user["id"])
+        if self.email_service.is_configured():
+            try:
+                self.email_service.send_signup_confirmation_email(user["email"], base_url or "/")
+            except Exception:
+                pass
         return self._public_user(user), session_token
 
     def authenticate_login(self, raw_email: str, password: str) -> tuple[dict[str, Any], str]:
@@ -466,6 +476,47 @@ class AuthRetentionService:
             "ok": True,
             "message": f"Your password has been sent to {user['email']}.",
         }
+
+    def change_password(
+        self,
+        user_id: str,
+        current_password: str,
+        new_password: str,
+        base_url: str = "",
+    ) -> tuple[dict[str, Any], str, bool]:
+        self._require_ready()
+        if not current_password:
+            raise AuthError("Please enter your current password.", status_code=400, code="missing_password")
+        user = self.db.fetchone(
+            "SELECT id, email, password_hash, is_verified, created_at FROM users WHERE id = ?",
+            (user_id,),
+        )
+        if not user or not bool(user["is_verified"]):
+            raise AuthError("Signed-in verified account not found.", status_code=401, code="unauthorized")
+        if not verify_password_hash(current_password, user["password_hash"]):
+            raise AuthError("Current password is incorrect.", status_code=401, code="invalid_credentials")
+        validate_password_policy(new_password)
+        if new_password == current_password:
+            raise AuthError("New password must be different from your current password.", status_code=400, code="same_password")
+
+        now = time.time()
+        new_hash = hash_password(new_password)
+        new_enc = self._encrypt_password(user["id"], user["email"], new_password)
+        self.db.execute(
+            "UPDATE users SET password_hash = ?, password_enc = ?, updated_at = ? WHERE id = ?",
+            (new_hash, self.db.to_blob(new_enc), now, user["id"]),
+        )
+        self.db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user["id"],))
+        new_session_token = self._issue_auth_session(user["id"])
+
+        email_notified = False
+        if self.email_service.is_configured():
+            try:
+                self.email_service.send_password_changed_email(user["email"], base_url or "/")
+                email_notified = True
+            except Exception:
+                email_notified = False
+        return self._public_user(user), new_session_token, email_notified
 
     def purge_expired(self) -> dict[str, int]:
         if not self.is_ready():

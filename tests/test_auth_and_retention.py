@@ -169,7 +169,8 @@ class AuthAndRetentionTests(unittest.TestCase):
             json={"email": "alice.user@example.com"},
         )
         self.assertEqual(r_forgot.status_code, 200, r_forgot.text)
-        self.assertEqual(len(self.sent_emails), 2)
+        self.assertEqual(len(self.sent_emails), 3)
+        self.assertIn("[No-Reply]", self.sent_emails[1]["subject"])
         self.assertIn(password, self.sent_emails[-1]["text"])
         self.assertEqual(self.sent_emails[-1]["to"], "alice.user@example.com")
 
@@ -384,7 +385,87 @@ class AuthAndRetentionTests(unittest.TestCase):
         self.assertFalse(self.client.get("/api/auth/status", headers=self._headers()).json()["authenticated"])
         self.assertEqual(self.client.get("/api/history", headers=self._headers()).status_code, 401)
 
+    def test_change_password_and_noreply_emails(self) -> None:
+        email = "changepw@example.com"
+        old_pw = "OldSecure!Pass2026#"
+        new_pw = "NewSecure!Pass2027$"
+
+        # Unauthenticated change-password rejected
+        r_unauth = self.client.post(
+            "/api/auth/change-password",
+            headers=self._headers(),
+            json={"current_password": old_pw, "new_password": new_pw},
+        )
+        self.assertEqual(r_unauth.status_code, 401)
+
+        self._register_and_verify(email, old_pw)
+        # Registration verification + sign-up confirmed welcome emails both carry no-reply markers
+        self.assertEqual(len(self.sent_emails), 2)
+        self.assertIn("[No-Reply]", self.sent_emails[0]["subject"])
+        self.assertIn("no-reply", self.sent_emails[0]["text"].lower())
+        self.assertIn("[No-Reply]", self.sent_emails[1]["subject"])
+        self.assertIn("Sign Up Confirmed", self.sent_emails[1]["html"])
+
+        # Wrong current password rejected
+        r_wrong = self.client.post(
+            "/api/auth/change-password",
+            headers=self._headers(),
+            json={"current_password": "Wrong!Password2026#", "new_password": new_pw},
+        )
+        self.assertEqual(r_wrong.status_code, 401)
+
+        # Weak new password rejected
+        r_weak = self.client.post(
+            "/api/auth/change-password",
+            headers=self._headers(),
+            json={"current_password": old_pw, "new_password": "short"},
+        )
+        self.assertEqual(r_weak.status_code, 400)
+
+        # Same password rejected
+        r_same = self.client.post(
+            "/api/auth/change-password",
+            headers=self._headers(),
+            json={"current_password": old_pw, "new_password": old_pw},
+        )
+        self.assertEqual(r_same.status_code, 400)
+
+        # Valid change password succeeds & sends no-reply alert without leaking plaintext password
+        r_ok = self.client.post(
+            "/api/auth/change-password",
+            headers=self._headers(),
+            json={"current_password": old_pw, "new_password": new_pw},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        self.assertTrue(r_ok.json()["email_notified"])
+        self.assertEqual(len(self.sent_emails), 3)
+        pw_alert = self.sent_emails[-1]
+        self.assertIn("[No-Reply]", pw_alert["subject"])
+        self.assertIn("password was changed", pw_alert["subject"].lower())
+        self.assertNotIn(new_pw, pw_alert["text"])
+
+        # Old password no longer signs in; new password works; forgot-password sends new password
+        self.client.post("/api/auth/logout", headers=self._headers(), json={})
+        self.assertEqual(
+            self.client.post("/api/auth/login", headers=self._headers(), json={"email": email, "password": old_pw}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/login", headers=self._headers(), json={"email": email, "password": new_pw}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post("/api/auth/forgot-password", headers=self._headers(), json={"email": email}).status_code,
+            200,
+        )
+        self.assertIn(new_pw, self.sent_emails[-1]["text"])
+
     def test_security_middleware_requires_client_header(self) -> None:
+        r_home = self.client.get("/")
+        self.assertEqual(r_home.status_code, 200)
+        self.assertIn("Sign In / Sign Up", r_home.text)
+        self.assertIn("1st-Time Users", r_home.text)
+        self.assertIn("Change Password", r_home.text)
         r = self.client.get("/api/auth/status")
         self.assertEqual(r.status_code, 403)
         r_ok = self.client.get("/api/auth/status", headers=self._headers())

@@ -7,6 +7,12 @@
 
 const SECRET_TOKEN = "CHANGE_ME_TO_A_LONG_RANDOM_SECRET";
 
+function doGet(e) {
+  return ContentService
+    .createTextOutput(JSON.stringify({ status: "ok", service: "LocalFileStudio-Mailer" }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents || "{}");
@@ -21,12 +27,17 @@ function doPost(e) {
     const subject = String(data.subject || "").trim();
     const body = String(data.body || "");
     const html = String(data.html || "");
+    const fromName = String(data.from_name || "Local File Studio (No-Reply)").trim();
+    const replyTo = String(data.reply_to || "no-reply@file-lock-json.onrender.com").trim();
 
     if (!to || !subject) {
       throw new Error("Missing recipient or subject.");
     }
 
-    const options = { name: "Local File Studio" };
+    const options = {
+      name: fromName,
+      replyTo: replyTo
+    };
     if (html) {
       options.htmlBody = html;
     }
