@@ -1,0 +1,749 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+from db import Database
+from mailer import EmailService
+
+HISTORY_RETENTION_SECONDS = 7 * 86400
+FILE_RETENTION_SECONDS = 1 * 86400
+AUTH_SESSION_TTL_SECONDS = 7 * 86400
+VERIFICATION_TTL_SECONDS = 15 * 60
+MAX_VERIFICATION_ATTEMPTS = 5
+
+MAX_RETAINED_FILE_BYTES = int(os.environ.get("LFC_MAX_RETAINED_FILE_BYTES", str(50 * 1024 * 1024)))
+MAX_RETAINED_USER_BYTES = int(os.environ.get("LFC_MAX_RETAINED_USER_BYTES", str(150 * 1024 * 1024)))
+MAX_RETAINED_GLOBAL_BYTES = int(os.environ.get("LFC_MAX_RETAINED_GLOBAL_BYTES", str(700 * 1024 * 1024)))
+
+_EMAIL_RE = re.compile(r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
+
+
+class AuthError(Exception):
+    def __init__(self, message: str, status_code: int = 400, code: str = "auth_error") -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.code = code
+
+
+def normalize_email(raw: str) -> str:
+    email = (raw or "").strip().lower()
+    if not email or len(email) > 254 or any(c.isspace() for c in email) or not _EMAIL_RE.match(email):
+        raise AuthError("Please enter a valid email address.", status_code=400, code="invalid_email")
+    return email
+
+
+def validate_password_policy(password: str) -> None:
+    if not isinstance(password, str):
+        raise AuthError("Password must be text.", status_code=400, code="invalid_password")
+    if len(password) < 16:
+        raise AuthError("Password must be at least 16 characters long.", status_code=400, code="weak_password")
+    if len(password) > 128:
+        raise AuthError("Password must not exceed 128 characters.", status_code=400, code="weak_password")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in password):
+        raise AuthError("Password contains invalid control characters.", status_code=400, code="invalid_password")
+    has_upper = any(ch.isalpha() and ch.isupper() for ch in password)
+    has_lower = any(ch.isalpha() and ch.islower() for ch in password)
+    has_digit = any(ch.isdigit() for ch in password)
+    has_special = any((not ch.isalnum()) and (not ch.isspace()) for ch in password)
+    missing: list[str] = []
+    if not has_upper:
+        missing.append("an uppercase letter")
+    if not has_lower:
+        missing.append("a lowercase letter")
+    if not has_digit:
+        missing.append("a number/digit")
+    if not has_special:
+        missing.append("a special character")
+    if missing:
+        raise AuthError(
+            "Password must be 16+ characters and include " + ", ".join(missing) + ".",
+            status_code=400,
+            code="weak_password",
+        )
+
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16)
+    iters = 310_000
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+    return "pbkdf2_sha256${}${}${}".format(
+        iters,
+        base64.urlsafe_b64encode(salt).decode("ascii"),
+        base64.urlsafe_b64encode(dk).decode("ascii"),
+    )
+
+
+def verify_password_hash(password: str, stored_hash: str) -> bool:
+    try:
+        scheme, iter_s, salt_b64, dk_b64 = stored_hash.split("$", 3)
+        if scheme != "pbkdf2_sha256":
+            return False
+        iters = int(iter_s)
+        salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+        expected = base64.urlsafe_b64decode(dk_b64.encode("ascii"))
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def _decode_master_secret(raw: str) -> bytes:
+    cleaned = raw.strip()
+    if not cleaned:
+        return b""
+    if len(cleaned) == 64 and all(c in "0123456789abcdefABCDEF" for c in cleaned):
+        return bytes.fromhex(cleaned)
+    try:
+        padded = cleaned + ("=" * ((4 - len(cleaned) % 4) % 4))
+        raw_bytes = base64.urlsafe_b64decode(padded.encode("ascii"))
+        if len(raw_bytes) >= 32:
+            return raw_bytes
+    except Exception:
+        pass
+    return hashlib.sha256(cleaned.encode("utf-8")).digest()
+
+
+def _derive_subkey(master: bytes, info: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=b"local-file-studio-v1",
+        info=info,
+    ).derive(master)
+
+
+class AuthRetentionService:
+    """Handles user accounts, email verification, password recovery, 7-day history, and 1-day retained files."""
+
+    def __init__(
+        self,
+        app_dir: Path,
+        db: Database,
+        email_service: EmailService,
+        master_secret: str | None = None,
+    ) -> None:
+        self.app_dir = app_dir
+        self.db = db
+        self.email_service = email_service
+        self._master_secret_bytes = self._load_master_secret(master_secret)
+        if self._master_secret_bytes:
+            self._pw_key = _derive_subkey(self._master_secret_bytes, b"lfc-password-enc-v1")
+            self._file_key = _derive_subkey(self._master_secret_bytes, b"lfc-retained-file-enc-v1")
+            self._hmac_key = _derive_subkey(self._master_secret_bytes, b"lfc-verification-hmac-v1")
+        else:
+            self._pw_key = b""
+            self._file_key = b""
+            self._hmac_key = b""
+
+    def _load_master_secret(self, explicit: str | None) -> bytes:
+        raw = (explicit if explicit is not None else os.environ.get("LFC_AUTH_MASTER_KEY", "")).strip()
+        if raw:
+            return _decode_master_secret(raw)
+        is_render = bool(os.environ.get("RENDER", "").strip() or os.environ.get("RENDER_SERVICE_ID", "").strip())
+        if is_render:
+            return b""
+        key_file = self.app_dir / ".lfc_master.key"
+        try:
+            if key_file.is_file():
+                existing = key_file.read_text(encoding="utf-8").strip()
+                if existing:
+                    return _decode_master_secret(existing)
+            generated = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+            key_file.write_text(generated, encoding="utf-8")
+            try:
+                os.chmod(key_file, 0o600)
+            except OSError:
+                pass
+            return _decode_master_secret(generated)
+        except OSError:
+            return b""
+
+    def is_ready(self) -> bool:
+        return bool(self._master_secret_bytes)
+
+    def _require_ready(self) -> None:
+        if not self.is_ready():
+            raise AuthError(
+                "Server auth encryption key (LFC_AUTH_MASTER_KEY) is not configured in environment variables.",
+                status_code=503,
+                code="server_unconfigured",
+            )
+
+    def _encrypt_password(self, user_id: str, email: str, password: str) -> bytes:
+        self._require_ready()
+        nonce = os.urandom(12)
+        aad = f"pw:{user_id}:{email}".encode("utf-8")
+        ct = AESGCM(self._pw_key).encrypt(nonce, password.encode("utf-8"), aad)
+        return nonce + ct
+
+    def _decrypt_password(self, user_id: str, email: str, blob: bytes) -> str:
+        self._require_ready()
+        if len(blob) <= 12:
+            raise AuthError("Stored password data is corrupted.", status_code=500, code="corrupt_password")
+        nonce, ct = blob[:12], blob[12:]
+        aad = f"pw:{user_id}:{email}".encode("utf-8")
+        return AESGCM(self._pw_key).decrypt(nonce, ct, aad).decode("utf-8")
+
+    def _hash_code(self, user_id: str, code: str) -> str:
+        self._require_ready()
+        return hmac.new(self._hmac_key, f"{user_id}:{code}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def _create_and_send_verification(self, user_id: str, email: str, base_url: str) -> None:
+        self._require_ready()
+        now = time.time()
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        token = secrets.token_urlsafe(32)
+        ver_id = secrets.token_urlsafe(18)
+        code_hash = self._hash_code(user_id, code)
+        token_hash = self._hash_token(token)
+        expires_at = now + VERIFICATION_TTL_SECONDS
+
+        self.db.execute(
+            "UPDATE email_verifications SET consumed_at = ? WHERE user_id = ? AND consumed_at IS NULL",
+            (now, user_id),
+        )
+        self.db.execute(
+            """
+            INSERT INTO email_verifications (id, user_id, email, code_hash, token_hash, attempts, expires_at, consumed_at, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?)
+            """,
+            (ver_id, user_id, email, code_hash, token_hash, expires_at, now),
+        )
+        verify_url = f"{base_url.rstrip('/')}/verify-email?token={token}"
+        try:
+            self.email_service.send_verification_email(email, code, verify_url)
+        except Exception:
+            self.db.execute("DELETE FROM email_verifications WHERE id = ?", (ver_id,))
+            raise
+
+    def register_user(self, raw_email: str, password: str, base_url: str) -> dict[str, Any]:
+        self._require_ready()
+        email = normalize_email(raw_email)
+        validate_password_policy(password)
+
+        existing = self.db.fetchone("SELECT id, email, is_verified FROM users WHERE email = ?", (email,))
+        if existing and bool(existing["is_verified"]):
+            raise AuthError(
+                "An account with this email is already registered and verified. Please sign in or use Forgot Password.",
+                status_code=409,
+                code="email_exists",
+            )
+
+        now = time.time()
+        pw_hash = hash_password(password)
+
+        if existing:
+            user_id = existing["id"]
+            pw_enc = self._encrypt_password(user_id, email, password)
+            self.db.execute(
+                "UPDATE users SET password_hash = ?, password_enc = ?, updated_at = ? WHERE id = ?",
+                (pw_hash, self.db.to_blob(pw_enc), now, user_id),
+            )
+            self._create_and_send_verification(user_id, email, base_url)
+        else:
+            user_id = secrets.token_urlsafe(18)
+            pw_enc = self._encrypt_password(user_id, email, password)
+            self.db.execute(
+                """
+                INSERT INTO users (id, email, password_hash, password_enc, is_verified, verified_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (user_id, email, pw_hash, self.db.to_blob(pw_enc), False, now, now),
+            )
+            try:
+                self._create_and_send_verification(user_id, email, base_url)
+            except Exception:
+                self.db.execute("DELETE FROM users WHERE id = ? AND is_verified = ?", (user_id, False))
+                raise
+
+        return {
+            "ok": True,
+            "email": email,
+            "verification_sent": True,
+            "message": f"Verification code and link sent to {email}. Enter the 6-digit code or click the link in your mail.",
+        }
+
+    def resend_verification(self, raw_email: str, base_url: str) -> dict[str, Any]:
+        self._require_ready()
+        email = normalize_email(raw_email)
+        user = self.db.fetchone("SELECT id, email, is_verified FROM users WHERE email = ?", (email,))
+        if not user:
+            raise AuthError("No pending account found for this email. Please register first.", status_code=404, code="not_found")
+        if bool(user["is_verified"]):
+            raise AuthError("This email is already verified. You can sign in directly.", status_code=400, code="already_verified")
+        self._create_and_send_verification(user["id"], email, base_url)
+        return {
+            "ok": True,
+            "email": email,
+            "verification_sent": True,
+            "message": f"A fresh verification code and link was sent to {email}.",
+        }
+
+    def _issue_auth_session(self, user_id: str) -> str:
+        now = time.time()
+        raw_token = secrets.token_urlsafe(32)
+        sess_id = secrets.token_urlsafe(18)
+        self.db.execute(
+            """
+            INSERT INTO auth_sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (sess_id, user_id, self._hash_token(raw_token), now, now, now + AUTH_SESSION_TTL_SECONDS),
+        )
+        return raw_token
+
+    def verify_email_code(self, raw_email: str, raw_code: str) -> tuple[dict[str, Any], str]:
+        self._require_ready()
+        email = normalize_email(raw_email)
+        code = re.sub(r"\s+", "", raw_code or "")
+        if not re.fullmatch(r"\d{6}", code):
+            raise AuthError("Please enter the 6-digit verification code.", status_code=400, code="invalid_code")
+
+        now = time.time()
+        rec = self.db.fetchone(
+            """
+            SELECT id, user_id, code_hash, attempts, expires_at
+            FROM email_verifications
+            WHERE email = ? AND consumed_at IS NULL
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (email,),
+        )
+        if not rec:
+            raise AuthError("No active verification request found. Please resend the verification email.", status_code=400, code="no_verification")
+        if float(rec["expires_at"]) <= now:
+            raise AuthError("Verification code expired. Please request a new verification email.", status_code=400, code="expired_code")
+        if int(rec["attempts"]) >= MAX_VERIFICATION_ATTEMPTS:
+            raise AuthError("Too many incorrect attempts. Please resend a new verification email.", status_code=429, code="too_many_attempts")
+
+        expected_hash = self._hash_code(rec["user_id"], code)
+        if not hmac.compare_digest(expected_hash, rec["code_hash"]):
+            self.db.execute("UPDATE email_verifications SET attempts = attempts + 1 WHERE id = ?", (rec["id"],))
+            remaining = max(0, MAX_VERIFICATION_ATTEMPTS - int(rec["attempts"]) - 1)
+            raise AuthError(
+                f"Incorrect verification code ({remaining} attempt{'s' if remaining == 1 else 's'} left).",
+                status_code=400,
+                code="wrong_code",
+            )
+
+        self.db.execute("UPDATE email_verifications SET consumed_at = ? WHERE id = ?", (now, rec["id"]))
+        self.db.execute(
+            "UPDATE users SET is_verified = ?, verified_at = ?, updated_at = ? WHERE id = ?",
+            (True, now, now, rec["user_id"]),
+        )
+        user = self.db.fetchone("SELECT id, email, is_verified, created_at FROM users WHERE id = ?", (rec["user_id"],))
+        assert user is not None
+        session_token = self._issue_auth_session(user["id"])
+        return self._public_user(user), session_token
+
+    def verify_email_token(self, token: str) -> tuple[dict[str, Any], str]:
+        self._require_ready()
+        cleaned = (token or "").strip()
+        if not cleaned or len(cleaned) < 20:
+            raise AuthError("Invalid verification link.", status_code=400, code="invalid_token")
+        now = time.time()
+        rec = self.db.fetchone(
+            """
+            SELECT id, user_id, expires_at, consumed_at
+            FROM email_verifications
+            WHERE token_hash = ?
+            LIMIT 1
+            """,
+            (self._hash_token(cleaned),),
+        )
+        if not rec or rec["consumed_at"] is not None:
+            raise AuthError("This verification link has already been used or replaced.", status_code=400, code="invalid_token")
+        if float(rec["expires_at"]) <= now:
+            raise AuthError("This verification link has expired. Please request a new one.", status_code=400, code="expired_token")
+
+        self.db.execute("UPDATE email_verifications SET consumed_at = ? WHERE id = ?", (now, rec["id"]))
+        self.db.execute(
+            "UPDATE users SET is_verified = ?, verified_at = ?, updated_at = ? WHERE id = ?",
+            (True, now, now, rec["user_id"]),
+        )
+        user = self.db.fetchone("SELECT id, email, is_verified, created_at FROM users WHERE id = ?", (rec["user_id"],))
+        assert user is not None
+        session_token = self._issue_auth_session(user["id"])
+        return self._public_user(user), session_token
+
+    def authenticate_login(self, raw_email: str, password: str) -> tuple[dict[str, Any], str]:
+        self._require_ready()
+        email = normalize_email(raw_email)
+        if not password:
+            raise AuthError("Please enter your password.", status_code=400, code="missing_password")
+
+        user = self.db.fetchone(
+            "SELECT id, email, password_hash, is_verified, created_at FROM users WHERE email = ?",
+            (email,),
+        )
+        if not user or not verify_password_hash(password, user["password_hash"]):
+            raise AuthError("Invalid email ID or password.", status_code=401, code="invalid_credentials")
+        if not bool(user["is_verified"]):
+            raise AuthError(
+                "Your email address is not verified yet. Enter your verification code or resend the verification mail.",
+                status_code=403,
+                code="needs_verification",
+            )
+        session_token = self._issue_auth_session(user["id"])
+        return self._public_user(user), session_token
+
+    def get_user_by_session(self, raw_token: str) -> dict[str, Any] | None:
+        if not raw_token or not self.is_ready():
+            return None
+        now = time.time()
+        row = self.db.fetchone(
+            """
+            SELECT s.id AS session_id, s.last_seen_at, u.id, u.email, u.is_verified, u.created_at
+            FROM auth_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_verified = ?
+            LIMIT 1
+            """,
+            (self._hash_token(raw_token), now, True),
+        )
+        if not row:
+            return None
+        if (now - float(row["last_seen_at"])) > 60.0:
+            self.db.execute("UPDATE auth_sessions SET last_seen_at = ? WHERE id = ?", (now, row["session_id"]))
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "is_verified": bool(row["is_verified"]),
+            "created_at": float(row["created_at"]),
+        }
+
+    def logout_session(self, raw_token: str) -> None:
+        if not raw_token:
+            return
+        self.db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (self._hash_token(raw_token),))
+
+    def send_forgot_password(self, raw_email: str, base_url: str) -> dict[str, Any]:
+        self._require_ready()
+        email = normalize_email(raw_email)
+        user = self.db.fetchone(
+            "SELECT id, email, password_enc, is_verified FROM users WHERE email = ?",
+            (email,),
+        )
+        if not user:
+            return {
+                "ok": True,
+                "message": f"If {email} is a verified registered account, your password has been sent to that email.",
+            }
+        if not bool(user["is_verified"]):
+            raise AuthError(
+                "This email is not verified yet. Please verify your email first before recovering your password.",
+                status_code=403,
+                code="needs_verification",
+            )
+        plain_pw = self._decrypt_password(user["id"], user["email"], self.db.from_blob(user["password_enc"]))
+        self.email_service.send_password_recovery_email(user["email"], plain_pw, base_url)
+        return {
+            "ok": True,
+            "message": f"Your password has been sent to {user['email']}.",
+        }
+
+    def purge_expired(self) -> dict[str, int]:
+        if not self.is_ready():
+            return {"retained_files": 0, "task_history": 0, "auth_sessions": 0, "verifications": 0}
+        now = time.time()
+        rf = self.db.execute("DELETE FROM retained_files WHERE expires_at <= ?", (now,))
+        th = self.db.execute("DELETE FROM task_history WHERE expires_at <= ?", (now,))
+        au = self.db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
+        ev = self.db.execute(
+            "DELETE FROM email_verifications WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)",
+            (now, now - 86400),
+        )
+        return {"retained_files": rf, "task_history": th, "auth_sessions": au, "verifications": ev}
+
+    def record_signed_in_task(
+        self,
+        user_id: str,
+        job_title: str,
+        mode: str,
+        input_filenames: list[str],
+        out_dir: Path,
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Stores 7-day task history metadata and 1-day AES-256-GCM encrypted output files (NEVER uploaded files)."""
+        self._require_ready()
+        self.purge_expired()
+
+        now = time.time()
+        task_id = secrets.token_urlsafe(18)
+        clean_title = (job_title or "").strip()[:120] or f"{mode.title()} Job"
+        items = result.get("items", [])
+        output_filenames = [str(item.get("output_name", "")) for item in items if item.get("output_name")]
+        summary = f"{len(output_filenames)} created file{'s' if len(output_filenames) == 1 else 's'} from {len(input_filenames)} uploaded file{'s' if len(input_filenames) == 1 else ''}"
+
+        self.db.execute(
+            """
+            INSERT INTO task_history (id, user_id, job_title, mode, input_filenames_json, output_filenames_json, summary, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                user_id,
+                clean_title,
+                mode,
+                json.dumps(input_filenames),
+                json.dumps(output_filenames),
+                summary,
+                now,
+                now + HISTORY_RETENTION_SECONDS,
+            ),
+        )
+
+        # Check active retention usage so free database storage stays healthy
+        usage_user = self.db.fetchone(
+            "SELECT COALESCE(SUM(output_bytes), 0) AS used FROM retained_files WHERE user_id = ? AND expires_at > ?",
+            (user_id, now),
+        )
+        user_used = int(usage_user["used"]) if usage_user else 0
+        usage_global = self.db.fetchone(
+            "SELECT COALESCE(SUM(output_bytes), 0) AS used FROM retained_files WHERE expires_at > ?",
+            (now,),
+        )
+        global_used = int(usage_global["used"]) if usage_global else 0
+
+        retained_warnings: list[str] = []
+        retained_count = 0
+        out_dir_resolved = out_dir.resolve()
+        aesgcm = AESGCM(self._file_key)
+
+        for item in items:
+            dl = str(item.get("download_url", ""))
+            fname = Path(dl).name if dl else str(item.get("output_name", ""))
+            if not fname:
+                continue
+            fpath = (out_dir / fname).resolve()
+            if not str(fpath).startswith(str(out_dir_resolved)) or not fpath.is_file():
+                continue
+
+            raw_bytes = fpath.read_bytes()
+            sz = len(raw_bytes)
+            if sz > MAX_RETAINED_FILE_BYTES:
+                retained_warnings.append(f"'{fname}' exceeds the {MAX_RETAINED_FILE_BYTES // (1024 * 1024)} MB 1-day retention limit; download it now.")
+                continue
+            if (user_used + sz) > MAX_RETAINED_USER_BYTES:
+                retained_warnings.append(f"'{fname}' skipped from 1-day retention (user retention quota reached); download it now.")
+                continue
+            if (global_used + sz) > MAX_RETAINED_GLOBAL_BYTES:
+                retained_warnings.append(f"'{fname}' skipped from 1-day retention (server storage cap reached); download it now.")
+                continue
+
+            file_id = secrets.token_urlsafe(18)
+            nonce = os.urandom(12)
+            aad = f"rf:{user_id}:{task_id}:{file_id}:{fname}".encode("utf-8")
+            ct = aesgcm.encrypt(nonce, raw_bytes, aad)
+            file_exp = now + FILE_RETENTION_SECONDS
+
+            self.db.execute(
+                """
+                INSERT INTO retained_files (
+                    id, task_id, user_id, output_filename, original_filename,
+                    original_bytes, output_bytes, note, nonce, encrypted_blob, created_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    file_id,
+                    task_id,
+                    user_id,
+                    fname,
+                    str(item.get("original_name", ""))[:255],
+                    int(item.get("original_bytes", 0) or 0),
+                    sz,
+                    str(item.get("note", ""))[:255],
+                    self.db.to_blob(nonce),
+                    self.db.to_blob(ct),
+                    now,
+                    file_exp,
+                ),
+            )
+            user_used += sz
+            global_used += sz
+            retained_count += 1
+            item["retained_file_id"] = file_id
+            item["retention_expires_at"] = file_exp
+
+        return {
+            "task_id": task_id,
+            "job_title": clean_title,
+            "retained_count": retained_count,
+            "retention_expires_at": now + FILE_RETENTION_SECONDS,
+            "history_expires_at": now + HISTORY_RETENTION_SECONDS,
+            "warnings": retained_warnings,
+        }
+
+    def list_user_history(self, user_id: str) -> list[dict[str, Any]]:
+        self._require_ready()
+        self.purge_expired()
+        now = time.time()
+        tasks = self.db.fetchall(
+            """
+            SELECT id, job_title, mode, input_filenames_json, output_filenames_json, summary, created_at, expires_at
+            FROM task_history
+            WHERE user_id = ? AND expires_at > ?
+            ORDER BY created_at DESC
+            LIMIT 100
+            """,
+            (user_id, now),
+        )
+        if not tasks:
+            return []
+
+        retained_rows = self.db.fetchall(
+            """
+            SELECT id, task_id, output_filename, original_filename, original_bytes, output_bytes, note, created_at, expires_at
+            FROM retained_files
+            WHERE user_id = ? AND expires_at > ?
+            ORDER BY created_at ASC
+            """,
+            (user_id, now),
+        )
+        files_by_task: dict[str, list[dict[str, Any]]] = {}
+        for r in retained_rows:
+            exp = float(r["expires_at"])
+            files_by_task.setdefault(r["task_id"], []).append({
+                "file_id": r["id"],
+                "output_filename": r["output_filename"],
+                "original_filename": r["original_filename"],
+                "original_bytes": int(r["original_bytes"]),
+                "output_bytes": int(r["output_bytes"]),
+                "note": r["note"],
+                "created_at": float(r["created_at"]),
+                "expires_at": exp,
+                "seconds_remaining": max(0, int(exp - now)),
+                "download_url": f"/api/history/files/{r['id']}",
+            })
+
+        history: list[dict[str, Any]] = []
+        for t in tasks:
+            tid = t["id"]
+            avail_files = files_by_task.get(tid, [])
+            try:
+                in_names = json.loads(t["input_filenames_json"])
+            except Exception:
+                in_names = []
+            try:
+                out_names = json.loads(t["output_filenames_json"])
+            except Exception:
+                out_names = []
+
+            history.append({
+                "task_id": tid,
+                "job_title": t["job_title"],
+                "mode": t["mode"],
+                "input_filenames": in_names,
+                "output_filenames": out_names,
+                "summary": t["summary"],
+                "created_at": float(t["created_at"]),
+                "expires_at": float(t["expires_at"]),
+                "files": avail_files,
+                "bundle_url": f"/api/history/tasks/{tid}/bundle" if len(avail_files) > 1 else None,
+            })
+        return history
+
+    def decrypt_retained_file(self, user_id: str, file_id: str) -> tuple[str, bytes]:
+        self._require_ready()
+        now = time.time()
+        row = self.db.fetchone(
+            """
+            SELECT id, task_id, user_id, output_filename, nonce, encrypted_blob, expires_at
+            FROM retained_files
+            WHERE id = ? AND user_id = ?
+            LIMIT 1
+            """,
+            (file_id, user_id),
+        )
+        if not row:
+            raise AuthError("Retained file not found.", status_code=404, code="not_found")
+        if float(row["expires_at"]) <= now:
+            self.db.execute("DELETE FROM retained_files WHERE id = ?", (file_id,))
+            raise AuthError("This created file expired after its 1-day retention window.", status_code=410, code="expired")
+
+        nonce = self.db.from_blob(row["nonce"])
+        ct = self.db.from_blob(row["encrypted_blob"])
+        aad = f"rf:{user_id}:{row['task_id']}:{row['id']}:{row['output_filename']}".encode("utf-8")
+        pt = AESGCM(self._file_key).decrypt(nonce, ct, aad)
+        return row["output_filename"], pt
+
+    def build_task_bundle_zip(self, user_id: str, task_id: str) -> tuple[str, bytes]:
+        self._require_ready()
+        now = time.time()
+        task = self.db.fetchone(
+            "SELECT id, job_title FROM task_history WHERE id = ? AND user_id = ? AND expires_at > ?",
+            (task_id, user_id, now),
+        )
+        if not task:
+            raise AuthError("Task not found or expired.", status_code=404, code="not_found")
+
+        rows = self.db.fetchall(
+            """
+            SELECT id, output_filename, nonce, encrypted_blob
+            FROM retained_files
+            WHERE task_id = ? AND user_id = ? AND expires_at > ?
+            ORDER BY created_at ASC
+            """,
+            (task_id, user_id, now),
+        )
+        if not rows:
+            raise AuthError("No retained files remain available for this task (1-day window expired).", status_code=404, code="expired")
+
+        aesgcm = AESGCM(self._file_key)
+        buf = io.BytesIO()
+        seen: set[str] = set()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for row in rows:
+                fname = row["output_filename"]
+                candidate = fname
+                idx = 2
+                while candidate in seen:
+                    p = Path(fname)
+                    candidate = f"{p.stem}_{idx}{p.suffix}"
+                    idx += 1
+                seen.add(candidate)
+                aad = f"rf:{user_id}:{task_id}:{row['id']}:{fname}".encode("utf-8")
+                pt = aesgcm.decrypt(self.db.from_blob(row["nonce"]), self.db.from_blob(row["encrypted_blob"]), aad)
+                zf.writestr(candidate, pt)
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "_", task["job_title"]).strip("_")[:48] or "task_files"
+        return f"{slug}.zip", buf.getvalue()
+
+    def delete_retained_file(self, user_id: str, file_id: str) -> bool:
+        rc = self.db.execute("DELETE FROM retained_files WHERE id = ? AND user_id = ?", (file_id, user_id))
+        return rc > 0
+
+    def delete_history_task(self, user_id: str, task_id: str) -> bool:
+        self.db.execute("DELETE FROM retained_files WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+        rc = self.db.execute("DELETE FROM task_history WHERE id = ? AND user_id = ?", (task_id, user_id))
+        return rc > 0
+
+    @staticmethod
+    def _public_user(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "is_verified": bool(row["is_verified"]),
+            "created_at": float(row["created_at"]),
+        }

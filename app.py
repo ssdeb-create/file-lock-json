@@ -35,10 +35,21 @@ from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from auth_service import (
+    AUTH_SESSION_TTL_SECONDS,
+    AuthError,
+    AuthRetentionService,
+    FILE_RETENTION_SECONDS,
+    HISTORY_RETENTION_SECONDS,
+    normalize_email,
+)
+from db import Database
+from mailer import EmailConfigError, EmailDeliveryError, EmailService
 
 try:
     import pythoncom
@@ -96,6 +107,11 @@ GOOGLE_SITE_VERIFICATION = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("LFC_GO
 TRUST_PROXY_IP = os.environ.get("LFC_TRUST_PROXY_IP", "false").strip().lower() in {"1", "true", "yes"}
 STRICT_IP_BINDING = os.environ.get("LFC_STRICT_IP_BINDING", "true").strip().lower() in {"1", "true", "yes"}
 _REAPER_STOP = threading.Event()
+
+AUTH_COOKIE_NAME = "lfc_auth"
+DB = Database(APP_DIR)
+EMAIL_SERVICE = EmailService()
+AUTH_SERVICE = AuthRetentionService(APP_DIR, DB, EMAIL_SERVICE)
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -246,11 +262,18 @@ def _reap_expired_sessions_once() -> None:
 
 
 def _reaper_loop() -> None:
+    tick = 0
     while not _REAPER_STOP.wait(3.0):
         try:
             _reap_expired_sessions_once()
         except Exception:
             pass
+        tick += 1
+        if tick % 20 == 0:
+            try:
+                AUTH_SERVICE.purge_expired()
+            except Exception:
+                pass
 
 
 def create_job_dir() -> tuple[str, Path]:
@@ -2845,6 +2868,13 @@ async def home(request):
     return FileResponse(STATIC_DIR / "index.html")
 
 
+async def verify_email_redirect(request):
+    token = request.query_params.get("token", "").strip()
+    if not token:
+        return RedirectResponse(url="/", status_code=302)
+    return RedirectResponse(url=f"/?verify_token={urllib.parse.quote(token, safe='')}", status_code=302)
+
+
 async def healthz(request):
     return JSONResponse({"status": "ok"})
 
@@ -2874,17 +2904,319 @@ async def health(request):
         "offline": True,
         "internet_required": False,
         "zero_retention": True,
+        "signed_in_retention_hours": FILE_RETENTION_SECONDS // 3600,
+        "history_days": HISTORY_RETENTION_SECONDS // 86400,
+        "auth_ready": AUTH_SERVICE.is_ready(),
+        "email_ready": EMAIL_SERVICE.is_configured(),
+        "storage_mode": DB.backend,
         "formats": sorted(SUPPORTED_TARGET_FORMATS),
         "features": ["convert", "compress", "expand", "merge"],
         "app_dir": str(APP_DIR),
     })
 
 
-async def _run_protected_job(request, uploads: list[UploadFile], worker_fn):
+def _is_https_request(request) -> bool:
+    if TRUST_PROXY_IP:
+        xfp = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if xfp:
+            return xfp == "https"
+    return request.url.scheme == "https"
+
+
+def _get_base_url(request) -> str:
+    host_hdr = request.headers.get("host", "127.0.0.1:8765").strip()
+    scheme = "https" if _is_https_request(request) else "http"
+    return f"{scheme}://{host_hdr}"
+
+
+def _set_auth_cookie(response: Response, raw_token: str, request) -> None:
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=raw_token,
+        max_age=AUTH_SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=_is_https_request(request),
+        path="/",
+    )
+
+
+def _clear_auth_cookie(response: Response, request) -> None:
+    response.delete_cookie(
+        key=AUTH_COOKIE_NAME,
+        path="/",
+        samesite="lax",
+        secure=_is_https_request(request),
+    )
+
+
+def _get_authenticated_user(request) -> dict[str, Any] | None:
+    tok = request.cookies.get(AUTH_COOKIE_NAME, "").strip()
+    if not tok:
+        return None
+    try:
+        return AUTH_SERVICE.get_user_by_session(tok)
+    except Exception:
+        return None
+
+
+async def api_auth_status(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    return JSONResponse({
+        "authenticated": user is not None,
+        "user": user,
+        "auth_ready": AUTH_SERVICE.is_ready(),
+        "email_ready": EMAIL_SERVICE.is_configured(),
+        "email_provider": EMAIL_SERVICE.active_provider(),
+        "storage_mode": DB.backend,
+        "retention_hours": FILE_RETENTION_SECONDS // 3600,
+        "history_days": HISTORY_RETENTION_SECONDS // 86400,
+    })
+
+
+async def api_auth_register(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "auth_register", 10, 300.0):
+        return JSONResponse({"error": "Too many registration attempts. Please wait a few minutes."}, status_code=429)
+    try:
+        body = await request.json()
+        email = str(body.get("email", ""))
+        password = str(body.get("password", ""))
+        norm = normalize_email(email)
+        if not _check_rate_limit(norm, "auth_register_email", 5, 900.0):
+            return JSONResponse({"error": "Too many verification emails requested for this address. Please wait."}, status_code=429)
+        res = await run_in_threadpool(AUTH_SERVICE.register_user, email, password, _get_base_url(request))
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except (EmailConfigError, EmailDeliveryError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    except Exception as exc:
+        return JSONResponse({"error": f"Registration failed: {exc}"}, status_code=400)
+
+
+async def api_auth_resend_verification(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "auth_resend", 8, 600.0):
+        return JSONResponse({"error": "Too many verification requests. Please wait a few minutes."}, status_code=429)
+    try:
+        body = await request.json()
+        email = str(body.get("email", ""))
+        norm = normalize_email(email)
+        if not _check_rate_limit(norm, "auth_resend_email", 4, 600.0):
+            return JSONResponse({"error": "Please wait before requesting another verification email."}, status_code=429)
+        res = await run_in_threadpool(AUTH_SERVICE.resend_verification, email, _get_base_url(request))
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except (EmailConfigError, EmailDeliveryError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not resend verification email: {exc}"}, status_code=400)
+
+
+async def api_auth_verify(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "auth_verify", 20, 300.0):
+        return JSONResponse({"error": "Too many verification attempts. Please wait."}, status_code=429)
+    try:
+        body = await request.json()
+        token = str(body.get("token", "")).strip()
+        if token:
+            user, raw_session = await run_in_threadpool(AUTH_SERVICE.verify_email_token, token)
+        else:
+            email = str(body.get("email", ""))
+            code = str(body.get("code", ""))
+            user, raw_session = await run_in_threadpool(AUTH_SERVICE.verify_email_code, email, code)
+        resp = JSONResponse({"authenticated": True, "user": user, "message": "Email verified! You are now signed in."})
+        _set_auth_cookie(resp, raw_session, request)
+        return resp
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Verification failed: {exc}"}, status_code=400)
+
+
+async def api_auth_login(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "auth_login", 15, 300.0):
+        return JSONResponse({"error": "Too many sign-in attempts. Please wait a few minutes."}, status_code=429)
+    try:
+        body = await request.json()
+        email = str(body.get("email", ""))
+        password = str(body.get("password", ""))
+        norm = normalize_email(email)
+        if not _check_rate_limit(norm, "auth_login_email", 10, 300.0):
+            return JSONResponse({"error": "Too many sign-in attempts for this account. Please wait."}, status_code=429)
+        user, raw_session = await run_in_threadpool(AUTH_SERVICE.authenticate_login, email, password)
+        resp = JSONResponse({"authenticated": True, "user": user})
+        _set_auth_cookie(resp, raw_session, request)
+        return resp
+    except AuthError as exc:
+        payload: dict[str, Any] = {"error": exc.message, "code": exc.code}
+        if exc.code == "needs_verification":
+            payload["needs_verification"] = True
+        return JSONResponse(payload, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Sign in failed: {exc}"}, status_code=400)
+
+
+async def api_auth_forgot_password(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "auth_forgot", 10, 3600.0):
+        return JSONResponse({"error": "Too many password recovery requests. Please try again later."}, status_code=429)
+    try:
+        body = await request.json()
+        email = str(body.get("email", ""))
+        norm = normalize_email(email)
+        if not _check_rate_limit(norm, "auth_forgot_email", 3, 900.0):
+            return JSONResponse({"error": "Please wait 15 minutes before requesting another password email."}, status_code=429)
+        res = await run_in_threadpool(AUTH_SERVICE.send_forgot_password, email, _get_base_url(request))
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except (EmailConfigError, EmailDeliveryError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    except Exception as exc:
+        return JSONResponse({"error": f"Password recovery failed: {exc}"}, status_code=400)
+
+
+async def api_auth_logout(request):
+    tok = request.cookies.get(AUTH_COOKIE_NAME, "").strip()
+    if tok:
+        try:
+            await run_in_threadpool(AUTH_SERVICE.logout_session, tok)
+        except Exception:
+            pass
+    resp = JSONResponse({"authenticated": False})
+    _clear_auth_cookie(resp, request)
+    return resp
+
+
+async def api_history_list(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required to view task history."}, status_code=401)
+    try:
+        items = await run_in_threadpool(AUTH_SERVICE.list_user_history, user["id"])
+        return JSONResponse({
+            "tasks": items,
+            "retention_hours": FILE_RETENTION_SECONDS // 3600,
+            "history_days": HISTORY_RETENTION_SECONDS // 86400,
+        })
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Failed to load history: {exc}"}, status_code=500)
+
+
+async def api_history_download_file(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required to download retained files."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        fname, pt = await run_in_threadpool(AUTH_SERVICE.decrypt_retained_file, user["id"], file_id)
+        safe_dl = sanitize_filename(fname)
+        return Response(
+            content=pt,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_dl}"',
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "Failed to decrypt retained file."}, status_code=500)
+
+
+async def api_history_download_bundle(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required to download retained files."}, status_code=401)
+    task_id = request.path_params["task_id"]
+    try:
+        zip_name, zip_bytes = await run_in_threadpool(AUTH_SERVICE.build_task_bundle_zip, user["id"], task_id)
+        safe_dl = sanitize_filename(zip_name)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_dl}"',
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "Failed to build retained bundle."}, status_code=500)
+
+
+async def api_history_delete_file(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    deleted = await run_in_threadpool(AUTH_SERVICE.delete_retained_file, user["id"], file_id)
+    if not deleted:
+        return JSONResponse({"error": "Retained file not found."}, status_code=404)
+    return JSONResponse({"deleted": True})
+
+
+async def api_history_delete_task(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    task_id = request.path_params["task_id"]
+    deleted = await run_in_threadpool(AUTH_SERVICE.delete_history_task, user["id"], task_id)
+    if not deleted:
+        return JSONResponse({"error": "Task history entry not found."}, status_code=404)
+    return JSONResponse({"deleted": True})
+
+
+def _clean_job_title(raw_title: Any) -> str:
+    txt = _XML_CTRL_RE.sub("", str(raw_title or "")).strip()
+    return txt[:120]
+
+
+def _default_job_title(mode: str, input_names: list[str], detail: str) -> str:
+    label = input_names[0] if len(input_names) == 1 else f"{len(input_names)} files"
+    if mode == "convert":
+        return f"Convert {label} {detail}".strip()[:120]
+    if mode == "compress":
+        return f"Compress {label} {detail}".strip()[:120]
+    if mode == "expand":
+        return f"Expand {label} {detail}".strip()[:120]
+    if mode == "merge":
+        return f"Merge {label} {detail}".strip()[:120]
+    return f"{mode.title()} {label}"[:120]
+
+
+async def _run_protected_job(
+    request,
+    uploads: list[UploadFile],
+    worker_fn,
+    mode: str,
+    job_title: str,
+    default_detail: str,
+):
     sess = _authenticate_session(request)
     client_ip = _get_client_ip(request)
     if not _check_rate_limit(client_ip, "process", 40, 60.0):
         raise ValueError("Rate limit exceeded. Please wait a moment before submitting more files.")
+
+    auth_user = await run_in_threadpool(_get_authenticated_user, request)
+    exact_input_filenames = [
+        re.sub(r"[\x00-\x1f\x7f]", "", Path(uf.filename or "file").name)[:255] or "file"
+        for uf in uploads
+    ]
+    resolved_title = _clean_job_title(job_title) or _default_job_title(mode, exact_input_filenames, default_detail)
 
     with _SESSIONS_LOCK:
         if sess.get("wiped"):
@@ -2896,6 +3228,29 @@ async def _run_protected_job(request, uploads: list[UploadFile], worker_fn):
         saved = await _save_uploads(uploads, job_dir / "in")
         result = await run_in_threadpool(worker_fn, saved, job_id, job_dir)
         _vault_job_outputs(sess, job_id, job_dir / "out", result)
+        if auth_user is not None and AUTH_SERVICE.is_ready():
+            try:
+                retention_info = await run_in_threadpool(
+                    AUTH_SERVICE.record_signed_in_task,
+                    auth_user["id"],
+                    resolved_title,
+                    mode,
+                    exact_input_filenames,
+                    job_dir / "out",
+                    result,
+                )
+                result["signed_in"] = True
+                result["task_id"] = retention_info["task_id"]
+                result["job_title"] = retention_info["job_title"]
+                result["retention_expires_at"] = retention_info["retention_expires_at"]
+                result["history_expires_at"] = retention_info["history_expires_at"]
+                result["retention_warnings"] = retention_info["warnings"]
+            except Exception as exc:
+                result["signed_in"] = True
+                result["job_title"] = resolved_title
+                result["retention_warnings"] = [f"Could not persist 1-day retention / history: {exc}"]
+        else:
+            result["signed_in"] = False
         return result
     finally:
         secure_delete_dir(job_dir)
@@ -2919,11 +3274,15 @@ async def api_convert(request):
         dpi = max(72, min(400, int(form.get("dpi", 200) or 200)))
         page_size = str(form.get("page_size", "fit")).lower()
         quality = max(30, min(100, int(form.get("quality", 92) or 92)))
+        job_title = str(form.get("job_title", ""))
 
         result = await _run_protected_job(
             request,
             uploads,
             lambda saved, job_id, job_dir: _convert_sync(saved, job_id, job_dir, target, merge, dpi, page_size, quality),
+            mode="convert",
+            job_title=job_title,
+            default_detail=f"to {target.upper()}",
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -2964,12 +3323,21 @@ async def api_compress(request):
             mult = 1024 * 1024 if unit == "mb" else 1024
             target_bytes = max(1024, int(round(target_val * mult)))
 
+        job_title = str(form.get("job_title", ""))
+        detail = (
+            f"under {form.get('target_size')} {str(form.get('target_unit', 'kb')).upper()}"
+            if compress_mode == "target_size"
+            else f"({preset.title()})"
+        )
         result = await _run_protected_job(
             request,
             uploads,
             lambda saved, job_id, job_dir: _compress_sync(
                 saved, job_id, job_dir, compress_mode, preset, custom_q, max_dim, target_bytes
             ),
+            mode="compress",
+            job_title=job_title,
+            default_detail=detail,
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -3021,6 +3389,12 @@ async def api_expand(request):
                 return JSONResponse({"error": "Maximum expand target size is 200 MB per file."}, status_code=400)
             target_bytes = max(1024, computed)
 
+        job_title = str(form.get("job_title", ""))
+        detail = (
+            f"to {form.get('target_size')} {str(form.get('target_unit', 'kb')).upper()}"
+            if expand_mode == "exact_size"
+            else f"({preset.title()})"
+        )
         result = await _run_protected_job(
             request,
             uploads,
@@ -3038,6 +3412,9 @@ async def api_expand(request):
                 shrink_if_larger,
                 match_mode,
             ),
+            mode="expand",
+            job_title=job_title,
+            default_detail=detail,
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -3067,6 +3444,7 @@ async def api_merge(request):
         page_size = str(form.get("page_size", "fit")).strip().lower()
         page_break = str(form.get("page_break", "true")).lower() == "true"
         dpi = max(72, min(400, int(form.get("dpi", 200) or 200)))
+        job_title = str(form.get("job_title", ""))
 
         result = await _run_protected_job(
             request,
@@ -3074,6 +3452,9 @@ async def api_merge(request):
             lambda saved, job_id, job_dir: _merge_sync(
                 saved, job_id, job_dir, target, layout, match_scale, gap, page_size, page_break, dpi
             ),
+            mode="merge",
+            job_title=job_title,
+            default_detail=f"into 1 {target.upper()}",
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -3135,10 +3516,23 @@ async def api_download(request):
 
 routes = [
     Route("/", home, methods=["GET"]),
+    Route("/verify-email", verify_email_redirect, methods=["GET"]),
     Route("/healthz", healthz, methods=["GET"]),
     Route("/robots.txt", robots_txt, methods=["GET"]),
     Route("/sitemap.xml", sitemap_xml, methods=["GET"]),
     Route("/api/health", health, methods=["GET"]),
+    Route("/api/auth/status", api_auth_status, methods=["GET"]),
+    Route("/api/auth/register", api_auth_register, methods=["POST"]),
+    Route("/api/auth/resend-verification", api_auth_resend_verification, methods=["POST"]),
+    Route("/api/auth/verify", api_auth_verify, methods=["POST"]),
+    Route("/api/auth/login", api_auth_login, methods=["POST"]),
+    Route("/api/auth/forgot-password", api_auth_forgot_password, methods=["POST"]),
+    Route("/api/auth/logout", api_auth_logout, methods=["POST"]),
+    Route("/api/history", api_history_list, methods=["GET"]),
+    Route("/api/history/files/{file_id}", api_history_download_file, methods=["GET"]),
+    Route("/api/history/tasks/{task_id}/bundle", api_history_download_bundle, methods=["GET"]),
+    Route("/api/history/files/{file_id}", api_history_delete_file, methods=["DELETE"]),
+    Route("/api/history/tasks/{task_id}", api_history_delete_task, methods=["DELETE"]),
     Route("/api/session", api_create_session, methods=["POST"]),
     Route("/api/session/ping", api_session_ping, methods=["POST"]),
     Route("/api/session/wipe", api_session_wipe, methods=["POST"]),
@@ -3215,6 +3609,11 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
 @asynccontextmanager
 async def _lifespan(app_instance):
     wipe_all_jobs_on_disk()
+    try:
+        DB.init_schema()
+        AUTH_SERVICE.purge_expired()
+    except Exception as exc:
+        print(f"[WARN] Database startup init skipped/deferred: {exc}", flush=True)
     _REAPER_STOP.clear()
     reaper = threading.Thread(target=_reaper_loop, name="session-reaper", daemon=True)
     reaper.start()

@@ -16,6 +16,9 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 RUN addgroup --system appgrp && adduser --system --ingroup appgrp appuser
 
 COPY --chown=appuser:appgrp app.py /app/app.py
+COPY --chown=appuser:appgrp db.py /app/db.py
+COPY --chown=appuser:appgrp mailer.py /app/mailer.py
+COPY --chown=appuser:appgrp auth_service.py /app/auth_service.py
 COPY --chown=appuser:appgrp static /app/static
 
 RUN mkdir -p /app/jobs && chown -R appuser:appgrp /app/jobs

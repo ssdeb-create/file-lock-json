@@ -6,3 +6,4 @@ cryptography
 pillow
 pymupdf
 lxml
+psycopg[binary]>=3.2

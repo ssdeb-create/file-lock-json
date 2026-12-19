@@ -1,0 +1,252 @@
+from __future__ import annotations
+
+import html
+import json
+import os
+import smtplib
+import ssl
+import urllib.error
+import urllib.request
+from email.message import EmailMessage
+from typing import Callable
+
+
+class EmailConfigError(RuntimeError):
+    """Raised when no email delivery provider is configured."""
+
+
+class EmailDeliveryError(RuntimeError):
+    """Raised when sending an email fails."""
+
+
+class EmailService:
+    """Sends verification and password recovery emails over HTTPS APIs or SMTP."""
+
+    def __init__(self, sink: Callable[[dict[str, str]], None] | None = None) -> None:
+        self._sink = sink
+
+    def active_provider(self) -> str:
+        if self._sink is not None:
+            return "test_sink"
+        explicit = os.environ.get("LFC_EMAIL_PROVIDER", "auto").strip().lower()
+        if explicit and explicit != "auto":
+            return explicit
+        if os.environ.get("LFC_GMAIL_WEBHOOK_URL", "").strip():
+            return "gmail_webhook"
+        if os.environ.get("LFC_RESEND_API_KEY", "").strip():
+            return "resend"
+        if os.environ.get("LFC_BREVO_API_KEY", "").strip():
+            return "brevo"
+        if os.environ.get("LFC_SMTP_HOST", "").strip():
+            return "smtp"
+        return "none"
+
+    def is_configured(self) -> bool:
+        provider = self.active_provider()
+        if provider == "test_sink":
+            return True
+        if provider == "gmail_webhook":
+            return bool(os.environ.get("LFC_GMAIL_WEBHOOK_URL", "").strip())
+        if provider == "resend":
+            return bool(os.environ.get("LFC_RESEND_API_KEY", "").strip() and os.environ.get("LFC_EMAIL_FROM", "").strip())
+        if provider == "brevo":
+            return bool(os.environ.get("LFC_BREVO_API_KEY", "").strip() and os.environ.get("LFC_EMAIL_FROM", "").strip())
+        if provider == "smtp":
+            return bool(os.environ.get("LFC_SMTP_HOST", "").strip() and os.environ.get("LFC_EMAIL_FROM", "").strip())
+        return False
+
+    def send_email(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
+        if self._sink is not None:
+            self._sink({
+                "to": to_email,
+                "subject": subject,
+                "text": text_body,
+                "html": html_body,
+            })
+            return
+
+        provider = self.active_provider()
+        if provider == "none" or not self.is_configured():
+            raise EmailConfigError(
+                "Email delivery is not configured. Set LFC_GMAIL_WEBHOOK_URL (recommended for Render Free), "
+                "LFC_RESEND_API_KEY + LFC_EMAIL_FROM, LFC_BREVO_API_KEY + LFC_EMAIL_FROM, or SMTP settings."
+            )
+
+        if provider == "gmail_webhook":
+            self._send_via_gmail_webhook(to_email, subject, text_body, html_body)
+        elif provider == "resend":
+            self._send_via_resend(to_email, subject, text_body, html_body)
+        elif provider == "brevo":
+            self._send_via_brevo(to_email, subject, text_body, html_body)
+        elif provider == "smtp":
+            self._send_via_smtp(to_email, subject, text_body, html_body)
+        else:
+            raise EmailConfigError(f"Unsupported LFC_EMAIL_PROVIDER: '{provider}'.")
+
+    def send_verification_email(self, to_email: str, code: str, verify_url: str) -> None:
+        subject = "Verify your Local File Studio email address"
+        text_body = (
+            "Welcome to Local File Studio!\n\n"
+            f"Your 6-digit email verification code is: {code}\n"
+            "This code expires in 15 minutes.\n\n"
+            "Or click the link below to verify your email:\n"
+            f"{verify_url}\n\n"
+            "If you did not create this account, you can safely ignore this email."
+        )
+        safe_email = html.escape(to_email)
+        safe_code = html.escape(code)
+        safe_url = html.escape(verify_url, quote=True)
+        html_body = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+            "<h2 style=\"margin:0 0 12px;\">Verify your Email Address</h2>"
+            f"<p style=\"margin:0 0 14px;color:#334155;\">Confirm ownership of <strong>{safe_email}</strong> "
+            "to unlock 7-day task history and 1-day output downloads.</p>"
+            "<div style=\"background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:16px;"
+            "text-align:center;margin:16px 0;\">"
+            "<div style=\"font-size:12px;color:#1e40af;text-transform:uppercase;letter-spacing:0.06em;\">"
+            "Verification Code</div>"
+            f"<div style=\"font-size:30px;font-weight:700;letter-spacing:6px;color:#1d4ed8;margin-top:4px;\">{safe_code}</div>"
+            "</div>"
+            "<p style=\"margin:0 0 16px;\">"
+            f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2563eb;color:#ffffff;"
+            "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Verify Email Address</a></p>"
+            "<p style=\"margin:0;font-size:12px;color:#64748b;\">Expires in 15 minutes. If you did not request this, ignore this email.</p>"
+            "</div>"
+        )
+        self.send_email(to_email, subject, text_body, html_body)
+
+    def send_password_recovery_email(self, to_email: str, recovered_password: str, login_url: str) -> None:
+        subject = "Your Local File Studio account password"
+        text_body = (
+            f"Hello {to_email},\n\n"
+            "You requested password recovery for your Local File Studio account.\n\n"
+            f"Your password is:\n{recovered_password}\n\n"
+            f"Sign in here: {login_url}\n\n"
+            "Security tip: Delete this email after signing in and never share your password."
+        )
+        safe_email = html.escape(to_email)
+        safe_pw = html.escape(recovered_password)
+        safe_url = html.escape(login_url, quote=True)
+        html_body = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+            "<h2 style=\"margin:0 0 12px;\">Account Password Recovery</h2>"
+            f"<p style=\"margin:0 0 12px;color:#334155;\">Here is the password for <strong>{safe_email}</strong>:</p>"
+            "<div style=\"background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:14px;"
+            "font-family:Consolas,monospace;font-size:15px;font-weight:700;word-break:break-all;margin:14px 0;\">"
+            f"{safe_pw}</div>"
+            "<p style=\"margin:0 0 16px;\">"
+            f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2563eb;color:#ffffff;"
+            "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Return to Sign In</a></p>"
+            "<p style=\"margin:0;font-size:12px;color:#64748b;\">For your security, please delete this email once you have signed back in.</p>"
+            "</div>"
+        )
+        self.send_email(to_email, subject, text_body, html_body)
+
+    def _post_json(self, url: str, payload: dict[str, object], headers: dict[str, str] | None = None) -> dict[str, object]:
+        req_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "LocalFileStudio/1.0",
+        }
+        if headers:
+            req_headers.update(headers)
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.strip():
+                    return {"status": "success"}
+                try:
+                    parsed = json.loads(raw)
+                    return parsed if isinstance(parsed, dict) else {"raw": raw}
+                except json.JSONDecodeError:
+                    return {"raw": raw}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise EmailDeliveryError(f"Email provider HTTP {exc.code}: {detail[:240]}") from exc
+        except Exception as exc:
+            raise EmailDeliveryError(f"Email delivery request failed: {exc}") from exc
+
+    def _send_via_gmail_webhook(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
+        url = os.environ.get("LFC_GMAIL_WEBHOOK_URL", "").strip()
+        token = os.environ.get("LFC_GMAIL_WEBHOOK_TOKEN", "").strip()
+        payload: dict[str, object] = {
+            "to": to_email,
+            "subject": subject,
+            "body": text_body,
+            "html": html_body,
+        }
+        if token:
+            payload["token"] = token
+        res = self._post_json(url, payload)
+        status = str(res.get("status", "")).lower()
+        if status == "error":
+            raise EmailDeliveryError(str(res.get("message") or "Gmail webhook rejected email."))
+
+    def _send_via_resend(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
+        api_key = os.environ.get("LFC_RESEND_API_KEY", "").strip()
+        sender = os.environ.get("LFC_EMAIL_FROM", "").strip()
+        self._post_json(
+            "https://api.resend.com/emails",
+            {
+                "from": sender,
+                "to": [to_email],
+                "subject": subject,
+                "text": text_body,
+                "html": html_body,
+            },
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+
+    def _send_via_brevo(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
+        api_key = os.environ.get("LFC_BREVO_API_KEY", "").strip()
+        sender_email = os.environ.get("LFC_EMAIL_FROM", "").strip()
+        sender_name = os.environ.get("LFC_EMAIL_FROM_NAME", "Local File Studio").strip()
+        self._post_json(
+            "https://api.brevo.com/v3/smtp/email",
+            {
+                "sender": {"name": sender_name, "email": sender_email},
+                "to": [{"email": to_email}],
+                "subject": subject,
+                "textContent": text_body,
+                "htmlContent": html_body,
+            },
+            headers={"api-key": api_key},
+        )
+
+    def _send_via_smtp(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
+        host = os.environ.get("LFC_SMTP_HOST", "").strip()
+        port = int(os.environ.get("LFC_SMTP_PORT", "587").strip() or "587")
+        user = os.environ.get("LFC_SMTP_USER", "").strip()
+        password = os.environ.get("LFC_SMTP_PASS", "").strip()
+        tls_mode = os.environ.get("LFC_SMTP_TLS", "starttls").strip().lower()
+        sender = os.environ.get("LFC_EMAIL_FROM", "").strip() or user
+
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = sender
+        msg["To"] = to_email
+        msg.set_content(text_body)
+        msg.add_alternative(html_body, subtype="html")
+
+        try:
+            ctx = ssl.create_default_context()
+            if tls_mode == "ssl":
+                with smtplib.SMTP_SSL(host, port, timeout=20, context=ctx) as server:
+                    if user and password:
+                        server.login(user, password)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(host, port, timeout=20) as server:
+                    server.ehlo()
+                    if tls_mode != "none":
+                        server.starttls(context=ctx)
+                        server.ehlo()
+                    if user and password:
+                        server.login(user, password)
+                    server.send_message(msg)
+        except Exception as exc:
+            raise EmailDeliveryError(f"SMTP delivery failed: {exc}") from exc

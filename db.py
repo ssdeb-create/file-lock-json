@@ -1,0 +1,254 @@
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+    HAS_PSYCOPG = True
+except ImportError:
+    psycopg = None  # type: ignore[assignment]
+    dict_row = None  # type: ignore[assignment]
+    HAS_PSYCOPG = False
+
+
+def _resolve_database_url() -> str:
+    for key in ("DATABASE_URL", "LFC_DATABASE_URL"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            if val.startswith("postgres://"):
+                return "postgresql://" + val[len("postgres://"):]
+            return val
+    return ""
+
+
+class Database:
+    """Unified PostgreSQL (Neon) and SQLite database adapter with automatic schema init."""
+
+    def __init__(self, app_dir: Path, database_url: str | None = None, sqlite_path: Path | None = None) -> None:
+        self.app_dir = app_dir
+        self.database_url = (database_url if database_url is not None else _resolve_database_url()).strip()
+        if self.database_url:
+            if not HAS_PSYCOPG:
+                raise RuntimeError("psycopg[binary] is required when DATABASE_URL is configured.")
+            self.backend = "postgres"
+            self.sqlite_path = None
+        else:
+            self.backend = "sqlite"
+            env_sqlite = os.environ.get("LFC_SQLITE_PATH", "").strip()
+            self.sqlite_path = sqlite_path or (Path(env_sqlite) if env_sqlite else (app_dir / "local_studio.db"))
+        self._sqlite_lock = threading.RLock()
+        self._init_lock = threading.Lock()
+        self._initialized = False
+
+    def _adapt_sql(self, sql: str) -> str:
+        if self.backend == "postgres":
+            return sql.replace("?", "%s")
+        return sql
+
+    def _connect_pg(self):
+        assert psycopg is not None
+        return psycopg.connect(
+            self.database_url,
+            connect_timeout=15,
+            row_factory=dict_row,
+            autocommit=False,
+        )
+
+    def _connect_sqlite(self) -> sqlite3.Connection:
+        assert self.sqlite_path is not None
+        self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.sqlite_path), timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
+
+    @contextmanager
+    def connection(self) -> Iterator[Any]:
+        if self.backend == "postgres":
+            last_exc: Exception | None = None
+            conn = None
+            for attempt in range(2):
+                try:
+                    conn = self._connect_pg()
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(0.35)
+            if conn is None:
+                assert last_exc is not None
+                raise last_exc
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        else:
+            with self._sqlite_lock:
+                conn = self._connect_sqlite()
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn.close()
+
+    def init_schema(self) -> None:
+        with self._init_lock:
+            if self._initialized:
+                return
+            blob_type = "BYTEA" if self.backend == "postgres" else "BLOB"
+            bool_type = "BOOLEAN" if self.backend == "postgres" else "INTEGER"
+            bool_false = "FALSE" if self.backend == "postgres" else "0"
+            bigint_type = "BIGINT" if self.backend == "postgres" else "INTEGER"
+            double_type = "DOUBLE PRECISION" if self.backend == "postgres" else "REAL"
+
+            statements = [
+                f"""
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    password_enc {blob_type} NOT NULL,
+                    is_verified {bool_type} NOT NULL DEFAULT {bool_false},
+                    verified_at {double_type},
+                    created_at {double_type} NOT NULL,
+                    updated_at {double_type} NOT NULL
+                )
+                """,
+                f"""
+                CREATE TABLE IF NOT EXISTS email_verifications (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    email TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    expires_at {double_type} NOT NULL,
+                    consumed_at {double_type},
+                    created_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_email_verifications_email ON email_verifications(email)",
+                "CREATE INDEX IF NOT EXISTS idx_email_verifications_token ON email_verifications(token_hash)",
+                f"""
+                CREATE TABLE IF NOT EXISTS auth_sessions (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    created_at {double_type} NOT NULL,
+                    last_seen_at {double_type} NOT NULL,
+                    expires_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id)",
+                "CREATE INDEX IF NOT EXISTS idx_auth_sessions_exp ON auth_sessions(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS task_history (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    job_title TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    input_filenames_json TEXT NOT NULL,
+                    output_filenames_json TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at {double_type} NOT NULL,
+                    expires_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_task_history_user_created ON task_history(user_id, created_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_task_history_exp ON task_history(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS retained_files (
+                    id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL REFERENCES task_history(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    output_filename TEXT NOT NULL,
+                    original_filename TEXT NOT NULL,
+                    original_bytes {bigint_type} NOT NULL,
+                    output_bytes {bigint_type} NOT NULL,
+                    note TEXT NOT NULL,
+                    nonce {blob_type} NOT NULL,
+                    encrypted_blob {blob_type} NOT NULL,
+                    created_at {double_type} NOT NULL,
+                    expires_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_retained_files_task ON retained_files(task_id)",
+                "CREATE INDEX IF NOT EXISTS idx_retained_files_user_exp ON retained_files(user_id, expires_at)",
+                "CREATE INDEX IF NOT EXISTS idx_retained_files_exp ON retained_files(expires_at)",
+            ]
+
+            with self.connection() as conn:
+                cur = conn.cursor()
+                for stmt in statements:
+                    cur.execute(stmt)
+                cur.close()
+            self._initialized = True
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        self.init_schema()
+        q = self._adapt_sql(sql)
+        with self.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(q, params)
+            rc = cur.rowcount
+            cur.close()
+            return rc
+
+    def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        self.init_schema()
+        q = self._adapt_sql(sql)
+        with self.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(q, params)
+            row = cur.fetchone()
+            cur.close()
+            if row is None:
+                return None
+            return dict(row)
+
+    def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        self.init_schema()
+        q = self._adapt_sql(sql)
+        with self.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(q, params)
+            rows = cur.fetchall()
+            cur.close()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def to_blob(data: bytes) -> Any:
+        return bytes(data)
+
+    @staticmethod
+    def from_blob(val: Any) -> bytes:
+        if isinstance(val, memoryview):
+            return val.tobytes()
+        if isinstance(val, (bytes, bytearray)):
+            return bytes(val)
+        return bytes(val)

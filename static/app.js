@@ -16,7 +16,54 @@
   let wsPingTimer = null;
   let currentBundleUrl = null;
   let currentBundleName = "batch_files.zip";
+  let currentUser = null;
 
+  const accountBadge = document.getElementById("accountBadge");
+  const openAuthBtn = document.getElementById("openAuthBtn");
+  const jumpHistoryBtn = document.getElementById("jumpHistoryBtn");
+  const logoutBtn = document.getElementById("logoutBtn");
+
+  const authGateCard = document.getElementById("authGateCard");
+  const authTabSignIn = document.getElementById("authTabSignIn");
+  const authTabRegister = document.getElementById("authTabRegister");
+  const authNoticeBox = document.getElementById("authNoticeBox");
+  const authErrorBox = document.getElementById("authErrorBox");
+  const authLoginView = document.getElementById("authLoginView");
+  const authRegisterView = document.getElementById("authRegisterView");
+
+  const loginForm = document.getElementById("loginForm");
+  const loginEmailInput = document.getElementById("loginEmailInput");
+  const loginPasswordInput = document.getElementById("loginPasswordInput");
+  const loginPwToggle = document.getElementById("loginPwToggle");
+  const loginSubmitBtn = document.getElementById("loginSubmitBtn");
+  const forgotPwToggleBtn = document.getElementById("forgotPwToggleBtn");
+  const forgotPwBox = document.getElementById("forgotPwBox");
+  const forgotPwCancelBtn = document.getElementById("forgotPwCancelBtn");
+  const forgotEmailInput = document.getElementById("forgotEmailInput");
+  const forgotSubmitBtn = document.getElementById("forgotSubmitBtn");
+
+  const registerForm = document.getElementById("registerForm");
+  const regEmailInput = document.getElementById("regEmailInput");
+  const regPasswordInput = document.getElementById("regPasswordInput");
+  const regPwToggle = document.getElementById("regPwToggle");
+  const regConfirmInput = document.getElementById("regConfirmInput");
+  const regSubmitBtn = document.getElementById("regSubmitBtn");
+  const showVerifyBtn = document.getElementById("showVerifyBtn");
+  const ruleLen = document.getElementById("ruleLen");
+  const ruleUpper = document.getElementById("ruleUpper");
+  const ruleLower = document.getElementById("ruleLower");
+  const ruleDigit = document.getElementById("ruleDigit");
+  const ruleSpecial = document.getElementById("ruleSpecial");
+
+  const verifyEmailBox = document.getElementById("verifyEmailBox");
+  const hideVerifyBtn = document.getElementById("hideVerifyBtn");
+  const verifyEmailInput = document.getElementById("verifyEmailInput");
+  const verifyCodeInput = document.getElementById("verifyCodeInput");
+  const verifyCodeBtn = document.getElementById("verifyCodeBtn");
+  const resendVerifyBtn = document.getElementById("resendVerifyBtn");
+  const continueGuestBtn = document.getElementById("continueGuestBtn");
+
+  const jobTitleInput = document.getElementById("jobTitleInput");
   const dropZone = document.getElementById("dropZone");
   const fileInput = document.getElementById("fileInput");
   const fileQueueWrap = document.getElementById("fileQueueWrap");
@@ -92,6 +139,12 @@
   const resultsList = document.getElementById("resultsList");
   const bundleBtn = document.getElementById("bundleBtn");
   const wipeNowBtn = document.getElementById("wipeNowBtn");
+  const retentionBanner = document.getElementById("retentionBanner");
+
+  const historyCard = document.getElementById("historyCard");
+  const refreshHistoryBtn = document.getElementById("refreshHistoryBtn");
+  const historyEmpty = document.getElementById("historyEmpty");
+  const historyList = document.getElementById("historyList");
 
   const infoBtn = document.getElementById("infoBtn");
   const infoDialog = document.getElementById("infoDialog");
@@ -119,8 +172,333 @@
 
   function ticketBadgeText(sid) {
     const isLocal = ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname);
+    if (currentUser) {
+      return sid ? `1-Day Output Retention • Ticket #${sid.slice(0, 8)} LIVE` : "1-Day Output Retention • Encrypted";
+    }
     const prefix = isLocal ? "100% Offline" : "Zero-Retention";
     return sid ? `${prefix} • Ticket #${sid.slice(0, 8)} LIVE` : `${prefix} • Encrypted`;
+  }
+
+  function showAuthError(msg) {
+    authNoticeBox.classList.add("hidden");
+    authErrorBox.textContent = msg;
+    authErrorBox.classList.remove("hidden");
+  }
+
+  function showAuthNotice(msg) {
+    authErrorBox.classList.add("hidden");
+    authNoticeBox.textContent = msg;
+    authNoticeBox.classList.remove("hidden");
+  }
+
+  function clearAuthAlerts() {
+    authErrorBox.textContent = "";
+    authErrorBox.classList.add("hidden");
+    authNoticeBox.textContent = "";
+    authNoticeBox.classList.add("hidden");
+  }
+
+  function switchAuthMode(tab) {
+    clearAuthAlerts();
+    const isLogin = tab === "login";
+    authTabSignIn.classList.toggle("active", isLogin);
+    authTabSignIn.setAttribute("aria-selected", isLogin ? "true" : "false");
+    authTabRegister.classList.toggle("active", !isLogin);
+    authTabRegister.setAttribute("aria-selected", !isLogin ? "true" : "false");
+    authLoginView.classList.toggle("hidden", !isLogin);
+    authRegisterView.classList.toggle("hidden", isLogin);
+  }
+
+  function openVerifyBox(prefillEmail = "") {
+    if (prefillEmail) verifyEmailInput.value = prefillEmail;
+    verifyEmailBox.classList.remove("hidden");
+  }
+
+  function updatePasswordChecklist() {
+    const pw = regPasswordInput.value || "";
+    const lenOk = pw.length >= 16;
+    const upperOk = /[A-Z]/.test(pw) || Array.from(pw).some((c) => c.toUpperCase() !== c.toLowerCase() && c === c.toUpperCase());
+    const lowerOk = /[a-z]/.test(pw) || Array.from(pw).some((c) => c.toUpperCase() !== c.toLowerCase() && c === c.toLowerCase());
+    const digitOk = /\d/.test(pw);
+    const specialOk = Array.from(pw).some((c) => !/[A-Za-z0-9\s]/.test(c));
+    ruleLen.classList.toggle("ok", lenOk);
+    ruleUpper.classList.toggle("ok", upperOk);
+    ruleLower.classList.toggle("ok", lowerOk);
+    ruleDigit.classList.toggle("ok", digitOk);
+    ruleSpecial.classList.toggle("ok", specialOk);
+    return lenOk && upperOk && lowerOk && digitOk && specialOk;
+  }
+
+  function applyAuthUI(user) {
+    currentUser = user || null;
+    if (currentUser) {
+      sessionStorage.removeItem("lfc_guest");
+      authGateCard.classList.add("hidden");
+      accountBadge.textContent = `Signed In: ${currentUser.email}`;
+      accountBadge.classList.add("signed-in");
+      openAuthBtn.classList.add("hidden");
+      jumpHistoryBtn.classList.remove("hidden");
+      logoutBtn.classList.remove("hidden");
+      historyCard.classList.remove("hidden");
+      wipeNowBtn.textContent = "Clear View";
+      setOfflineBadge(false, ticketBadgeText(tabSessionId));
+      fetchHistory();
+    } else {
+      accountBadge.textContent = "Guest Mode";
+      accountBadge.classList.remove("signed-in");
+      openAuthBtn.classList.remove("hidden");
+      jumpHistoryBtn.classList.add("hidden");
+      logoutBtn.classList.add("hidden");
+      historyCard.classList.add("hidden");
+      historyList.replaceChildren();
+      wipeNowBtn.textContent = "Wipe Data Now";
+      const isGuestActive = sessionStorage.getItem("lfc_guest") === "1";
+      authGateCard.classList.toggle("hidden", isGuestActive);
+      setOfflineBadge(false, ticketBadgeText(tabSessionId));
+    }
+  }
+
+  function fmtDateTime(epochSec) {
+    try {
+      return new Date(epochSec * 1000).toLocaleString();
+    } catch {
+      return "";
+    }
+  }
+
+  function fmtTimeRemaining(seconds) {
+    const s = Math.max(0, Math.floor(seconds || 0));
+    if (s <= 0) return "Expired";
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (h > 0) return `${h}h ${m}m left`;
+    return `${Math.max(1, m)}m left`;
+  }
+
+  async function apiJson(url, options = {}) {
+    const res = await fetch(url, {
+      ...options,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "LocalFileStudio",
+        ...(options.headers || {}),
+      },
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  }
+
+  async function checkAuthStatus() {
+    if (window.location.protocol === "file:") return;
+    try {
+      const { res, data } = await apiJson("/api/auth/status", { method: "GET", headers: { "Content-Type": "application/json" } });
+      if (res.ok) {
+        applyAuthUI(data.authenticated ? data.user : null);
+      }
+    } catch {}
+  }
+
+  async function handleEmailTokenInUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("verify_token");
+    if (!token) return false;
+    try {
+      window.history.replaceState({}, "", window.location.pathname);
+    } catch {}
+    sessionStorage.removeItem("lfc_guest");
+    authGateCard.classList.remove("hidden");
+    switchAuthMode("register");
+    showAuthNotice("Verifying your email address...");
+    try {
+      const { res, data } = await apiJson("/api/auth/verify", {
+        method: "POST",
+        body: JSON.stringify({ token }),
+      });
+      if (!res.ok) {
+        openVerifyBox();
+        showAuthError(data.error || "Verification link expired or invalid. Request a new code below.");
+        return true;
+      }
+      applyAuthUI(data.user);
+      clearAuthAlerts();
+      return true;
+    } catch {
+      openVerifyBox();
+      showAuthError("Could not complete email verification.");
+      return true;
+    }
+  }
+
+  async function fetchHistory() {
+    if (!currentUser) return;
+    try {
+      const res = await fetch("/api/history", {
+        method: "GET",
+        headers: { "X-Requested-With": "LocalFileStudio" },
+        cache: "no-store",
+      });
+      if (res.status === 401) {
+        applyAuthUI(null);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return;
+      renderHistory(data.tasks || []);
+    } catch {}
+  }
+
+  function renderHistory(tasks) {
+    historyList.replaceChildren();
+    historyEmpty.classList.toggle("hidden", tasks.length > 0);
+    tasks.forEach((task) => {
+      const li = document.createElement("li");
+      li.className = "history-item";
+
+      const head = document.createElement("div");
+      head.className = "history-item-head";
+
+      const left = document.createElement("div");
+      const titleRow = document.createElement("div");
+      titleRow.className = "history-title-row";
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "history-title";
+      titleEl.textContent = task.job_title;
+
+      const modeChip = document.createElement("span");
+      modeChip.className = "mode-chip";
+      modeChip.textContent = task.mode;
+
+      titleRow.appendChild(titleEl);
+      titleRow.appendChild(modeChip);
+
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+      meta.textContent = `${fmtDateTime(task.created_at)} • ${task.summary} • History expires ${fmtDateTime(task.expires_at)}`;
+
+      left.appendChild(titleRow);
+      left.appendChild(meta);
+
+      const rightBtns = document.createElement("div");
+      rightBtns.className = "history-file-actions";
+      if (task.bundle_url) {
+        const zipBtn = document.createElement("button");
+        zipBtn.type = "button";
+        zipBtn.className = "bundle-btn";
+        zipBtn.textContent = "Download All (.zip)";
+        zipBtn.addEventListener("click", () => {
+          downloadProtectedFile(task.bundle_url, `${task.job_title || "task_files"}.zip`, zipBtn);
+        });
+        rightBtns.appendChild(zipBtn);
+      }
+      const delTaskBtn = document.createElement("button");
+      delTaskBtn.type = "button";
+      delTaskBtn.className = "del-small-btn";
+      delTaskBtn.textContent = "Delete History";
+      delTaskBtn.addEventListener("click", async () => {
+        const res = await fetch(`/api/history/tasks/${encodeURIComponent(task.task_id)}`, {
+          method: "DELETE",
+          headers: { "X-Requested-With": "LocalFileStudio" },
+          cache: "no-store",
+        });
+        if (res.ok) fetchHistory();
+      });
+      rightBtns.appendChild(delTaskBtn);
+
+      head.appendChild(left);
+      head.appendChild(rightBtns);
+      li.appendChild(head);
+
+      const ioBox = document.createElement("div");
+      ioBox.className = "history-io";
+
+      const inLine = document.createElement("div");
+      const inLbl = document.createElement("span");
+      inLbl.className = "history-io-label";
+      inLbl.textContent = "Uploaded filenames (not stored): ";
+      inLine.appendChild(inLbl);
+      inLine.appendChild(document.createTextNode((task.input_filenames || []).join(", ") || "—"));
+
+      const outLine = document.createElement("div");
+      const outLbl = document.createElement("span");
+      outLbl.className = "history-io-label";
+      outLbl.textContent = "Created / modified filenames: ";
+      outLine.appendChild(outLbl);
+      outLine.appendChild(document.createTextNode((task.output_filenames || []).join(", ") || "—"));
+
+      ioBox.appendChild(inLine);
+      ioBox.appendChild(outLine);
+      li.appendChild(ioBox);
+
+      const filesUl = document.createElement("ul");
+      filesUl.className = "history-files";
+      const retainedByName = new Map((task.files || []).map((f) => [f.output_filename, f]));
+      const outNames = task.output_filenames && task.output_filenames.length > 0
+        ? task.output_filenames
+        : (task.files || []).map((f) => f.output_filename);
+
+      outNames.forEach((fname) => {
+        const rf = retainedByName.get(fname);
+        const fRow = document.createElement("li");
+        fRow.className = "history-file-row";
+
+        const fInfo = document.createElement("div");
+        const fNameEl = document.createElement("strong");
+        fNameEl.textContent = fname;
+        fInfo.appendChild(fNameEl);
+
+        if (rf) {
+          const ttlBadge = document.createElement("span");
+          ttlBadge.className = "ttl-badge";
+          ttlBadge.textContent = `1-Day Retention • ${fmtTimeRemaining(rf.seconds_remaining)}`;
+          fInfo.appendChild(ttlBadge);
+
+          const sub = document.createElement("div");
+          sub.className = "result-sub";
+          sub.textContent = `${fmtBytes(rf.original_bytes)} -> ${fmtBytes(rf.output_bytes)} • ${rf.note}`;
+          fInfo.appendChild(sub);
+
+          const fActs = document.createElement("div");
+          fActs.className = "history-file-actions";
+
+          const dlBtn = document.createElement("button");
+          dlBtn.type = "button";
+          dlBtn.className = "dl-btn";
+          dlBtn.textContent = "Download";
+          dlBtn.addEventListener("click", () => downloadProtectedFile(rf.download_url, rf.output_filename, dlBtn));
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "del-small-btn";
+          delBtn.textContent = "Delete";
+          delBtn.addEventListener("click", async () => {
+            const res = await fetch(`/api/history/files/${encodeURIComponent(rf.file_id)}`, {
+              method: "DELETE",
+              headers: { "X-Requested-With": "LocalFileStudio" },
+              cache: "no-store",
+            });
+            if (res.ok) fetchHistory();
+          });
+
+          fActs.appendChild(dlBtn);
+          fActs.appendChild(delBtn);
+          fRow.appendChild(fInfo);
+          fRow.appendChild(fActs);
+        } else {
+          const expBadge = document.createElement("span");
+          expBadge.className = "ttl-badge expired";
+          expBadge.textContent = "Download expired (>24h) or not retained";
+          fInfo.appendChild(expBadge);
+          fRow.appendChild(fInfo);
+        }
+
+        filesUl.appendChild(fRow);
+      });
+
+      li.appendChild(filesUl);
+      historyList.appendChild(li);
+    });
   }
 
   function closeTicketWebSocket() {
@@ -262,6 +640,17 @@
   }
 
   async function wipeAllNow() {
+    if (currentUser) {
+      filesQueue = [];
+      currentBundleUrl = null;
+      fileInput.value = "";
+      resultsCard.classList.add("hidden");
+      resultsList.replaceChildren();
+      retentionBanner.classList.add("hidden");
+      clearError();
+      renderQueue();
+      return;
+    }
     const sid = tabSessionId;
     const tok = tabSessionToken;
     tabSessionId = null;
@@ -272,6 +661,7 @@
     fileInput.value = "";
     resultsCard.classList.add("hidden");
     resultsList.replaceChildren();
+    retentionBanner.classList.add("hidden");
     clearError();
     renderQueue();
     if (sid && tok) {
@@ -302,12 +692,13 @@
       btnEl.textContent = "Decrypting...";
     }
     try {
-      if (!tabSessionId || !tabSessionToken) {
+      const isHistoryUrl = url.startsWith("/api/history/");
+      if (!isHistoryUrl && (!tabSessionId || !tabSessionToken)) {
         throw new Error("Session expired or wiped for privacy. Re-process files to download.");
       }
       const res = await fetch(url, {
         method: "GET",
-        headers: authHeaders(),
+        headers: isHistoryUrl ? { "X-Requested-With": "LocalFileStudio" } : authHeaders(),
         cache: "no-store",
       });
       if (!res.ok) {
@@ -718,6 +1109,8 @@
     try {
       const fd = new FormData();
       filesQueue.forEach((f) => fd.append("files", f));
+      const jt = jobTitleInput.value.trim();
+      if (jt) fd.append("job_title", jt);
 
       let endpoint = "/api/convert";
       if (mode === "convert") {
@@ -892,9 +1285,257 @@
       bundleBtn.classList.add("hidden");
     }
 
+    if (data.signed_in) {
+      const warnList = data.retention_warnings || [];
+      let msg = `Saved to 7-day Task History ("${data.job_title || "Job"}") • Created outputs retained for 24 hours (uploaded inputs shredded immediately).`;
+      if (warnList.length > 0) {
+        msg += ` Note: ${warnList.join(" ")}`;
+      }
+      retentionBanner.textContent = msg;
+      retentionBanner.classList.remove("hidden");
+      wipeNowBtn.textContent = "Clear View";
+      fetchHistory();
+    } else {
+      retentionBanner.classList.add("hidden");
+      wipeNowBtn.textContent = "Wipe Data Now";
+    }
+
     resultsCard.classList.remove("hidden");
     resultsCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
+
+  authTabSignIn.addEventListener("click", () => switchAuthMode("login"));
+  authTabRegister.addEventListener("click", () => switchAuthMode("register"));
+
+  loginPwToggle.addEventListener("click", () => {
+    const show = loginPasswordInput.type === "password";
+    loginPasswordInput.type = show ? "text" : "password";
+    loginPwToggle.textContent = show ? "Hide" : "Show";
+  });
+
+  regPwToggle.addEventListener("click", () => {
+    const show = regPasswordInput.type === "password";
+    regPasswordInput.type = show ? "text" : "password";
+    regPwToggle.textContent = show ? "Hide" : "Show";
+  });
+
+  regPasswordInput.addEventListener("input", updatePasswordChecklist);
+
+  forgotPwToggleBtn.addEventListener("click", () => {
+    clearAuthAlerts();
+    if (!forgotEmailInput.value && loginEmailInput.value) {
+      forgotEmailInput.value = loginEmailInput.value.trim();
+    }
+    forgotPwBox.classList.remove("hidden");
+  });
+
+  forgotPwCancelBtn.addEventListener("click", () => {
+    clearAuthAlerts();
+    forgotPwBox.classList.add("hidden");
+  });
+
+  showVerifyBtn.addEventListener("click", () => {
+    clearAuthAlerts();
+    openVerifyBox(regEmailInput.value.trim() || loginEmailInput.value.trim());
+  });
+
+  hideVerifyBtn.addEventListener("click", () => {
+    verifyEmailBox.classList.add("hidden");
+  });
+
+  openAuthBtn.addEventListener("click", () => {
+    clearAuthAlerts();
+    authGateCard.classList.remove("hidden");
+    authGateCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+
+  jumpHistoryBtn.addEventListener("click", () => {
+    fetchHistory();
+    historyCard.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  refreshHistoryBtn.addEventListener("click", () => {
+    fetchHistory();
+  });
+
+  continueGuestBtn.addEventListener("click", () => {
+    clearAuthAlerts();
+    sessionStorage.setItem("lfc_guest", "1");
+    authGateCard.classList.add("hidden");
+  });
+
+  logoutBtn.addEventListener("click", async () => {
+    try {
+      await apiJson("/api/auth/logout", { method: "POST", body: "{}" });
+    } catch {}
+    sessionStorage.removeItem("lfc_guest");
+    applyAuthUI(null);
+    authGateCard.classList.remove("hidden");
+    switchAuthMode("login");
+    showAuthNotice("Signed out. Guest zero-retention mode or sign-in is ready.");
+  });
+
+  loginForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    clearAuthAlerts();
+    const email = loginEmailInput.value.trim();
+    const password = loginPasswordInput.value;
+    if (!email || !password) {
+      showAuthError("Please enter both your Email ID and Password.");
+      return;
+    }
+    loginSubmitBtn.disabled = true;
+    loginSubmitBtn.textContent = "Signing in...";
+    try {
+      const { res, data } = await apiJson("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      });
+      if (!res.ok) {
+        if (data.needs_verification) {
+          openVerifyBox(email);
+        }
+        showAuthError(data.error || "Sign in failed.");
+        return;
+      }
+      loginPasswordInput.value = "";
+      forgotPwBox.classList.add("hidden");
+      verifyEmailBox.classList.add("hidden");
+      applyAuthUI(data.user);
+    } catch {
+      showAuthError("Network error while signing in.");
+    } finally {
+      loginSubmitBtn.disabled = false;
+      loginSubmitBtn.textContent = "Sign In";
+    }
+  });
+
+  forgotSubmitBtn.addEventListener("click", async () => {
+    clearAuthAlerts();
+    const email = forgotEmailInput.value.trim();
+    if (!email) {
+      showAuthError("Please enter your registered Email ID.");
+      return;
+    }
+    forgotSubmitBtn.disabled = true;
+    forgotSubmitBtn.textContent = "Sending...";
+    try {
+      const { res, data } = await apiJson("/api/auth/forgot-password", {
+        method: "POST",
+        body: JSON.stringify({ email }),
+      });
+      if (!res.ok) {
+        if (data.code === "needs_verification") openVerifyBox(email);
+        showAuthError(data.error || "Could not send password email.");
+        return;
+      }
+      showAuthNotice(data.message || "Password recovery email sent.");
+    } catch {
+      showAuthError("Network error while sending password recovery email.");
+    } finally {
+      forgotSubmitBtn.disabled = false;
+      forgotSubmitBtn.textContent = "Send Password to Mail";
+    }
+  });
+
+  registerForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    clearAuthAlerts();
+    const email = regEmailInput.value.trim();
+    const password = regPasswordInput.value;
+    const confirm = regConfirmInput.value;
+    if (!email) {
+      showAuthError("Please enter a valid Email ID.");
+      return;
+    }
+    if (!updatePasswordChecklist()) {
+      showAuthError("Password must be 16+ characters with uppercase, lowercase, digit, and special character.");
+      return;
+    }
+    if (password !== confirm) {
+      showAuthError("Password and Confirm Password do not match.");
+      return;
+    }
+    regSubmitBtn.disabled = true;
+    regSubmitBtn.textContent = "Sending Verification Mail...";
+    try {
+      const { res, data } = await apiJson("/api/auth/register", {
+        method: "POST",
+        body: JSON.stringify({ email, password }),
+      });
+      if (!res.ok) {
+        showAuthError(data.error || "Registration failed.");
+        return;
+      }
+      regPasswordInput.value = "";
+      regConfirmInput.value = "";
+      updatePasswordChecklist();
+      openVerifyBox(data.email || email);
+      showAuthNotice(data.message || "Verification email sent. Check your inbox for the 6-digit code or link.");
+    } catch {
+      showAuthError("Network error while creating account.");
+    } finally {
+      regSubmitBtn.disabled = false;
+      regSubmitBtn.textContent = "Create Account & Send Verification Mail";
+    }
+  });
+
+  verifyCodeBtn.addEventListener("click", async () => {
+    clearAuthAlerts();
+    const email = verifyEmailInput.value.trim();
+    const code = verifyCodeInput.value.trim();
+    if (!email || !code) {
+      showAuthError("Enter both your Email ID and the 6-digit verification code.");
+      return;
+    }
+    verifyCodeBtn.disabled = true;
+    verifyCodeBtn.textContent = "Verifying...";
+    try {
+      const { res, data } = await apiJson("/api/auth/verify", {
+        method: "POST",
+        body: JSON.stringify({ email, code }),
+      });
+      if (!res.ok) {
+        showAuthError(data.error || "Verification failed.");
+        return;
+      }
+      verifyCodeInput.value = "";
+      verifyEmailBox.classList.add("hidden");
+      applyAuthUI(data.user);
+    } catch {
+      showAuthError("Network error during email verification.");
+    } finally {
+      verifyCodeBtn.disabled = false;
+      verifyCodeBtn.textContent = "Verify Email & Sign In";
+    }
+  });
+
+  resendVerifyBtn.addEventListener("click", async () => {
+    clearAuthAlerts();
+    const email = verifyEmailInput.value.trim();
+    if (!email) {
+      showAuthError("Please enter your Email ID first.");
+      return;
+    }
+    resendVerifyBtn.disabled = true;
+    resendVerifyBtn.textContent = "Sending...";
+    try {
+      const { res, data } = await apiJson("/api/auth/resend-verification", {
+        method: "POST",
+        body: JSON.stringify({ email }),
+      });
+      if (!res.ok) {
+        showAuthError(data.error || "Could not resend verification mail.");
+        return;
+      }
+      showAuthNotice(data.message || "Verification email resent.");
+    } catch {
+      showAuthError("Network error while resending verification mail.");
+    } finally {
+      resendVerifyBtn.disabled = false;
+      resendVerifyBtn.textContent = "Resend Verification Mail";
+    }
+  });
 
   window.addEventListener("pagehide", wipeSessionOnUnload);
   window.addEventListener("beforeunload", wipeSessionOnUnload);
@@ -905,6 +1546,7 @@
       resultsList.replaceChildren();
       renderQueue();
       checkBackendHealth();
+      checkAuthStatus();
     }
   });
   document.addEventListener("visibilitychange", () => {
@@ -917,5 +1559,8 @@
   setInterval(checkBackendHealth, 5000);
   setInterval(pingSession, 10000);
   checkBackendHealth();
+  handleEmailTokenInUrl().then((handled) => {
+    if (!handled) checkAuthStatus();
+  });
   renderQueue();
 })();

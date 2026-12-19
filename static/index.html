@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Zero-retention file converter, compressor, exact-size expander, and lossless merger for JPG, JPEG, PNG, PDF, DOC, and DOCX with instant tab-close data deletion." />
+  <meta name="description" content="Zero-retention guest mode or verified sign-in file converter, compressor, exact-size expander, and lossless merger for JPG, JPEG, PNG, PDF, DOC, and DOCX." />
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
-  <title>Local File Studio — Offline Converter, Compressor, Expander &amp; Merger</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261219-sec2" />
+  <title>Local File Studio — Converter, Compressor, Expander &amp; Merger</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261220-auth1" />
 </head>
 <body>
   <header class="topbar">
@@ -22,20 +22,146 @@
         </div>
         <div>
           <h1>Local File Studio</h1>
-          <p class="subtitle">Offline Converter, Compressor, Expander &amp; Lossless Merger</p>
+          <p class="subtitle">Converter, Compressor, Expander &amp; Lossless Merger</p>
         </div>
       </div>
 
       <div class="topbar-right">
         <span id="offlineBadge" class="status-pill">
-          <span class="dot"></span> 100% Offline • Zero-Retention Encrypted
+          <span class="dot"></span> Zero-Retention Encrypted
         </span>
-        <button id="infoBtn" class="ghost-btn" type="button">Hosting &amp; Offline Info</button>
+        <span id="accountBadge" class="account-pill">Guest Mode</span>
+        <button id="openAuthBtn" class="ghost-btn" type="button">Sign In</button>
+        <button id="jumpHistoryBtn" class="ghost-btn hidden" type="button">History (7d)</button>
+        <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign Out</button>
+        <button id="infoBtn" class="ghost-btn" type="button">Privacy &amp; Hosting Info</button>
       </div>
     </div>
   </header>
 
   <main class="container">
+    <!-- SIGN IN / CONTINUE AS GUEST GATE -->
+    <section id="authGateCard" class="workspace-card auth-gate-card">
+      <div class="auth-gate-head">
+        <div>
+          <h2>Sign In or Continue as Guest</h2>
+          <p class="subtitle-dark">
+            Sign in with a verified email to keep <strong>7-day task history</strong> &amp; <strong>1-day download retention</strong> for created files
+            (uploaded files are <strong>never</strong> stored). Or continue as Guest for instant tab-close wipe.
+          </p>
+        </div>
+        <div class="auth-mode-switch" role="tablist" aria-label="Account Mode">
+          <button id="authTabSignIn" type="button" class="auth-tab-btn active" role="tab" aria-selected="true">Sign In</button>
+          <button id="authTabRegister" type="button" class="auth-tab-btn" role="tab" aria-selected="false">Create Account &amp; Verify</button>
+        </div>
+      </div>
+
+      <div id="authNoticeBox" class="alert-success hidden" role="status"></div>
+      <div id="authErrorBox" class="alert-error hidden" role="alert"></div>
+
+      <!-- SIGN IN VIEW (2 data entry boxes + Forgot Password) -->
+      <div id="authLoginView" class="auth-panel">
+        <form id="loginForm" class="auth-form" novalidate>
+          <div class="auth-fields-grid">
+            <div class="opt-field">
+              <label for="loginEmailInput">Email ID (User ID)</label>
+              <input id="loginEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
+            </div>
+            <div class="opt-field">
+              <label for="loginPasswordInput">Password</label>
+              <div class="pw-input-wrap">
+                <input id="loginPasswordInput" class="text-input" type="password" autocomplete="current-password" placeholder="16+ chars password" required />
+                <button id="loginPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+              </div>
+            </div>
+          </div>
+          <div class="auth-actions-row">
+            <button id="loginSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign In</button>
+            <button id="forgotPwToggleBtn" type="button" class="text-btn">Forgot Password?</button>
+          </div>
+        </form>
+
+        <div id="forgotPwBox" class="sub-auth-box hidden">
+          <div class="sub-auth-head">
+            <strong>Forgot Password</strong>
+            <button id="forgotPwCancelBtn" type="button" class="text-btn">Back to Sign In</button>
+          </div>
+          <p class="helper-note mt-0">Enter your verified Email ID and we will send your password to your email.</p>
+          <div class="inline-action-row">
+            <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
+            <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send Password to Mail</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- REGISTER & VERIFY EMAIL VIEW -->
+      <div id="authRegisterView" class="auth-panel hidden">
+        <form id="registerForm" class="auth-form" novalidate>
+          <div class="auth-fields-grid">
+            <div class="opt-field">
+              <label for="regEmailInput">Email ID (Will be verified)</label>
+              <input id="regEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
+            </div>
+            <div class="opt-field">
+              <label for="regPasswordInput">Password (16+ characters)</label>
+              <div class="pw-input-wrap">
+                <input id="regPasswordInput" class="text-input" type="password" autocomplete="new-password" placeholder="At least 16 chars (Aa1!)" required />
+                <button id="regPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+              </div>
+            </div>
+            <div class="opt-field">
+              <label for="regConfirmInput">Confirm Password</label>
+              <input id="regConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
+            </div>
+          </div>
+
+          <ul id="pwRulesList" class="pw-rules">
+            <li id="ruleLen">At least 16 characters</li>
+            <li id="ruleUpper">Uppercase letter (A-Z)</li>
+            <li id="ruleLower">Lowercase letter (a-z)</li>
+            <li id="ruleDigit">Number / digit (0-9)</li>
+            <li id="ruleSpecial">Special character (!@#$%...)</li>
+          </ul>
+
+          <div class="auth-actions-row">
+            <button id="regSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Create Account &amp; Send Verification Mail</button>
+            <button id="showVerifyBtn" type="button" class="text-btn">Already have a verification code?</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- EMAIL VERIFICATION CODE BOX -->
+      <div id="verifyEmailBox" class="sub-auth-box hidden">
+        <div class="sub-auth-head">
+          <strong>Verify Your Email ID</strong>
+          <button id="hideVerifyBtn" type="button" class="text-btn">Close</button>
+        </div>
+        <p class="helper-note mt-0">Enter the 6-digit verification code sent to your email (or click the verification link in your inbox).</p>
+        <div class="auth-fields-grid mt-12">
+          <div class="opt-field">
+            <label for="verifyEmailInput">Email ID</label>
+            <input id="verifyEmailInput" class="text-input" type="email" placeholder="you@example.com" />
+          </div>
+          <div class="opt-field">
+            <label for="verifyCodeInput">6-Digit Verification Code</label>
+            <input id="verifyCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+          </div>
+        </div>
+        <div class="auth-actions-row">
+          <button id="verifyCodeBtn" type="button" class="primary-btn compact-btn">Verify Email &amp; Sign In</button>
+          <button id="resendVerifyBtn" type="button" class="ghost-dark-btn">Resend Verification Mail</button>
+        </div>
+      </div>
+
+      <div class="guest-divider"><span>or</span></div>
+
+      <div class="guest-row">
+        <button id="continueGuestBtn" type="button" class="guest-btn">
+          Continue as Guest (Zero-Retention • Delete on Tab Close)
+        </button>
+      </div>
+    </section>
+
     <nav class="mode-tabs mode-tabs-4" role="tablist" aria-label="Tool Mode">
       <button class="tab-btn active" data-mode="convert" type="button" role="tab" aria-selected="true">
         <span class="tab-title">Convert Files</span>
@@ -56,6 +182,11 @@
     </nav>
 
     <section class="workspace-card">
+      <div class="job-title-bar">
+        <label for="jobTitleInput">Job Title <span class="label-hint">(saved to 7-day history when signed in; auto-named if blank)</span></label>
+        <input id="jobTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g., Passport Scan PDF Conversion (optional)" />
+      </div>
+
       <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop files here or click to select">
         <input id="fileInput" type="file" multiple accept=".jpg,.jpeg,.png,.doc,.docx,.pdf" hidden />
         <div class="drop-icon" aria-hidden="true">
@@ -375,34 +506,53 @@
           <button id="bundleBtn" class="bundle-btn hidden" type="button">Download All (.zip)</button>
         </div>
       </div>
+      <div id="retentionBanner" class="retention-banner hidden"></div>
       <ul id="resultsList" class="results-list"></ul>
+    </section>
+
+    <!-- SIGNED-IN 7-DAY TASK HISTORY & 1-DAY RETAINED DOWNLOADS -->
+    <section id="historyCard" class="workspace-card hidden">
+      <div class="results-header">
+        <div>
+          <h3>Task History (Last 7 Days) &amp; 1-Day Retained Downloads</h3>
+          <p class="subtitle-dark">
+            Uploaded input files are <strong>never</strong> stored and are shredded immediately. Only newly created or modified files are encrypted and kept for <strong>24 hours</strong>.
+          </p>
+        </div>
+        <div class="results-actions">
+          <button id="refreshHistoryBtn" class="ghost-dark-btn" type="button">Refresh History</button>
+        </div>
+      </div>
+      <div id="historyEmpty" class="history-empty hidden">No tasks recorded in the last 7 days yet.</div>
+      <ul id="historyList" class="history-list"></ul>
     </section>
   </main>
 
   <dialog id="infoDialog" class="info-dialog">
     <div class="dialog-head">
-      <h3>Local Hosting, Security &amp; Zero-Retention Guarantee</h3>
+      <h3>Privacy, Account Retention &amp; Hosting Info</h3>
       <button id="closeDialogBtn" class="text-btn" type="button">Close</button>
     </div>
     <div class="dialog-body">
-      <p><strong>Internet Required?</strong> <span class="badge-green">No — 0% Internet Needed</span></p>
-      <p>All processing runs directly on your PC using local Python libraries and Microsoft Word. No files ever leave your computer.</p>
-      <h4>Privacy &amp; Permanent Auto-Deletion</h4>
+      <h4>Guest Mode vs Signed-In Mode</h4>
       <ul>
-        <li><strong>Zero Storage:</strong> Uploaded input files and temp files are permanently overwritten (random + zeros) and deleted immediately after processing finishes.</li>
-        <li><strong>Per-Tab Ephemeral AES-256-GCM Encryption:</strong> Outputs ready for download are encrypted in volatile RAM with a per-tab key bound to your session token and IP.</li>
-        <li><strong>Instant Wipe on Tab Close:</strong> Closing or refreshing the tab automatically triggers immediate wipe of keys, memory buffers, and any temporary files (with a 90s heartbeat backup reaper if the browser crashes).</li>
-        <li><strong>Anti-Bot, Anti-Phishing &amp; Anti-CSRF:</strong> Protected by strict Host, Origin, `Sec-Fetch-Site`, CSP (`frame-ancestors 'none'`), magic-byte file checks, and rate limiting.</li>
+        <li><strong>Continue as Guest (Zero-Retention):</strong> Uploaded inputs and created outputs stay solely in volatile per-tab RAM encrypted with AES-256-GCM and are permanently wiped immediately on tab close or refresh.</li>
+        <li><strong>Signed-In Mode (Verified Email):</strong> Uploaded input files are <strong>still NEVER stored</strong> and are shredded immediately on disk right after processing. Only <strong>created or modified output files</strong> are encrypted with AES-256-GCM and retained for <strong>1 day (24 hours)</strong> so you can close the tab and download them within 24 hours.</li>
+        <li><strong>7-Day Task History:</strong> Records your Job Title, exact uploaded filenames (names only, zero bytes), and created filenames for up to 7 days, then auto-purges.</li>
+      </ul>
+      <h4>Security Defenses</h4>
+      <ul>
+        <li><strong>Email Verification &amp; Strong Passwords:</strong> User IDs are verified email addresses; passwords require 16+ characters with uppercase, lowercase, digit, and special characters.</li>
+        <li><strong>Anti-Bot, Anti-Phishing &amp; Anti-CSRF:</strong> Protected by strict Host, Origin, <code>Sec-Fetch-Site</code>, CSP (<code>frame-ancestors 'none'</code>), magic-byte file checks, and rate limiting.</li>
       </ul>
       <h4>Ways to Host &amp; Launch Locally</h4>
       <ul>
-        <li><strong>On-Demand Launcher (Localhost Only):</strong> Double-click <code>C:\LocalFileConverter\Start-LocalFileConverter.bat</code> whenever needed. Close its console window when finished to free 100% of RAM.</li>
-        <li><strong>Home Wi-Fi / LAN Mode:</strong> Double-click <code>C:\LocalFileConverter\Start-LAN.bat</code> to access from your phone/tablet on the same Private Wi-Fi (each tab session stays strictly isolated).</li>
-        <li><strong>Standalone Window Mode:</strong> Launch Edge or Chrome with <code>--app=http://127.0.0.1:8765</code> for a native app-style window.</li>
+        <li><strong>On-Demand Launcher (Localhost Only):</strong> Double-click <code>C:\LocalFileConverter\Start-LocalFileConverter.bat</code> whenever needed.</li>
+        <li><strong>Home Wi-Fi / LAN Mode:</strong> Double-click <code>C:\LocalFileConverter\Start-LAN.bat</code> to access from your phone/tablet on the same Wi-Fi.</li>
       </ul>
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261219-sec2"></script>
+  <script src="/static/app.js?v=20261220-auth1"></script>
 </body>
 </html>
