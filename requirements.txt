@@ -7,3 +7,4 @@ pillow
 pymupdf
 lxml
 psycopg[binary]>=3.2
+pg8000>=1.31

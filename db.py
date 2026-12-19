@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import ssl
 import threading
 import time
+import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -12,10 +14,44 @@ try:
     import psycopg
     from psycopg.rows import dict_row
     HAS_PSYCOPG = True
-except ImportError:
+except Exception:
     psycopg = None  # type: ignore[assignment]
     dict_row = None  # type: ignore[assignment]
     HAS_PSYCOPG = False
+
+try:
+    import pg8000.dbapi as pg8000_dbapi
+    HAS_PG8000 = True
+except Exception:
+    pg8000_dbapi = None  # type: ignore[assignment]
+    HAS_PG8000 = False
+
+
+def load_local_env_files(app_dir: Path) -> None:
+    """Loads .env and .env.local into os.environ without overriding already-set environment variables."""
+    for fname in (".env", ".env.local"):
+        fpath = app_dir / fname
+        if not fpath.is_file():
+            continue
+        try:
+            for raw_line in fpath.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if not key:
+                    continue
+                if len(val) >= 2 and ((val[0] == val[-1] == '"') or (val[0] == val[-1] == "'")):
+                    val = val[1:-1]
+                os.environ.setdefault(key, val)
+        except OSError:
+            pass
 
 
 def _resolve_database_url() -> str:
@@ -33,10 +69,12 @@ class Database:
 
     def __init__(self, app_dir: Path, database_url: str | None = None, sqlite_path: Path | None = None) -> None:
         self.app_dir = app_dir
+        if database_url is None:
+            load_local_env_files(app_dir)
         self.database_url = (database_url if database_url is not None else _resolve_database_url()).strip()
         if self.database_url:
-            if not HAS_PSYCOPG:
-                raise RuntimeError("psycopg[binary] is required when DATABASE_URL is configured.")
+            if not HAS_PSYCOPG and not HAS_PG8000:
+                raise RuntimeError("psycopg[binary] or pg8000 is required when DATABASE_URL is configured.")
             self.backend = "postgres"
             self.sqlite_path = None
         else:
@@ -53,12 +91,26 @@ class Database:
         return sql
 
     def _connect_pg(self):
-        assert psycopg is not None
-        return psycopg.connect(
-            self.database_url,
-            connect_timeout=15,
-            row_factory=dict_row,
-            autocommit=False,
+        if HAS_PSYCOPG and psycopg is not None:
+            return psycopg.connect(
+                self.database_url,
+                connect_timeout=15,
+                row_factory=dict_row,
+                autocommit=False,
+            )
+        assert pg8000_dbapi is not None
+        parsed = urllib.parse.urlparse(self.database_url)
+        q = urllib.parse.parse_qs(parsed.query)
+        sslmode = (q.get("sslmode", ["require"])[0] or "require").strip().lower()
+        ssl_ctx = None if sslmode == "disable" else ssl.create_default_context()
+        return pg8000_dbapi.connect(
+            user=urllib.parse.unquote(parsed.username or ""),
+            password=urllib.parse.unquote(parsed.password or ""),
+            host=parsed.hostname or "localhost",
+            port=parsed.port or 5432,
+            database=urllib.parse.unquote((parsed.path or "/neondb").lstrip("/") or "neondb"),
+            ssl_context=ssl_ctx,
+            timeout=15,
         )
 
     def _connect_sqlite(self) -> sqlite3.Connection:
@@ -219,6 +271,15 @@ class Database:
             cur.close()
             return rc
 
+    @staticmethod
+    def _row_to_dict(cur: Any, row: Any) -> dict[str, Any]:
+        if isinstance(row, dict):
+            return dict(row)
+        if hasattr(row, "keys"):
+            return dict(row)
+        cols = [d[0] for d in (cur.description or ())]
+        return dict(zip(cols, row))
+
     def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         self.init_schema()
         q = self._adapt_sql(sql)
@@ -226,10 +287,9 @@ class Database:
             cur = conn.cursor()
             cur.execute(q, params)
             row = cur.fetchone()
+            out = self._row_to_dict(cur, row) if row is not None else None
             cur.close()
-            if row is None:
-                return None
-            return dict(row)
+            return out
 
     def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         self.init_schema()
@@ -238,8 +298,9 @@ class Database:
             cur = conn.cursor()
             cur.execute(q, params)
             rows = cur.fetchall()
+            out = [self._row_to_dict(cur, r) for r in rows]
             cur.close()
-            return [dict(r) for r in rows]
+            return out
 
     @staticmethod
     def to_blob(data: bytes) -> Any:

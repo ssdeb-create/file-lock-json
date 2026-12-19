@@ -48,7 +48,7 @@ from auth_service import (
     HISTORY_RETENTION_SECONDS,
     normalize_email,
 )
-from db import Database
+from db import Database, load_local_env_files
 from mailer import EmailConfigError, EmailDeliveryError, EmailService
 
 try:
@@ -109,6 +109,7 @@ STRICT_IP_BINDING = os.environ.get("LFC_STRICT_IP_BINDING", "true").strip().lowe
 _REAPER_STOP = threading.Event()
 
 AUTH_COOKIE_NAME = "lfc_auth"
+load_local_env_files(APP_DIR)
 DB = Database(APP_DIR)
 EMAIL_SERVICE = EmailService()
 AUTH_SERVICE = AuthRetentionService(APP_DIR, DB, EMAIL_SERVICE)

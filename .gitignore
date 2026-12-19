@@ -11,3 +11,6 @@ Phone-Link.txt
 Phone-Link.url
 .env
 .pytest_cache/
+.neon
+node_modules/
+.env.local
