@@ -2838,9 +2838,10 @@ async def ws_ticket(websocket: WebSocket):
 async def home(request):
     if GOOGLE_SITE_VERIFICATION:
         html_txt = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        meta_tag = f'  <meta name="google-site-verification" content="{GOOGLE_SITE_VERIFICATION}" />\n</head>'
-        html_txt = html_txt.replace("</head>", meta_tag, 1)
-        return HTMLResponse(html_txt)
+        if 'name="google-site-verification"' not in html_txt:
+            meta_tag = f'  <meta name="google-site-verification" content="{GOOGLE_SITE_VERIFICATION}" />\n</head>'
+            html_txt = html_txt.replace("</head>", meta_tag, 1)
+            return HTMLResponse(html_txt)
     return FileResponse(STATIC_DIR / "index.html")
 
 
