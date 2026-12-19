@@ -25,6 +25,7 @@
   const logoutBtn = document.getElementById("logoutBtn");
 
   const authGateCard = document.getElementById("authGateCard");
+  const workspaceSection = document.getElementById("workspaceSection");
   const authNoticeBox = document.getElementById("authNoticeBox");
   const authErrorBox = document.getElementById("authErrorBox");
 
@@ -257,6 +258,7 @@
     if (currentUser) {
       sessionStorage.removeItem("lfc_guest");
       authGateCard.classList.add("hidden");
+      workspaceSection.classList.remove("hidden");
       accountBadge.textContent = `Signed In: ${currentUser.email}`;
       accountBadge.classList.add("signed-in");
       openAuthBtn.classList.add("hidden");
@@ -268,17 +270,18 @@
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
       fetchHistory();
     } else {
+      const isGuestActive = sessionStorage.getItem("lfc_guest") === "1";
       accountBadge.textContent = "Guest Mode";
       accountBadge.classList.remove("signed-in");
-      openAuthBtn.classList.remove("hidden");
+      openAuthBtn.classList.toggle("hidden", !isGuestActive);
       jumpHistoryBtn.classList.add("hidden");
       openChangePwBtn.classList.add("hidden");
       logoutBtn.classList.add("hidden");
       historyCard.classList.add("hidden");
       historyList.replaceChildren();
       wipeNowBtn.textContent = "Wipe Data Now";
-      const isGuestActive = sessionStorage.getItem("lfc_guest") === "1";
       authGateCard.classList.toggle("hidden", isGuestActive);
+      workspaceSection.classList.toggle("hidden", !isGuestActive);
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
     }
   }
@@ -1422,7 +1425,8 @@
 
   openAuthBtn.addEventListener("click", () => {
     clearAuthAlerts();
-    authGateCard.classList.remove("hidden");
+    sessionStorage.removeItem("lfc_guest");
+    applyAuthUI(null);
     authGateCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
   });
 
@@ -1438,7 +1442,7 @@
   continueGuestBtn.addEventListener("click", () => {
     clearAuthAlerts();
     sessionStorage.setItem("lfc_guest", "1");
-    authGateCard.classList.add("hidden");
+    applyAuthUI(null);
   });
 
   logoutBtn.addEventListener("click", async () => {

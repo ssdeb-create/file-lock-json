@@ -466,6 +466,7 @@ class AuthAndRetentionTests(unittest.TestCase):
         self.assertIn("Sign In / Sign Up", r_home.text)
         self.assertIn("1st-Time Users", r_home.text)
         self.assertIn("Change Password", r_home.text)
+        self.assertIn('id="workspaceSection" class="hidden"', r_home.text)
         r = self.client.get("/api/auth/status")
         self.assertEqual(r.status_code, 403)
         r_ok = self.client.get("/api/auth/status", headers=self._headers())
