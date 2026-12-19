@@ -155,7 +155,11 @@ class AuthRetentionService:
         raw = (explicit if explicit is not None else os.environ.get("LFC_AUTH_MASTER_KEY", "")).strip()
         if raw:
             return _decode_master_secret(raw)
-        is_render = bool(os.environ.get("RENDER", "").strip() or os.environ.get("RENDER_SERVICE_ID", "").strip())
+        is_render = bool(
+            os.environ.get("RENDER", "").strip()
+            or os.environ.get("RENDER_SERVICE_ID", "").strip()
+            or os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+        )
         if is_render:
             return b""
         key_file = self.app_dir / ".lfc_master.key"

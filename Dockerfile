@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    LFC_SQLITE_PATH=/app/data/local_studio.db
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libreoffice-writer \
@@ -21,7 +22,7 @@ COPY --chown=appuser:appgrp mailer.py /app/mailer.py
 COPY --chown=appuser:appgrp auth_service.py /app/auth_service.py
 COPY --chown=appuser:appgrp static /app/static
 
-RUN mkdir -p /app/jobs && chown -R appuser:appgrp /app/jobs
+RUN mkdir -p /app/jobs /app/data && chown -R appuser:appgrp /app/jobs /app/data
 
 USER appuser
 

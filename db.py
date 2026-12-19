@@ -82,6 +82,9 @@ class Database:
             env_sqlite = os.environ.get("LFC_SQLITE_PATH", "").strip()
             self.sqlite_path = sqlite_path or (Path(env_sqlite) if env_sqlite else (app_dir / "local_studio.db"))
         self._sqlite_lock = threading.RLock()
+        self._pg_lock = threading.RLock()
+        self._pg_conn: Any = None
+        self._pg_last_used: float = 0.0
         self._init_lock = threading.Lock()
         self._initialized = False
 
@@ -123,36 +126,57 @@ class Database:
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
+    def _discard_pg_conn(self) -> None:
+        conn = self._pg_conn
+        self._pg_conn = None
+        self._pg_last_used = 0.0
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _acquire_pg_conn(self):
+        if self._pg_conn is not None:
+            if (time.monotonic() - self._pg_last_used) > 30.0:
+                try:
+                    cur = self._pg_conn.cursor()
+                    cur.execute("SELECT 1")
+                    cur.fetchone()
+                    cur.close()
+                except Exception:
+                    self._discard_pg_conn()
+            if self._pg_conn is not None:
+                return self._pg_conn
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                conn = self._connect_pg()
+                self._pg_conn = conn
+                self._pg_last_used = time.monotonic()
+                return conn
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.35)
+        assert last_exc is not None
+        raise last_exc
+
     @contextmanager
     def connection(self) -> Iterator[Any]:
         if self.backend == "postgres":
-            last_exc: Exception | None = None
-            conn = None
-            for attempt in range(2):
+            with self._pg_lock:
+                conn = self._acquire_pg_conn()
                 try:
-                    conn = self._connect_pg()
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt == 0:
-                        time.sleep(0.35)
-            if conn is None:
-                assert last_exc is not None
-                raise last_exc
-            try:
-                yield conn
-                conn.commit()
-            except Exception:
-                try:
-                    conn.rollback()
+                    yield conn
+                    conn.commit()
+                    self._pg_last_used = time.monotonic()
                 except Exception:
-                    pass
-                raise
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        self._discard_pg_conn()
+                    raise
         else:
             with self._sqlite_lock:
                 conn = self._connect_sqlite()
