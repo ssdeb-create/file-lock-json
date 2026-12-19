@@ -23,9 +23,3 @@ services:
         sync: false
       - key: LFC_GMAIL_WEBHOOK_TOKEN
         sync: false
-      - key: LFC_RESEND_API_KEY
-        sync: false
-      - key: LFC_BREVO_API_KEY
-        sync: false
-      - key: LFC_EMAIL_FROM
-        sync: false
