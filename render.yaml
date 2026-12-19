@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: file-lock-json
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: LFC_TRUST_PROXY_IP
+        value: "true"
+      - key: LFC_STRICT_IP_BINDING
+        value: "false"
+      - key: LFC_ALLOWED_HOSTS
+        value: "file-lock-json.onrender.com"
+      - key: LFC_GOOGLE_SITE_VERIFICATION
+        value: ""

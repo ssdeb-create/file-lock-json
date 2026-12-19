@@ -1,0 +1,7 @@
+jobs/
+__pycache__/
+*.pyc
+*.log
+Phone-Link.txt
+Phone-Link.url
+.env

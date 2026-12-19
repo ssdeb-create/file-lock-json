@@ -1,0 +1,3306 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+import gc
+import hmac
+import io
+import json
+import math
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+import pymupdf
+import uvicorn
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from lxml import etree
+from PIL import Image, ImageOps
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.staticfiles import StaticFiles
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+try:
+    import pythoncom
+    import win32com.client
+    HAS_WIN32_WORD = True
+except ImportError:
+    pythoncom = None  # type: ignore[assignment]
+    win32com = None  # type: ignore[assignment]
+    HAS_WIN32_WORD = False
+
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = APP_DIR / "static"
+JOBS_DIR = APP_DIR / "jobs"
+JOBS_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+SUPPORTED_INPUT_EXTS = {".jpg", ".jpeg", ".png", ".doc", ".docx", ".pdf"}
+SUPPORTED_TARGET_FORMATS = {"jpg", "jpeg", "png", "doc", "docx", "pdf"}
+IMAGE_FORMATS = {"jpg", "jpeg", "png"}
+DOC_FORMATS = {"doc", "docx"}
+
+_WORD_LOCK = threading.Lock()
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+MAX_EXPAND_BYTES = 200 * 1024 * 1024
+MAX_EXPAND_IMG_DIM = 8192
+MAX_EXPAND_IMG_PIXELS = 48_000_000
+
+Image.MAX_IMAGE_PIXELS = 89_478_485
+
+MAX_UPLOAD_FILES = 25
+MAX_UPLOAD_FILE_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_TOTAL_BYTES = 250 * 1024 * 1024
+MAX_ZIP_UNCOMPRESSED_BYTES = 500 * 1024 * 1024
+MAX_RAM_VAULT_BYTES = 64 * 1024 * 1024
+SESSION_HEARTBEAT_TTL_SECONDS = 90
+WS_DISCONNECT_GRACE_SECONDS = 8.0
+MAX_ACTIVE_SESSIONS = 128
+
+_SESSIONS_LOCK = threading.Lock()
+_SESSIONS: dict[str, dict[str, Any]] = {}
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+_ALLOWED_HOSTNAMES: set[str] = {"127.0.0.1", "localhost", "::1"}
+for _env_h in os.environ.get("LFC_ALLOWED_HOSTS", "").split(","):
+    _cleaned_h = _env_h.strip().lower()
+    if _cleaned_h:
+        _ALLOWED_HOSTNAMES.add(_cleaned_h)
+_render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
+if _render_host:
+    _ALLOWED_HOSTNAMES.add(_render_host)
+_fly_app = os.environ.get("FLY_APP_NAME", "").strip().lower()
+if _fly_app:
+    _ALLOWED_HOSTNAMES.add(f"{_fly_app}.fly.dev")
+GOOGLE_SITE_VERIFICATION = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("LFC_GOOGLE_SITE_VERIFICATION", "").strip())
+TRUST_PROXY_IP = os.environ.get("LFC_TRUST_PROXY_IP", "false").strip().lower() in {"1", "true", "yes"}
+STRICT_IP_BINDING = os.environ.get("LFC_STRICT_IP_BINDING", "true").strip().lower() in {"1", "true", "yes"}
+_REAPER_STOP = threading.Event()
+
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+PIC_NS = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+
+
+def sanitize_filename(name: str) -> str:
+    base = Path(name or "file").name
+    cleaned = re.sub(r"[^A-Za-z0-9._ -]", "_", base).strip(" .")
+    if not cleaned:
+        return "file"
+    p = Path(cleaned)
+    stem = p.stem.strip(" .") or "file"
+    return f"{stem}{p.suffix.lower()}"
+
+
+def secure_delete_file(path: Path) -> None:
+    """Permanently overwrites file bytes (random + zeros), flushes, renames, and unlinks."""
+    try:
+        if not path.exists() or not path.is_file():
+            return
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        sz = path.stat().st_size
+        if sz > 0:
+            chunk_size = 1024 * 1024
+            with open(path, "r+b", buffering=0) as fh:
+                for fill_mode in ("rand", "zero"):
+                    fh.seek(0)
+                    rem = sz
+                    while rem > 0:
+                        n = min(chunk_size, rem)
+                        fh.write(os.urandom(n) if fill_mode == "rand" else (b"\x00" * n))
+                        rem -= n
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                fh.seek(0)
+                fh.truncate(0)
+                fh.flush()
+                os.fsync(fh.fileno())
+        scrub_path = path.parent / f".w_{secrets.token_hex(8)}"
+        try:
+            path.rename(scrub_path)
+            scrub_path.unlink(missing_ok=True)
+        except OSError:
+            path.unlink(missing_ok=True)
+    except OSError:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def secure_delete_dir(dir_path: Path) -> None:
+    """Recursively shreds every file and scrubs/removes directory entries."""
+    if not dir_path.exists():
+        return
+    try:
+        for root, dirs, files in os.walk(dir_path, topdown=False):
+            root_p = Path(root)
+            for fname in files:
+                secure_delete_file(root_p / fname)
+            for dname in dirs:
+                dp = root_p / dname
+                try:
+                    scrub_dp = root_p / f".d_{secrets.token_hex(6)}"
+                    dp.rename(scrub_dp)
+                    scrub_dp.rmdir()
+                except OSError:
+                    try:
+                        dp.rmdir()
+                    except OSError:
+                        pass
+        scrub_root = dir_path.parent / f".d_{secrets.token_hex(6)}"
+        try:
+            dir_path.rename(scrub_root)
+            scrub_root.rmdir()
+        except OSError:
+            dir_path.rmdir()
+    except OSError:
+        shutil.rmtree(dir_path, ignore_errors=True)
+
+
+def wipe_all_jobs_on_disk() -> None:
+    if not JOBS_DIR.exists():
+        return
+    for entry in list(JOBS_DIR.iterdir()):
+        if entry.is_dir():
+            secure_delete_dir(entry)
+        else:
+            secure_delete_file(entry)
+
+
+def _wipe_job_dict(job_entry: dict[str, Any]) -> None:
+    files_map = job_entry.get("files", {})
+    for finfo in files_map.values():
+        finfo["ct"] = None
+        enc_path = finfo.get("enc_path")
+        if enc_path is not None:
+            secure_delete_file(Path(enc_path))
+            finfo["enc_path"] = None
+    files_map.clear()
+
+
+def _wipe_session_jobs_unlocked(sess: dict[str, Any]) -> None:
+    jobs_map = sess.get("jobs", {})
+    for jentry in jobs_map.values():
+        _wipe_job_dict(jentry)
+    jobs_map.clear()
+
+
+def wipe_session(session_id: str) -> bool:
+    with _SESSIONS_LOCK:
+        sess = _SESSIONS.pop(session_id, None)
+    if not sess:
+        return False
+    sess["wiped"] = True
+    _wipe_session_jobs_unlocked(sess)
+    key_buf = sess.get("aes_key")
+    if isinstance(key_buf, bytearray):
+        for i in range(len(key_buf)):
+            key_buf[i] = 0
+    gc.collect()
+    return True
+
+
+def _reap_expired_sessions_once() -> None:
+    now = time.time()
+    expired_ids: list[str] = []
+    with _SESSIONS_LOCK:
+        for sid, sess in _SESSIONS.items():
+            if sess.get("active_jobs", 0) > 0:
+                continue
+            if sess.get("ws_connected"):
+                continue
+            ws_disc = sess.get("ws_disconnected_at")
+            if ws_disc is not None:
+                if (now - ws_disc) > WS_DISCONNECT_GRACE_SECONDS:
+                    expired_ids.append(sid)
+            elif (now - sess.get("last_seen", 0)) > SESSION_HEARTBEAT_TTL_SECONDS:
+                expired_ids.append(sid)
+    for sid in expired_ids:
+        wipe_session(sid)
+
+
+def _reaper_loop() -> None:
+    while not _REAPER_STOP.wait(3.0):
+        try:
+            _reap_expired_sessions_once()
+        except Exception:
+            pass
+
+
+def create_job_dir() -> tuple[str, Path]:
+    job_id = secrets.token_urlsafe(24)
+    job_dir = JOBS_DIR / f"tmp_{secrets.token_hex(16)}"
+    (job_dir / "in").mkdir(parents=True, exist_ok=True)
+    (job_dir / "out").mkdir(parents=True, exist_ok=True)
+    return job_id, job_dir
+
+
+def strip_xml_invalid(text: str) -> str:
+    return _XML_CTRL_RE.sub("", text or "")
+
+
+def open_image_normalized(path: Path) -> Image.Image:
+    with Image.open(path) as im:
+        normalized = ImageOps.exif_transpose(im)
+        normalized.load()
+        return normalized
+
+
+def save_image_as_format(im: Image.Image, out_path: Path, fmt: str, quality: int = 92) -> None:
+    fmt_lower = fmt.lower()
+    if fmt_lower in {"jpg", "jpeg"}:
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            rgb = bg
+        elif im.mode != "RGB":
+            rgb = im.convert("RGB")
+        else:
+            rgb = im
+        rgb.save(out_path, format="JPEG", quality=quality, optimize=True)
+    elif fmt_lower == "png":
+        if im.mode == "P" and "transparency" not in im.info:
+            out_im = im.convert("RGB")
+        elif im.mode not in ("RGB", "RGBA", "L", "LA"):
+            out_im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+        else:
+            out_im = im
+        out_im.save(out_path, format="PNG", optimize=True)
+    else:
+        raise ValueError(f"Unsupported image output format: {fmt}")
+
+
+def images_to_pdf(image_paths: list[Path], out_pdf: Path, page_size: str = "fit") -> None:
+    doc = pymupdf.open()
+    try:
+        for img_path in image_paths:
+            with open_image_normalized(img_path) as im:
+                buf = io.BytesIO()
+                # Preserve lossless PNG for crisp graphics or convert RGBA cleanly
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    bg.save(buf, format="PNG", optimize=True)
+                else:
+                    im.convert("RGB").save(buf, format="PNG", optimize=True)
+                img_bytes = buf.getvalue()
+                w_px, h_px = im.size
+
+            if page_size == "a4":
+                # Portrait or landscape A4 matching image orientation
+                a4_w, a4_h = 595.0, 842.0
+                if w_px > h_px:
+                    pw, ph = a4_h, a4_w
+                else:
+                    pw, ph = a4_w, a4_h
+                margin = 24.0
+                avail_w = pw - 2 * margin
+                avail_h = ph - 2 * margin
+                scale = min(avail_w / max(w_px, 1), avail_h / max(h_px, 1))
+                draw_w = w_px * scale
+                draw_h = h_px * scale
+                x0 = (pw - draw_w) / 2.0
+                y0 = (ph - draw_h) / 2.0
+                rect = pymupdf.Rect(x0, y0, x0 + draw_w, y0 + draw_h)
+            else:
+                # Fit page to image at 96 DPI (clamped nicely if huge)
+                pw = max(72.0, w_px * 72.0 / 96.0)
+                ph = max(72.0, h_px * 72.0 / 96.0)
+                rect = pymupdf.Rect(0, 0, pw, ph)
+
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_image(rect, stream=img_bytes)
+
+        doc.save(out_pdf, garbage=3, deflate=True)
+    finally:
+        doc.close()
+
+
+def pdf_to_images(pdf_path: Path, out_dir: Path, base_stem: str, fmt: str, dpi: int = 200) -> list[Path]:
+    ext = fmt.lower()
+    outputs: list[Path] = []
+    doc = pymupdf.open(pdf_path)
+    try:
+        total = len(doc)
+        if total == 0:
+            raise ValueError("PDF contains zero pages.")
+        zoom = dpi / 72.0
+        matrix = pymupdf.Matrix(zoom, zoom)
+        for idx, page in enumerate(doc, start=1):
+            pix = page.get_pixmap(matrix=matrix, alpha=False)
+            im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            suffix = f"_page_{idx:03d}" if total > 1 else ""
+            out_path = out_dir / f"{base_stem}{suffix}.{ext}"
+            save_image_as_format(im, out_path, ext, quality=92)
+            outputs.append(out_path)
+    finally:
+        doc.close()
+    return outputs
+
+
+def _run_word_com(action_fn):
+    if not HAS_WIN32_WORD:
+        raise RuntimeError("Microsoft Word COM automation is only available on Windows hosts.")
+    with _WORD_LOCK:
+        pythoncom.CoInitialize()
+        word = None
+        try:
+            word = win32com.client.DispatchEx("Word.Application")
+            word.Visible = False
+            word.DisplayAlerts = 0
+            return action_fn(word)
+        finally:
+            if word is not None:
+                try:
+                    word.Quit(False)
+                except Exception:
+                    pass
+            pythoncom.CoUninitialize()
+
+
+def _libreoffice_convert(src_path: Path, out_path: Path, target_fmt: str) -> None:
+    lo_bin = shutil.which("soffice") or shutil.which("libreoffice")
+    if not lo_bin:
+        raise RuntimeError(
+            f"Converting .{src_path.suffix.lstrip('.')} to .{target_fmt} requires Microsoft Word (Windows) or LibreOffice (Linux/macOS)."
+        )
+    res = subprocess.run(
+        [lo_bin, "--headless", "--norestore", "--nolockcheck", "--convert-to", target_fmt.lower(), "--outdir", str(out_path.parent), str(src_path)],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Document conversion failed ({res.returncode}).")
+    produced = out_path.parent / f"{src_path.stem}.{target_fmt.lower()}"
+    if not produced.is_file():
+        raise RuntimeError("Document conversion produced no output file.")
+    if produced.resolve() != out_path.resolve():
+        shutil.move(str(produced), str(out_path))
+
+
+def images_to_word(image_paths: list[Path], out_path: Path, target_fmt: str, work_dir: Path) -> None:
+    fmt_code = 0 if target_fmt.lower() == "doc" else 16
+
+    # Normalize images to PNG/JPEG on disk first (handles EXIF orientation cleanly)
+    prepped: list[Path] = []
+    for idx, img_path in enumerate(image_paths):
+        with open_image_normalized(img_path) as im:
+            tmp_img = work_dir / f"_word_img_{idx}.png"
+            save_image_as_format(im, tmp_img, "png")
+            prepped.append(tmp_img)
+
+    def _job(word):
+        doc = word.Documents.Add()
+        try:
+            doc.PageSetup.LeftMargin = 36
+            doc.PageSetup.RightMargin = 36
+            doc.PageSetup.TopMargin = 36
+            doc.PageSetup.BottomMargin = 36
+            max_w = doc.PageSetup.PageWidth - doc.PageSetup.LeftMargin - doc.PageSetup.RightMargin
+            max_h = doc.PageSetup.PageHeight - doc.PageSetup.TopMargin - doc.PageSetup.BottomMargin
+
+            sel = word.Selection
+            for idx, p in enumerate(prepped):
+                if idx > 0:
+                    sel.InsertBreak(7)  # wdPageBreak
+                shape = sel.InlineShapes.AddPicture(FileName=str(p), LinkToFile=False, SaveWithDocument=True)
+                shape.LockAspectRatio = True
+                if shape.Width > max_w:
+                    shape.Width = max_w
+                if shape.Height > max_h:
+                    shape.Height = max_h
+                sel.MoveRight(1, 1)
+
+            doc.SaveAs2(str(out_path), FileFormat=fmt_code)
+        finally:
+            doc.Close(False)
+
+    _run_word_com(_job)
+
+
+def word_to_word_or_pdf(src_path: Path, out_path: Path, target_fmt: str) -> None:
+    if not HAS_WIN32_WORD:
+        _libreoffice_convert(src_path, out_path, target_fmt)
+        return
+    fmt_map = {"doc": 0, "docx": 16, "pdf": 17}
+    fmt_code = fmt_map[target_fmt.lower()]
+
+    def _job(word):
+        doc = word.Documents.Open(str(src_path), ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False)
+        try:
+            doc.SaveAs2(str(out_path), FileFormat=fmt_code)
+        finally:
+            doc.Close(False)
+
+    _run_word_com(_job)
+
+
+def _w_tag(name: str) -> str:
+    return f"{{{W_NS}}}{name}"
+
+
+def _build_docx_from_pdf(pdf_path: Path, out_docx: Path) -> None:
+    """Builds a valid OOXML .docx from PDF text runs and embedded/rendered images without Word dialogs."""
+    media_entries: list[tuple[str, bytes, str]] = []  # (filename, bytes, content_type)
+    rel_entries: list[tuple[str, str]] = []  # (rId, target)
+    img_counter = 0
+
+    w_nsmap = {"w": W_NS, "r": R_NS, "wp": WP_NS, "a": A_NS, "pic": PIC_NS}
+    doc_el = etree.Element(_w_tag("document"), nsmap=w_nsmap)
+    body_el = etree.SubElement(doc_el, _w_tag("body"))
+
+    def add_image_paragraph(img_bytes: bytes, ext: str, target_width_in: float = 6.2) -> None:
+        nonlocal img_counter
+        img_counter += 1
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            im_norm = ImageOps.exif_transpose(im)
+            w_px, h_px = im_norm.size
+            out_buf = io.BytesIO()
+            if ext.lower() in ("jpg", "jpeg"):
+                im_norm.convert("RGB").save(out_buf, format="JPEG", quality=90)
+                file_ext, mime = "jpg", "image/jpeg"
+            else:
+                im_norm.convert("RGBA" if "A" in im_norm.getbands() else "RGB").save(out_buf, format="PNG")
+                file_ext, mime = "png", "image/png"
+            clean_bytes = out_buf.getvalue()
+
+        fname = f"image{img_counter}.{file_ext}"
+        rid = f"rIdImg{img_counter}"
+        media_entries.append((fname, clean_bytes, mime))
+        rel_entries.append((rid, f"media/{fname}"))
+
+        # Convert dimensions to EMUs (914400 EMU = 1 inch)
+        cx = int(min(target_width_in, max(1.0, w_px / 96.0)) * 914400)
+        cy = int(cx * (h_px / max(1, w_px)))
+        max_cy = int(8.8 * 914400)
+        if cy > max_cy:
+            scale = max_cy / cy
+            cy = max_cy
+            cx = int(cx * scale)
+
+        p = etree.SubElement(body_el, _w_tag("p"))
+        r = etree.SubElement(p, _w_tag("r"))
+        drawing = etree.SubElement(r, _w_tag("drawing"))
+        inline = etree.SubElement(drawing, f"{{{WP_NS}}}inline", distT="0", distB="0", distL="0", distR="0")
+        etree.SubElement(inline, f"{{{WP_NS}}}extent", cx=str(cx), cy=str(cy))
+        etree.SubElement(inline, f"{{{WP_NS}}}docPr", id=str(img_counter), name=fname)
+        graphic = etree.SubElement(inline, f"{{{A_NS}}}graphic")
+        gdata = etree.SubElement(graphic, f"{{{A_NS}}}graphicData", uri=PIC_NS)
+        pic = etree.SubElement(gdata, f"{{{PIC_NS}}}pic")
+        nv = etree.SubElement(pic, f"{{{PIC_NS}}}nvPicPr")
+        etree.SubElement(nv, f"{{{PIC_NS}}}cNvPr", id=str(img_counter), name=fname)
+        etree.SubElement(nv, f"{{{PIC_NS}}}cNvPicPr")
+        blip_fill = etree.SubElement(pic, f"{{{PIC_NS}}}blipFill")
+        blip = etree.SubElement(blip_fill, f"{{{A_NS}}}blip")
+        blip.set(f"{{{R_NS}}}embed", rid)
+        stretch = etree.SubElement(blip_fill, f"{{{A_NS}}}stretch")
+        etree.SubElement(stretch, f"{{{A_NS}}}fillRect")
+        sp_pr = etree.SubElement(pic, f"{{{PIC_NS}}}spPr")
+        xfrm = etree.SubElement(sp_pr, f"{{{A_NS}}}xfrm")
+        etree.SubElement(xfrm, f"{{{A_NS}}}off", x="0", y="0")
+        etree.SubElement(xfrm, f"{{{A_NS}}}ext", cx=str(cx), cy=str(cy))
+        prst = etree.SubElement(sp_pr, f"{{{A_NS}}}prstGeom", prst="rect")
+        etree.SubElement(prst, f"{{{A_NS}}}avLst")
+
+    pdf = pymupdf.open(pdf_path)
+    try:
+        total_pages = len(pdf)
+        for page_idx, page in enumerate(pdf):
+            if page_idx > 0:
+                p_brk = etree.SubElement(body_el, _w_tag("p"))
+                r_brk = etree.SubElement(p_brk, _w_tag("r"))
+                etree.SubElement(r_brk, _w_tag("br"), {f"{{{W_NS}}}type": "page"})
+
+            page_dict = page.get_text("dict", sort=True)
+            blocks = page_dict.get("blocks", [])
+            has_text = any(
+                b.get("type") == 0
+                and any(s.get("text", "").strip() for ln in b.get("lines", []) for s in ln.get("spans", []))
+                for b in blocks
+            )
+            has_imgs = any(b.get("type") == 1 and b.get("image") for b in blocks)
+
+            if not has_text and not has_imgs:
+                # Scanned / vector page -> render crisply into image inside Word doc
+                pix = page.get_pixmap(dpi=180, alpha=False)
+                add_image_paragraph(pix.tobytes("png"), "png", target_width_in=6.5)
+                continue
+
+            for blk in blocks:
+                btype = blk.get("type")
+                if btype == 1 and blk.get("image"):
+                    try:
+                        add_image_paragraph(blk["image"], blk.get("ext", "png"), target_width_in=6.0)
+                    except Exception:
+                        pass
+                elif btype == 0:
+                    lines = blk.get("lines", [])
+                    p_el = etree.SubElement(body_el, _w_tag("p"))
+                    p_pr = etree.SubElement(p_el, _w_tag("pPr"))
+                    etree.SubElement(p_pr, _w_tag("spacing"), {f"{{{W_NS}}}after": "100"})
+
+                    added_run = False
+                    for l_idx, line in enumerate(lines):
+                        if l_idx > 0:
+                            r_space = etree.SubElement(p_el, _w_tag("r"))
+                            t_sp = etree.SubElement(r_space, _w_tag("t"))
+                            t_sp.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                            t_sp.text = " "
+                        for span in line.get("spans", []):
+                            txt = strip_xml_invalid(span.get("text", ""))
+                            if not txt:
+                                continue
+                            r_el = etree.SubElement(p_el, _w_tag("r"))
+                            r_pr = etree.SubElement(r_el, _w_tag("rPr"))
+                            size_pt = max(7.0, min(48.0, float(span.get("size", 11.0))))
+                            half_pts = str(int(round(size_pt * 2)))
+                            etree.SubElement(r_pr, _w_tag("sz"), {f"{{{W_NS}}}val": half_pts})
+                            etree.SubElement(r_pr, _w_tag("szCs"), {f"{{{W_NS}}}val": half_pts})
+
+                            flags = int(span.get("flags", 0))
+                            if flags & 16:
+                                etree.SubElement(r_pr, _w_tag("b"))
+                            if flags & 2:
+                                etree.SubElement(r_pr, _w_tag("i"))
+
+                            color_int = int(span.get("color", 0))
+                            hex_color = f"{color_int & 0xFFFFFF:06X}"
+                            if hex_color != "FFFFFF":
+                                etree.SubElement(r_pr, _w_tag("color"), {f"{{{W_NS}}}val": hex_color})
+
+                            t_el = etree.SubElement(r_el, _w_tag("t"))
+                            t_el.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+                            t_el.text = txt
+                            added_run = True
+
+                    if not added_run:
+                        body_el.remove(p_el)
+
+        if total_pages == 0:
+            etree.SubElement(body_el, _w_tag("p"))
+    finally:
+        pdf.close()
+
+    sect_pr = etree.SubElement(body_el, _w_tag("sectPr"))
+    etree.SubElement(sect_pr, _w_tag("pgSz"), {f"{{{W_NS}}}w": "12240", f"{{{W_NS}}}h": "15840"})
+    etree.SubElement(
+        sect_pr,
+        _w_tag("pgMar"),
+        {
+            f"{{{W_NS}}}top": "1080",
+            f"{{{W_NS}}}right": "1080",
+            f"{{{W_NS}}}bottom": "1080",
+            f"{{{W_NS}}}left": "1080",
+        },
+    )
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Default Extension="png" ContentType="image/png"/>'
+        '<Default Extension="jpg" ContentType="image/jpeg"/>'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="word/document.xml"/>'
+        "</Relationships>"
+    )
+
+    doc_rels_root = etree.Element("Relationships", xmlns="http://schemas.openxmlformats.org/package/2006/relationships")
+    for rid, target in rel_entries:
+        etree.SubElement(
+            doc_rels_root,
+            "Relationship",
+            Id=rid,
+            Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+            Target=target,
+        )
+
+    with zipfile.ZipFile(out_docx, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+        zf.writestr("_rels/.rels", root_rels.encode("utf-8"))
+        zf.writestr("word/document.xml", etree.tostring(doc_el, xml_declaration=True, encoding="UTF-8", standalone="yes"))
+        zf.writestr("word/_rels/document.xml.rels", etree.tostring(doc_rels_root, xml_declaration=True, encoding="UTF-8", standalone="yes"))
+        for fname, img_bytes, _mime in media_entries:
+            zf.writestr(f"word/media/{fname}", img_bytes)
+
+
+def pdf_to_word(pdf_path: Path, out_path: Path, target_fmt: str, work_dir: Path) -> None:
+    fmt_lower = target_fmt.lower()
+    if fmt_lower == "docx":
+        _build_docx_from_pdf(pdf_path, out_path)
+    elif fmt_lower == "doc":
+        tmp_docx = work_dir / f"{out_path.stem}_intermediate.docx"
+        _build_docx_from_pdf(pdf_path, tmp_docx)
+        word_to_word_or_pdf(tmp_docx, out_path, "doc")
+    else:
+        raise ValueError(f"Unsupported Word target: {target_fmt}")
+
+
+def _compress_image_bytes(
+    raw_bytes: bytes,
+    ext: str,
+    preset: str,
+    quality: int,
+    max_dim: int,
+    png_colors: int | None = None,
+) -> bytes:
+    with Image.open(io.BytesIO(raw_bytes)) as raw_im:
+        im = ImageOps.exif_transpose(raw_im)
+        im.load()
+
+    if max_dim > 0 and max(im.size) > max_dim:
+        im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+    buf = io.BytesIO()
+    ext_l = ext.lower().lstrip(".")
+    if ext_l in ("jpg", "jpeg"):
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[3])
+            rgb = bg
+        else:
+            rgb = im.convert("RGB")
+        subsampling = 0 if preset == "light" else 2
+        rgb.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True, subsampling=subsampling)
+    elif ext_l == "png":
+        if preset == "light" and png_colors is None:
+            work = im.convert("RGBA" if "A" in im.getbands() else "RGB") if im.mode not in ("RGB", "RGBA", "L", "P") else im
+            work.save(buf, format="PNG", optimize=True, compress_level=9)
+        else:
+            colors = png_colors if png_colors is not None else (256 if preset == "balanced" else 128)
+            if "A" in im.getbands() or (im.mode == "P" and "transparency" in im.info):
+                q_im = im.convert("RGBA").quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
+            else:
+                q_im = im.convert("RGB").quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
+            q_im.save(buf, format="PNG", optimize=True, compress_level=9)
+    else:
+        return raw_bytes
+
+    return buf.getvalue()
+
+
+def _compress_docx_zip(src_docx: Path, out_docx: Path, preset: str, q: int, dim: int, png_colors: int | None = None) -> int:
+    with zipfile.ZipFile(src_docx, "r") as zin, zipfile.ZipFile(out_docx, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename.startswith("word/media/") and item.filename.lower().endswith((".png", ".jpg", ".jpeg")):
+                m_ext = Path(item.filename).suffix.lower().lstrip(".")
+                try:
+                    c_data = _compress_image_bytes(
+                        data,
+                        m_ext,
+                        preset,
+                        q,
+                        dim,
+                        png_colors=png_colors,
+                    )
+                    if len(c_data) < len(data):
+                        data = c_data
+                except Exception:
+                    pass
+            zout.writestr(item, data)
+    return out_docx.stat().st_size
+
+
+def _fmt_kb(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.2f} MB"
+    return f"{num_bytes / 1024:.1f} KB"
+
+
+def compress_to_target_size(
+    src_path: Path,
+    out_path: Path,
+    target_bytes: int,
+    work_dir: Path | None = None,
+) -> tuple[int, int, str]:
+    ext = src_path.suffix.lower().lstrip(".")
+    orig_size = src_path.stat().st_size
+    target_bytes = max(1024, int(target_bytes))
+
+    if orig_size <= target_bytes:
+        shutil.copy2(src_path, out_path)
+        return orig_size, orig_size, f"Already under target ({_fmt_kb(target_bytes)})"
+
+    if ext in ("jpg", "jpeg"):
+        raw = src_path.read_bytes()
+        with Image.open(io.BytesIO(raw)) as raw_im:
+            base_im = ImageOps.exif_transpose(raw_im)
+            if base_im.mode in ("RGBA", "LA") or (base_im.mode == "P" and "transparency" in base_im.info):
+                rgba = base_im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                base_im = bg
+            elif base_im.mode != "RGB":
+                base_im = base_im.convert("RGB")
+            else:
+                base_im.load()
+
+        def encode_jpg(im_obj: Image.Image, q: int) -> bytes:
+            b = io.BytesIO()
+            im_obj.save(b, format="JPEG", quality=q, optimize=True, progressive=True, subsampling=2)
+            return b.getvalue()
+
+        w, h = base_im.size
+        best_overall = encode_jpg(base_im, 20)
+        scales = [1.0, 0.85, 0.72, 0.60, 0.48, 0.38, 0.28, 0.20, 0.14, 0.09, 0.06]
+        for scale in scales:
+            if scale == 1.0:
+                cand_im = base_im
+                q_min = 25
+            else:
+                nw = max(32, int(round(w * scale)))
+                nh = max(32, int(round(h * scale)))
+                cand_im = base_im.resize((nw, nh), Image.Resampling.LANCZOS)
+                q_min = 20
+
+            low_q_bytes = encode_jpg(cand_im, q_min)
+            if len(low_q_bytes) < len(best_overall):
+                best_overall = low_q_bytes
+
+            if len(low_q_bytes) <= target_bytes:
+                lo, hi = q_min, 95
+                best_fit = low_q_bytes
+                best_q = q_min
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    trial = encode_jpg(cand_im, mid)
+                    if len(trial) <= target_bytes:
+                        best_fit = trial
+                        best_q = mid
+                        lo = mid + 1
+                    else:
+                        hi = mid - 1
+                out_path.write_bytes(best_fit)
+                dim_note = "original size" if scale == 1.0 else f"{cand_im.size[0]}x{cand_im.size[1]}"
+                return orig_size, len(best_fit), f"Hit target <= {_fmt_kb(target_bytes)} (q={best_q}, {dim_note})"
+
+        chosen = best_overall if len(best_overall) < orig_size else raw
+        out_path.write_bytes(chosen)
+        return orig_size, len(chosen), f"Reached smallest possible JPEG ({_fmt_kb(len(chosen))}) for target {_fmt_kb(target_bytes)}"
+
+    if ext == "png":
+        raw = src_path.read_bytes()
+        with Image.open(io.BytesIO(raw)) as raw_im:
+            base_im = ImageOps.exif_transpose(raw_im)
+            base_im.load()
+
+        def encode_png(im_obj: Image.Image, colors: int | None) -> bytes:
+            b = io.BytesIO()
+            if colors is None:
+                work = im_obj.convert("RGBA" if "A" in im_obj.getbands() else "RGB") if im_obj.mode not in ("RGB", "RGBA", "L", "P") else im_obj
+                work.save(b, format="PNG", optimize=True, compress_level=9)
+            else:
+                if "A" in im_obj.getbands() or (im_obj.mode == "P" and "transparency" in im_obj.info):
+                    q_im = im_obj.convert("RGBA").quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
+                else:
+                    q_im = im_obj.convert("RGB").quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
+                q_im.save(b, format="PNG", optimize=True, compress_level=9)
+            return b.getvalue()
+
+        best_overall = raw
+        lossless = encode_png(base_im, None)
+        if len(lossless) < len(best_overall):
+            best_overall = lossless
+        if len(lossless) <= target_bytes:
+            out_path.write_bytes(lossless)
+            return orig_size, len(lossless), f"Lossless hit target <= {_fmt_kb(target_bytes)}"
+
+        w, h = base_im.size
+        for scale in [1.0, 0.82, 0.68, 0.54, 0.42, 0.30, 0.22, 0.15, 0.10, 0.06]:
+            cand_im = base_im if scale == 1.0 else base_im.resize((max(32, int(round(w * scale))), max(32, int(round(h * scale)))), Image.Resampling.LANCZOS)
+            for cols in (256, 128, 64, 32, 16):
+                trial = encode_png(cand_im, cols)
+                if len(trial) < len(best_overall):
+                    best_overall = trial
+                if len(trial) <= target_bytes:
+                    out_path.write_bytes(trial)
+                    dim_note = "original size" if scale == 1.0 else f"{cand_im.size[0]}x{cand_im.size[1]}"
+                    return orig_size, len(trial), f"Hit target <= {_fmt_kb(target_bytes)} ({cols} colors, {dim_note})"
+
+        out_path.write_bytes(best_overall)
+        return orig_size, len(best_overall), f"Reached smallest possible PNG ({_fmt_kb(len(best_overall))}) for target {_fmt_kb(target_bytes)}"
+
+    if ext == "pdf":
+        tmp_dir = work_dir or out_path.parent
+        best_path: Path | None = None
+        best_size = orig_size
+
+        def try_pdf_rewrite(thresh: int, dpi_t: int, q: int, tag: str) -> int:
+            nonlocal best_path, best_size
+            cand = tmp_dir / f"_{src_path.stem}_{tag}.pdf"
+            d = pymupdf.open(src_path)
+            try:
+                d.rewrite_images(dpi_threshold=thresh, dpi_target=dpi_t, quality=q)
+                try:
+                    d.subset_fonts()
+                except Exception:
+                    pass
+                d.save(cand, garbage=4, deflate=True, clean=True)
+            finally:
+                d.close()
+            sz = cand.stat().st_size
+            if sz < best_size:
+                best_size = sz
+                best_path = cand
+            return sz
+
+        # Stage 1: preserve selectable text & vectors while downsampling/recompressing embedded images
+        tiers = [
+            (200, 160, 84),
+            (160, 130, 72),
+            (135, 105, 58),
+            (110, 85, 44),
+            (90, 68, 32),
+            (72, 48, 22),
+        ]
+        prev_tier = None
+        for idx, (th, dt, q) in enumerate(tiers):
+            sz = try_pdf_rewrite(th, dt, q, f"rw_{idx}")
+            if sz <= target_bytes:
+                # Refine once between previous failing tier and this passing tier for better quality
+                if prev_tier is not None:
+                    mid_th = (prev_tier[0] + th) // 2
+                    mid_dt = (prev_tier[1] + dt) // 2
+                    mid_q = (prev_tier[2] + q) // 2
+                    cand_mid = tmp_dir / f"_{src_path.stem}_rw_mid.pdf"
+                    d = pymupdf.open(src_path)
+                    try:
+                        d.rewrite_images(dpi_threshold=mid_th, dpi_target=mid_dt, quality=mid_q)
+                        try:
+                            d.subset_fonts()
+                        except Exception:
+                            pass
+                        d.save(cand_mid, garbage=4, deflate=True, clean=True)
+                    finally:
+                        d.close()
+                    if cand_mid.stat().st_size <= target_bytes:
+                        shutil.copy2(cand_mid, out_path)
+                        return orig_size, cand_mid.stat().st_size, f"Hit target <= {_fmt_kb(target_bytes)} (q={mid_q}, {mid_dt} DPI)"
+                shutil.copy2(tmp_dir / f"_{src_path.stem}_rw_{idx}.pdf", out_path)
+                return orig_size, sz, f"Hit target <= {_fmt_kb(target_bytes)} (q={q}, {dt} DPI)"
+            prev_tier = (th, dt, q)
+
+        # Stage 2: fallback page rasterization when vector/uncompressed objects exceed target_bytes
+        for idx, (rdpi, rq) in enumerate([(120, 58), (96, 46), (78, 34), (62, 26), (48, 20), (36, 16)]):
+            cand = tmp_dir / f"_{src_path.stem}_rast_{idx}.pdf"
+            src_doc = pymupdf.open(src_path)
+            dst_doc = pymupdf.open()
+            try:
+                zoom = rdpi / 72.0
+                mat = pymupdf.Matrix(zoom, zoom)
+                for pg in src_doc:
+                    pix = pg.get_pixmap(matrix=mat, alpha=False)
+                    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                    jb = io.BytesIO()
+                    im.save(jb, format="JPEG", quality=rq, optimize=True, progressive=True)
+                    new_pg = dst_doc.new_page(width=pg.rect.width, height=pg.rect.height)
+                    new_pg.insert_image(new_pg.rect, stream=jb.getvalue())
+                dst_doc.save(cand, garbage=4, deflate=True, clean=True)
+            finally:
+                src_doc.close()
+                dst_doc.close()
+            sz = cand.stat().st_size
+            if sz < best_size:
+                best_size = sz
+                best_path = cand
+            if sz <= target_bytes:
+                shutil.copy2(cand, out_path)
+                return orig_size, sz, f"Hit target <= {_fmt_kb(target_bytes)} (rasterized {rdpi} DPI, q={rq})"
+
+        if best_path is not None and best_size < orig_size:
+            shutil.copy2(best_path, out_path)
+            return orig_size, best_size, f"Closest achievable PDF ({_fmt_kb(best_size)}) — structural minimum above {_fmt_kb(target_bytes)}"
+        shutil.copy2(src_path, out_path)
+        return orig_size, orig_size, f"Already at PDF structural minimum ({_fmt_kb(orig_size)})"
+
+    if ext in ("docx", "doc"):
+        tmp_dir = work_dir or out_path.parent
+        if ext == "doc":
+            work_docx = tmp_dir / f"_{src_path.stem}_src.docx"
+            word_to_word_or_pdf(src_path, work_docx, "docx")
+        else:
+            work_docx = src_path
+
+        tiers = [
+            (2000, 82, 256),
+            (1600, 70, 256),
+            (1280, 58, 128),
+            (960, 45, 64),
+            (720, 35, 32),
+            (520, 25, 16),
+            (360, 18, 16),
+            (240, 15, 8),
+        ]
+        best_out_size = orig_size
+        best_out_file: Path | None = None
+        docx_goal = int(target_bytes * 0.90) if ext == "doc" else target_bytes
+
+        for idx, (dim, q, cols) in enumerate(tiers):
+            cand_docx = tmp_dir / f"_{src_path.stem}_t{idx}.docx"
+            dx_sz = _compress_docx_zip(work_docx, cand_docx, "balanced", q, dim, png_colors=cols)
+
+            if ext == "docx":
+                if dx_sz < best_out_size:
+                    best_out_size = dx_sz
+                    best_out_file = cand_docx
+                if dx_sz <= target_bytes:
+                    shutil.copy2(cand_docx, out_path)
+                    return orig_size, dx_sz, f"Hit target <= {_fmt_kb(target_bytes)} (max {dim}px, q={q})"
+            else:
+                if dx_sz <= docx_goal or idx == len(tiers) - 1:
+                    cand_doc = tmp_dir / f"_{src_path.stem}_t{idx}.doc"
+                    word_to_word_or_pdf(cand_docx, cand_doc, "doc")
+                    doc_sz = cand_doc.stat().st_size
+                    if doc_sz < best_out_size:
+                        best_out_size = doc_sz
+                        best_out_file = cand_doc
+                    if doc_sz <= target_bytes:
+                        shutil.copy2(cand_doc, out_path)
+                        return orig_size, doc_sz, f"Hit target <= {_fmt_kb(target_bytes)} (max {dim}px, q={q})"
+
+        if best_out_file is not None and best_out_size < orig_size:
+            shutil.copy2(best_out_file, out_path)
+            return orig_size, best_out_size, f"Closest achievable {ext.upper()} ({_fmt_kb(best_out_size)}) for target {_fmt_kb(target_bytes)}"
+        shutil.copy2(src_path, out_path)
+        return orig_size, orig_size, f"Already at {ext.upper()} structural minimum ({_fmt_kb(orig_size)})"
+
+    raise ValueError(f"Unsupported compression format: .{ext}")
+
+
+def _pad_jpeg_bytes_exact(jpg_bytes: bytes, target_bytes: int) -> bytes:
+    """Inserts valid JPEG APP9 (0xFF 0xE9) segments to reach exact target_bytes."""
+    if len(jpg_bytes) == target_bytes:
+        return jpg_bytes
+    if len(jpg_bytes) > target_bytes:
+        raise ValueError("JPEG candidate exceeds target size before padding.")
+    if jpg_bytes[:2] != b"\xff\xd8":
+        raise ValueError("Invalid JPEG header.")
+    rem = target_bytes - len(jpg_bytes)
+    if rem < 4:
+        raise ValueError(f"JPEG padding requires at least 4 bytes headroom, got {rem}.")
+
+    # Keep leading APP0/APP1/APP2 segments right after SOI (0xFF 0xD8) for strict JFIF compatibility
+    pos = 2
+    n = len(jpg_bytes)
+    while pos + 4 <= n and jpg_bytes[pos] == 0xFF:
+        marker = jpg_bytes[pos + 1]
+        if marker in (0xE0, 0xE1, 0xE2):
+            seg_len = struct.unpack(">H", jpg_bytes[pos + 2 : pos + 4])[0]
+            if seg_len < 2 or pos + 2 + seg_len > n:
+                break
+            pos += 2 + seg_len
+        else:
+            break
+
+    chunks: list[bytes] = []
+    while rem > 0:
+        if rem <= 65535:
+            seg_total = rem
+        elif rem - 65535 < 4:
+            seg_total = rem - 4
+        else:
+            seg_total = 65535
+        payload_len = seg_total - 4
+        chunks.append(b"\xff\xe9" + struct.pack(">H", payload_len + 2) + (b" " * payload_len))
+        rem -= seg_total
+
+    out = jpg_bytes[:pos] + b"".join(chunks) + jpg_bytes[pos:]
+    if len(out) != target_bytes:
+        raise ValueError(f"JPEG exact pad mismatch: {len(out)} != {target_bytes}")
+    return out
+
+
+def _pad_png_bytes_exact(png_bytes: bytes, target_bytes: int) -> bytes:
+    """Inserts valid PNG ancillary tEXt chunks before IEND to reach exact target_bytes."""
+    if len(png_bytes) == target_bytes:
+        return png_bytes
+    if len(png_bytes) > target_bytes:
+        raise ValueError("PNG candidate exceeds target size before padding.")
+    iend_marker = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    if png_bytes[:8] != b"\x89PNG\r\n\x1a\n" or not png_bytes.endswith(iend_marker):
+        raise ValueError("Invalid PNG structure for exact expansion.")
+    rem = target_bytes - len(png_bytes)
+    if rem < 14:
+        raise ValueError(f"PNG tEXt padding requires at least 14 bytes headroom, got {rem}.")
+
+    chunks: list[bytes] = []
+    while rem > 0:
+        if rem <= 524288:
+            seg_total = rem
+        elif rem - 524288 < 14:
+            seg_total = rem - 14
+        else:
+            seg_total = 524288
+        text_len = seg_total - 14
+        payload = b"x\x00" + (b" " * text_len)
+        crc = zlib.crc32(b"tEXt" + payload) & 0xFFFFFFFF
+        chunks.append(struct.pack(">I", len(payload)) + b"tEXt" + payload + struct.pack(">I", crc))
+        rem -= seg_total
+
+    out = png_bytes[:-12] + b"".join(chunks) + png_bytes[-12:]
+    if len(out) != target_bytes:
+        raise ValueError(f"PNG exact pad mismatch: {len(out)} != {target_bytes}")
+    return out
+
+
+def _pad_pdf_bytes_exact(pdf_bytes: bytes, target_bytes: int) -> bytes:
+    """Inserts a valid PDF comment before xref and updates startxref offset to hit exact target_bytes."""
+    if len(pdf_bytes) == target_bytes:
+        return pdf_bytes
+    if len(pdf_bytes) > target_bytes:
+        raise ValueError("PDF candidate exceeds target size before padding.")
+
+    idx_lf = pdf_bytes.rfind(b"\nxref")
+    idx_crlf = pdf_bytes.rfind(b"\r\nxref")
+    if idx_crlf > idx_lf:
+        xref_pos = idx_crlf + 2
+    elif idx_lf != -1:
+        xref_pos = idx_lf + 1
+    else:
+        raise ValueError("Could not locate PDF xref table.")
+
+    s_lf = pdf_bytes.rfind(b"\nstartxref")
+    s_crlf = pdf_bytes.rfind(b"\r\nstartxref")
+    if s_crlf > s_lf:
+        sxref_pos = s_crlf + 2
+    elif s_lf != -1:
+        sxref_pos = s_lf + 1
+    else:
+        raise ValueError("Could not locate PDF startxref.")
+
+    if sxref_pos <= xref_pos:
+        raise ValueError("Invalid PDF xref/startxref ordering.")
+
+    after_sxref = pdf_bytes[sxref_pos:]
+    m = re.match(rb"startxref(\r?\n)(\d+)(\r?\n%%EOF\s*)$", after_sxref)
+    if not m:
+        raise ValueError("Unsupported PDF trailer layout.")
+    nl = m.group(1)
+    old_off = int(m.group(2))
+    if old_off != xref_pos:
+        raise ValueError("PDF startxref offset mismatch.")
+    eof_tail = m.group(3)
+
+    prefix_mid = pdf_bytes[xref_pos:sxref_pos] + b"startxref" + nl
+    base_no_pad = len(pdf_bytes[:xref_pos]) + len(prefix_mid) + len(eof_tail)
+
+    pad_len = max(0, target_bytes - (base_no_pad + len(str(xref_pos))))
+    for _ in range(12):
+        new_off = xref_pos + pad_len
+        cur_total = base_no_pad + pad_len + len(str(new_off))
+        if cur_total == target_bytes:
+            break
+        pad_len += target_bytes - cur_total
+
+    extra_ws = b""
+    new_off = xref_pos + max(0, pad_len)
+    cur_total = base_no_pad + max(0, pad_len) + len(str(new_off))
+    if cur_total > target_bytes and pad_len > 0:
+        # Handle 10^k digit-boundary jump where incrementing pad_len by 1 increases total by 2
+        pad_len -= 1
+        new_off = xref_pos + pad_len
+        cur_total = base_no_pad + pad_len + len(str(new_off))
+    if cur_total < target_bytes:
+        extra_ws = b" " * (target_bytes - cur_total)
+
+    if pad_len <= 0:
+        pad = b""
+    elif pad_len == 1:
+        pad = b" "
+    else:
+        pad = b"%" + (b" " * (pad_len - 2)) + b"\n"
+
+    out = pdf_bytes[:xref_pos] + pad + prefix_mid + str(new_off).encode("ascii") + extra_ws + eof_tail
+    if len(out) != target_bytes:
+        raise ValueError(f"PDF exact pad mismatch: {len(out)} != {target_bytes}")
+    return out
+
+
+def _upscale_image_obj(im: Image.Image, scale: float) -> Image.Image:
+    w, h = im.size
+    if scale <= 1.0 or w <= 0 or h <= 0:
+        return im
+    max_s_dim = MAX_EXPAND_IMG_DIM / max(w, h)
+    max_s_pix = math.sqrt(MAX_EXPAND_IMG_PIXELS / max(w * h, 1))
+    eff_scale = min(scale, max_s_dim, max_s_pix)
+    if eff_scale <= 1.01:
+        return im
+    nw = max(w + 1, int(round(w * eff_scale)))
+    nh = max(h + 1, int(round(h * eff_scale)))
+    return im.resize((nw, nh), Image.Resampling.LANCZOS)
+
+
+def _encode_jpeg_bytes(im: Image.Image, quality: int, subsampling: int = 0, optimize: bool = False) -> bytes:
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        rgb = bg
+    elif im.mode != "RGB":
+        rgb = im.convert("RGB")
+    else:
+        rgb = im
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=quality, subsampling=subsampling, optimize=optimize)
+    return buf.getvalue()
+
+
+def _encode_png_bytes(im: Image.Image, compress_level: int = 6, optimize: bool = False) -> bytes:
+    if im.mode == "P" and "transparency" not in im.info:
+        work = im.convert("RGB")
+    elif im.mode == "P" and "transparency" in im.info:
+        work = im.convert("RGBA")
+    elif im.mode not in ("RGB", "RGBA", "L", "LA"):
+        work = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+    else:
+        work = im
+    buf = io.BytesIO()
+    work.save(buf, format="PNG", compress_level=compress_level, optimize=optimize)
+    return buf.getvalue()
+
+
+def _build_docx_exact_size(
+    src_docx: Path,
+    out_docx: Path,
+    target_bytes: int,
+    upscale_media: bool = False,
+    work_dir: Path | None = None,
+) -> tuple[int, str]:
+    entries: list[tuple[str, bytes]] = []
+    with zipfile.ZipFile(src_docx, "r") as zin:
+        for item in zin.infolist():
+            entries.append((item.filename, zin.read(item.filename)))
+
+    def measure_zip(
+        items: list[tuple[str, bytes]],
+        stored_names: set[str],
+        clevel: int = 6,
+    ) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zout:
+            for fname, fdata in items:
+                if fname in stored_names:
+                    zout.writestr(fname, fdata, compress_type=zipfile.ZIP_STORED)
+                else:
+                    zout.writestr(fname, fdata, compress_type=zipfile.ZIP_DEFLATED, compresslevel=clevel)
+        return buf.getvalue()
+
+    working_entries = list(entries)
+    upscaled_media = False
+    if upscale_media:
+        media_idx = [
+            i for i, (fn, _) in enumerate(working_entries)
+            if fn.startswith("word/media/") and fn.lower().endswith((".png", ".jpg", ".jpeg"))
+        ]
+        if media_idx:
+            for scale in (2.0, 1.5):
+                cand_entries = list(working_entries)
+                for i in media_idx:
+                    fn, raw_m = cand_entries[i]
+                    m_ext = Path(fn).suffix.lower().lstrip(".")
+                    try:
+                        with Image.open(io.BytesIO(raw_m)) as m_im:
+                            m_norm = ImageOps.exif_transpose(m_im)
+                            m_norm.load()
+                        up_im = _upscale_image_obj(m_norm, scale)
+                        if m_ext in ("jpg", "jpeg"):
+                            cand_entries[i] = (fn, _encode_jpeg_bytes(up_im, 98, subsampling=0))
+                        else:
+                            cand_entries[i] = (fn, _encode_png_bytes(up_im, compress_level=1))
+                    except Exception:
+                        pass
+                trial_b = measure_zip(cand_entries, set(), clevel=6)
+                if len(trial_b) <= target_bytes - 64:
+                    working_entries = cand_entries
+                    upscaled_media = True
+                    break
+
+    anchor_candidates = ["_rels/.rels", "[Content_Types].xml", "docProps/app.xml", "docProps/core.xml", "word/document.xml"]
+    entry_names = {fn for fn, _ in working_entries}
+    anchor_name = next((c for c in anchor_candidates if c in entry_names), working_entries[0][0])
+
+    stored_set = {anchor_name}
+    clevel = 6
+    base_bytes = measure_zip(working_entries, stored_set, clevel=clevel)
+    if len(base_bytes) > target_bytes - 7:
+        clevel = 9
+        base_bytes = measure_zip(working_entries, stored_set, clevel=clevel)
+    if len(base_bytes) > target_bytes - 7:
+        trimmed_entries: list[tuple[str, bytes]] = []
+        for fn, fdata in working_entries:
+            if fn == anchor_name:
+                fdata = re.sub(rb">\s+<", b"><", fdata.strip())
+            trimmed_entries.append((fn, fdata))
+        base_trimmed = measure_zip(trimmed_entries, stored_set, clevel=9)
+        if len(base_trimmed) <= len(base_bytes):
+            working_entries = trimmed_entries
+            base_bytes = base_trimmed
+
+    if len(base_bytes) > target_bytes - 7:
+        all_def = measure_zip(working_entries, set(), clevel=9)
+        if len(all_def) == target_bytes:
+            out_docx.write_bytes(all_def)
+            return target_bytes, f"Hit exact DOCX size ({_fmt_kb(target_bytes)})"
+        raise ValueError("Input DOCX is too close to target size to adjust without altering document content.")
+
+    other_indices = [(len(fdata), fn) for fn, fdata in working_entries if fn != anchor_name]
+    other_indices.sort(reverse=True)
+    for _, fn in other_indices:
+        trial_stored = stored_set | {fn}
+        trial_b = measure_zip(working_entries, trial_stored, clevel=clevel)
+        if len(trial_b) <= target_bytes - 16:
+            stored_set = trial_stored
+            base_bytes = trial_b
+
+    pad_total = target_bytes - len(base_bytes)
+    pad_spaces = pad_total - 7
+    if pad_spaces < 0:
+        raise ValueError("DOCX padding calculation underflow.")
+    comment_bytes = b"<!--" + (b" " * pad_spaces) + b"-->"
+
+    final_entries: list[tuple[str, bytes]] = []
+    for fn, fdata in working_entries:
+        if fn == anchor_name:
+            fdata = fdata.rstrip() + comment_bytes
+            diff_after = target_bytes - len(measure_zip(
+                [(f, (fdata if f == anchor_name else d)) for f, d in working_entries],
+                stored_set,
+                clevel=clevel,
+            ))
+            if diff_after != 0:
+                new_spaces = pad_spaces + diff_after
+                if new_spaces < 0:
+                    raise ValueError("DOCX XML padding adjustment failed.")
+                fdata = fdata[: len(fdata) - len(comment_bytes)] + b"<!--" + (b" " * new_spaces) + b"-->"
+        final_entries.append((fn, fdata))
+
+    out_bytes = measure_zip(final_entries, stored_set, clevel=clevel)
+    if len(out_bytes) != target_bytes:
+        raise ValueError(f"DOCX exact size mismatch: {len(out_bytes)} != {target_bytes}")
+    out_docx.write_bytes(out_bytes)
+    note_extra = " + upscaled media" if upscaled_media else ""
+    return target_bytes, f"Hit exact DOCX size ({_fmt_kb(target_bytes)}{note_extra})"
+
+
+def _expand_doc_via_word(
+    src_doc: Path,
+    out_doc: Path,
+    target_bytes: int,
+    work_dir: Path | None = None,
+) -> tuple[int, str]:
+    orig_size = src_doc.stat().st_size
+    if orig_size == target_bytes:
+        shutil.copy2(src_doc, out_doc)
+        return orig_size, f"Already exact size ({_fmt_kb(target_bytes)})"
+
+    tmp_dir = work_dir or out_doc.parent
+    uid = uuid.uuid4().hex[:6]
+    max_var_chars = 65000
+
+    def _job(word):
+        doc = word.Documents.Open(str(src_doc), ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False)
+        try:
+            diff_bytes = target_bytes - orig_size
+            total_chars = max(1, (diff_bytes // 2) + 256)
+            var_objs = []
+
+            def set_total_chars(n_chars: int) -> None:
+                n_chars = max(1, n_chars)
+                needed = (n_chars + max_var_chars - 1) // max_var_chars
+                while len(var_objs) > needed:
+                    v_last = var_objs.pop()
+                    v_last.Delete()
+                for idx_v in range(needed):
+                    chunk_len = max_var_chars if idx_v < needed - 1 else (n_chars - idx_v * max_var_chars)
+                    val = "A" * max(1, chunk_len)
+                    if idx_v < len(var_objs):
+                        if len(var_objs[idx_v].Value) != len(val):
+                            var_objs[idx_v].Value = val
+                    else:
+                        v = doc.Variables.Add(f"LfcPad_{uid}_{idx_v}", val)
+                        var_objs.append(v)
+
+            best_le_path: Path | None = src_doc if orig_size <= target_bytes else None
+            best_le_size = orig_size if orig_size <= target_bytes else 0
+
+            low_chars = 0
+            high_chars: int | None = None
+
+            for step in range(10):
+                set_total_chars(total_chars)
+                cand_path = tmp_dir / f"_{src_doc.stem}_wexp_{uid}_{step}.doc"
+                doc.SaveAs2(str(cand_path), FileFormat=0)
+                sz = cand_path.stat().st_size
+
+                if sz <= target_bytes:
+                    if sz >= best_le_size:
+                        best_le_size = sz
+                        best_le_path = cand_path
+                    if sz == target_bytes:
+                        return cand_path, sz
+                    low_chars = max(low_chars, total_chars)
+                    if high_chars is not None and (high_chars - low_chars) <= 64:
+                        break
+                    if target_bytes - sz < 512 and high_chars is None:
+                        total_chars += 256
+                    elif high_chars is not None:
+                        total_chars = (low_chars + high_chars) // 2
+                    else:
+                        total_chars += max(128, (target_bytes - sz) // 2)
+                else:
+                    high_chars = total_chars if high_chars is None else min(high_chars, total_chars)
+                    if high_chars - low_chars <= 64:
+                        break
+                    if low_chars > 0:
+                        total_chars = (low_chars + high_chars) // 2
+                    else:
+                        total_chars = max(1, total_chars - max(128, (sz - target_bytes) // 2))
+
+            return best_le_path, best_le_size
+        finally:
+            doc.Close(False)
+
+    best_path, _ = _run_word_com(_job)
+    if best_path is None:
+        raise ValueError("Failed to expand Word .doc file.")
+    raw = best_path.read_bytes()
+    if len(raw) < target_bytes:
+        raw = raw + (b"\x00" * (target_bytes - len(raw)))
+    out_doc.write_bytes(raw[:target_bytes])
+    final_sz = out_doc.stat().st_size
+    return final_sz, f"Hit exact DOC size ({_fmt_kb(final_sz)})"
+
+
+def expand_to_exact_size(
+    src_path: Path,
+    out_path: Path,
+    target_bytes: int,
+    preserve_dims: bool = False,
+    shrink_if_larger: bool = False,
+    match_mode: str = "exact",
+    work_dir: Path | None = None,
+) -> tuple[int, int, str]:
+    ext = src_path.suffix.lower().lstrip(".")
+    orig_size = src_path.stat().st_size
+    target_bytes = max(1024, min(MAX_EXPAND_BYTES, int(target_bytes)))
+    tmp_dir = work_dir or out_path.parent
+
+    if orig_size == target_bytes:
+        shutil.copy2(src_path, out_path)
+        return orig_size, orig_size, f"Already exact target size ({_fmt_kb(target_bytes)})"
+
+    work_src = src_path
+    shrunk_first = False
+    if orig_size > target_bytes:
+        if match_mode == "at_least":
+            shutil.copy2(src_path, out_path)
+            return orig_size, orig_size, f"Already >= {_fmt_kb(target_bytes)} (kept original)"
+        if not shrink_if_larger:
+            shutil.copy2(src_path, out_path)
+            return (
+                orig_size,
+                orig_size,
+                f"Already larger than {_fmt_kb(target_bytes)} (kept original — enable 'Fit even if larger' to shrink)",
+            )
+        shrunk_tmp = tmp_dir / f"_{src_path.stem}_pre_shrink{src_path.suffix.lower()}"
+        _, shrunk_sz, shrink_note = compress_to_target_size(src_path, shrunk_tmp, target_bytes, work_dir=tmp_dir)
+        if shrunk_sz == target_bytes:
+            shutil.copy2(shrunk_tmp, out_path)
+            return orig_size, shrunk_sz, f"Shrunk to exact {_fmt_kb(target_bytes)}"
+        if shrunk_sz > target_bytes:
+            shutil.copy2(shrunk_tmp, out_path)
+            return orig_size, shrunk_sz, shrink_note
+        work_src = shrunk_tmp
+        preserve_dims = True
+        shrunk_first = True
+
+    prefix_note = "Shrunk & fitted to " if shrunk_first else ""
+
+    if ext in ("jpg", "jpeg"):
+        raw = work_src.read_bytes()
+        with Image.open(io.BytesIO(raw)) as raw_im:
+            base_im = ImageOps.exif_transpose(raw_im)
+            base_im.load()
+
+        w, h = base_im.size
+        max_s_dim = MAX_EXPAND_IMG_DIM / max(w, h)
+        max_s_pix = math.sqrt(MAX_EXPAND_IMG_PIXELS / max(w * h, 1))
+        max_scale = max(1.0, min(8.0, max_s_dim, max_s_pix))
+
+        best_cand: bytes | None = None
+        cand_desc = "original dims"
+
+        if not preserve_dims and max_scale > 1.02:
+            lo_s, hi_s = 1.0, max_scale
+            best_s = 1.0
+            b_1x = _encode_jpeg_bytes(base_im, 92, subsampling=0, optimize=False)
+            if len(b_1x) <= target_bytes - 4:
+                best_cand = b_1x
+                for _ in range(8):
+                    mid_s = (lo_s + hi_s) / 2.0
+                    up_im = _upscale_image_obj(base_im, mid_s)
+                    trial = _encode_jpeg_bytes(up_im, 92, subsampling=0, optimize=False)
+                    if len(trial) <= target_bytes - 4:
+                        best_s = mid_s
+                        best_cand = trial
+                        cand_desc = f"{up_im.size[0]}x{up_im.size[1]}"
+                        lo_s = mid_s
+                    else:
+                        hi_s = mid_s
+                up_best = _upscale_image_obj(base_im, best_s)
+                lo_q, hi_q = 92, 100
+                while lo_q <= hi_q:
+                    mid_q = (lo_q + hi_q) // 2
+                    trial_q = _encode_jpeg_bytes(up_best, mid_q, subsampling=0, optimize=False)
+                    if len(trial_q) <= target_bytes - 4 or len(trial_q) == target_bytes:
+                        best_cand = trial_q
+                        cand_desc = f"{up_best.size[0]}x{up_best.size[1]}, q={mid_q}"
+                        lo_q = mid_q + 1
+                    else:
+                        hi_q = mid_q - 1
+
+            if match_mode == "at_least" and (best_cand is None or len(best_cand) < target_bytes):
+                for q_try in (96, 98, 100):
+                    up_im = _upscale_image_obj(base_im, min(max_scale, best_s * 1.15 if best_cand else 1.5))
+                    t_at = _encode_jpeg_bytes(up_im, q_try, subsampling=0, optimize=False)
+                    if len(t_at) >= target_bytes:
+                        out_path.write_bytes(t_at)
+                        return orig_size, len(t_at), f"{prefix_note}Upscaled >= {_fmt_kb(target_bytes)} ({up_im.size[0]}x{up_im.size[1]}, q={q_try})"
+
+        if best_cand is None:
+            for q_try, subs, opt in (
+                (100, 0, False),
+                (98, 0, False),
+                (95, 0, False),
+                (92, 0, True),
+                (88, 2, True),
+                (82, 2, True),
+            ):
+                t_b = _encode_jpeg_bytes(base_im, q_try, subsampling=subs, optimize=opt)
+                if len(t_b) == target_bytes or len(t_b) <= target_bytes - 4:
+                    best_cand = t_b
+                    cand_desc = f"original dims, q={q_try}"
+                    break
+            if best_cand is None and raw[:2] == b"\xff\xd8" and len(raw) <= target_bytes - 4:
+                best_cand = raw
+                cand_desc = "original quality preserved"
+            if best_cand is None:
+                lo_q, hi_q = 15, 80
+                while lo_q <= hi_q:
+                    mid_q = (lo_q + hi_q) // 2
+                    t_b = _encode_jpeg_bytes(base_im, mid_q, subsampling=2, optimize=True)
+                    if len(t_b) <= target_bytes - 4:
+                        best_cand = t_b
+                        cand_desc = f"original dims, q={mid_q}"
+                        lo_q = mid_q + 1
+                    else:
+                        hi_q = mid_q - 1
+            if best_cand is None:
+                tiny_im = base_im.resize((max(16, int(round(w * 0.94))), max(16, int(round(h * 0.94)))), Image.Resampling.LANCZOS)
+                best_cand = _encode_jpeg_bytes(tiny_im, 85, subsampling=2, optimize=True)
+                cand_desc = f"{tiny_im.size[0]}x{tiny_im.size[1]}"
+
+        out_bytes = _pad_jpeg_bytes_exact(best_cand, target_bytes)
+        out_path.write_bytes(out_bytes)
+        return orig_size, len(out_bytes), f"{prefix_note}Exact {_fmt_kb(target_bytes)} ({cand_desc})"
+
+    if ext == "png":
+        raw = work_src.read_bytes()
+        with Image.open(io.BytesIO(raw)) as raw_im:
+            base_im = ImageOps.exif_transpose(raw_im)
+            base_im.load()
+
+        w, h = base_im.size
+        max_s_dim = MAX_EXPAND_IMG_DIM / max(w, h)
+        max_s_pix = math.sqrt(MAX_EXPAND_IMG_PIXELS / max(w * h, 1))
+        max_scale = max(1.0, min(8.0, max_s_dim, max_s_pix))
+
+        best_cand: bytes | None = None
+        cand_desc = "original dims"
+
+        if not preserve_dims and max_scale > 1.02:
+            b_1x_c6 = _encode_png_bytes(base_im, compress_level=6, optimize=False)
+            if len(b_1x_c6) <= target_bytes - 14:
+                lo_s, hi_s = 1.0, max_scale
+                best_s = 1.0
+                best_cand = b_1x_c6
+                for _ in range(8):
+                    mid_s = (lo_s + hi_s) / 2.0
+                    up_im = _upscale_image_obj(base_im, mid_s)
+                    trial = _encode_png_bytes(up_im, compress_level=6, optimize=False)
+                    if len(trial) <= target_bytes - 14:
+                        best_s = mid_s
+                        best_cand = trial
+                        cand_desc = f"{up_im.size[0]}x{up_im.size[1]}"
+                        lo_s = mid_s
+                    else:
+                        hi_s = mid_s
+                up_best = _upscale_image_obj(base_im, best_s)
+                for cl in (0, 1, 2, 4, 6):
+                    trial_c = _encode_png_bytes(up_best, compress_level=cl, optimize=False)
+                    if len(trial_c) == target_bytes or len(trial_c) <= target_bytes - 14:
+                        if len(trial_c) > len(best_cand):
+                            best_cand = trial_c
+                            cand_desc = f"{up_best.size[0]}x{up_best.size[1]}, level={cl}"
+                        break
+
+                if match_mode == "at_least" and len(best_cand) < target_bytes:
+                    t_c0 = _encode_png_bytes(up_best, compress_level=0, optimize=False)
+                    if len(t_c0) >= target_bytes:
+                        out_path.write_bytes(t_c0)
+                        return orig_size, len(t_c0), f"{prefix_note}Upscaled >= {_fmt_kb(target_bytes)} ({up_best.size[0]}x{up_best.size[1]})"
+
+        if best_cand is None:
+            for cl, opt in ((0, False), (1, False), (3, False), (6, False), (9, True)):
+                t_b = _encode_png_bytes(base_im, compress_level=cl, optimize=opt)
+                if len(t_b) == target_bytes or len(t_b) <= target_bytes - 14:
+                    best_cand = t_b
+                    cand_desc = f"original dims, level={cl}"
+                    break
+            if best_cand is None and raw[:8] == b"\x89PNG\r\n\x1a\n" and len(raw) <= target_bytes - 14:
+                best_cand = raw
+                cand_desc = "original quality preserved"
+            if best_cand is None:
+                q_im = base_im.convert("RGBA" if "A" in base_im.getbands() else "RGB").quantize(colors=256)
+                t_q = _encode_png_bytes(q_im, compress_level=9, optimize=True)
+                if len(t_q) <= target_bytes - 14:
+                    best_cand = t_q
+                    cand_desc = "original dims (indexed)"
+                else:
+                    tiny_im = base_im.resize((max(16, int(round(w * 0.94))), max(16, int(round(h * 0.94)))), Image.Resampling.LANCZOS)
+                    best_cand = _encode_png_bytes(tiny_im, compress_level=9, optimize=True)
+                    cand_desc = f"{tiny_im.size[0]}x{tiny_im.size[1]}"
+
+        out_bytes = _pad_png_bytes_exact(best_cand, target_bytes)
+        out_path.write_bytes(out_bytes)
+        return orig_size, len(out_bytes), f"{prefix_note}Exact {_fmt_kb(target_bytes)} ({cand_desc})"
+
+    if ext == "pdf":
+        d = pymupdf.open(work_src)
+        try:
+            if d.is_encrypted:
+                raise ValueError("Password-protected PDFs cannot be expanded; please unlock first.")
+
+            best_pdf_bytes: bytes | None = None
+            pdf_desc = "uncompressed streams"
+
+            save_profiles = [
+                (0, False, 255, True, "uncompressed streams"),
+                (0, False, 255, False, "uncompressed streams"),
+                (3, True, 0, False, "compressed streams"),
+                (4, True, 0, False, "optimized streams"),
+            ]
+            for garb, defl, exp, prt, label in save_profiles:
+                cand_pdf = tmp_dir / f"_{src_path.stem}_pdf_cand_{garb}_{int(defl)}_{int(prt)}.pdf"
+                d.save(cand_pdf, garbage=garb, deflate=defl, expand=exp, use_objstms=0, pretty=prt, clean=bool(garb == 4))
+                c_bytes = cand_pdf.read_bytes()
+                if len(c_bytes) == target_bytes or len(c_bytes) <= target_bytes - 8:
+                    best_pdf_bytes = c_bytes
+                    pdf_desc = label
+                    break
+                if len(c_bytes) <= target_bytes and best_pdf_bytes is None:
+                    best_pdf_bytes = c_bytes
+                    pdf_desc = label
+
+            if best_pdf_bytes is None:
+                d.rewrite_images(dpi_threshold=180, dpi_target=150, quality=84)
+                cand_rw = tmp_dir / f"_{src_path.stem}_pdf_rw.pdf"
+                d.save(cand_rw, garbage=4, deflate=True, clean=True, use_objstms=0)
+                c_bytes = cand_rw.read_bytes()
+                if len(c_bytes) > target_bytes:
+                    raise ValueError("PDF is structurally too close to target size to adjust.")
+                best_pdf_bytes = c_bytes
+                pdf_desc = "recompressed streams"
+        finally:
+            d.close()
+
+        out_bytes = _pad_pdf_bytes_exact(best_pdf_bytes, target_bytes)
+        out_path.write_bytes(out_bytes)
+        return orig_size, len(out_bytes), f"{prefix_note}Exact {_fmt_kb(target_bytes)} ({pdf_desc}, lossless text)"
+
+    if ext == "docx":
+        new_sz, docx_note = _build_docx_exact_size(
+            work_src,
+            out_path,
+            target_bytes=target_bytes,
+            upscale_media=(not preserve_dims),
+            work_dir=tmp_dir,
+        )
+        return orig_size, new_sz, f"{prefix_note}{docx_note}"
+
+    if ext == "doc":
+        new_sz, doc_note = _expand_doc_via_word(work_src, out_path, target_bytes=target_bytes, work_dir=tmp_dir)
+        return orig_size, new_sz, f"{prefix_note}{doc_note}"
+
+    raise ValueError(f"Unsupported expand format: .{ext}")
+
+
+def merge_files(
+    saved_paths: list[Path],
+    out_path: Path,
+    target_format: str,
+    job_dir: Path,
+    layout: str = "vertical",
+    match_scale: str = "original",
+    gap: int = 0,
+    page_size: str = "fit",
+    page_break: bool = True,
+    dpi: int = 200,
+) -> tuple[int, str]:
+    """Merges multiple files (images, PDFs, DOC/DOCX) into one output without compromising quality."""
+    target = target_format.lower()
+
+    if target == "pdf":
+        merged = pymupdf.open()
+        try:
+            for idx, src in enumerate(saved_paths):
+                ext = src.suffix.lower().lstrip(".")
+                if ext == "pdf":
+                    with pymupdf.open(src) as sdoc:
+                        merged.insert_pdf(sdoc)
+                elif ext in DOC_FORMATS:
+                    tmp_pdf = job_dir / f"_merge_doc_{idx}.pdf"
+                    word_to_word_or_pdf(src, tmp_pdf, "pdf")
+                    with pymupdf.open(tmp_pdf) as sdoc:
+                        merged.insert_pdf(sdoc)
+                elif ext in IMAGE_FORMATS:
+                    raw_bytes = src.read_bytes()
+                    with Image.open(io.BytesIO(raw_bytes)) as im_check:
+                        orient = im_check.getexif().get(274, 1)
+                        w_px, h_px = im_check.size
+                        is_upright_jpeg = ext in ("jpg", "jpeg") and orient == 1 and im_check.mode in ("RGB", "L")
+                    if is_upright_jpeg:
+                        stream_bytes = raw_bytes
+                    else:
+                        with open_image_normalized(src) as im:
+                            w_px, h_px = im.size
+                            buf = io.BytesIO()
+                            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                                rgba = im.convert("RGBA")
+                                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                                bg.paste(rgba, mask=rgba.split()[3])
+                                bg.save(buf, format="PNG", compress_level=6)
+                            else:
+                                im.convert("RGB").save(buf, format="PNG", compress_level=6)
+                            stream_bytes = buf.getvalue()
+
+                    if page_size == "a4":
+                        a4_w, a4_h = 595.0, 842.0
+                        pw, ph = (a4_h, a4_w) if w_px > h_px else (a4_w, a4_h)
+                        margin = 24.0
+                        scale = min((pw - 2 * margin) / max(w_px, 1), (ph - 2 * margin) / max(h_px, 1))
+                        dw, dh = w_px * scale, h_px * scale
+                        rect = pymupdf.Rect((pw - dw) / 2.0, (ph - dh) / 2.0, (pw + dw) / 2.0, (ph + dh) / 2.0)
+                    else:
+                        pw = max(72.0, w_px * 72.0 / 96.0)
+                        ph = max(72.0, h_px * 72.0 / 96.0)
+                        rect = pymupdf.Rect(0, 0, pw, ph)
+                    pg = merged.new_page(width=pw, height=ph)
+                    pg.insert_image(rect, stream=stream_bytes)
+
+            pages = len(merged)
+            merged.save(out_path, garbage=3, deflate=True)
+            return pages, f"Losslessly merged {len(saved_paths)} files ({pages} page(s)) into PDF"
+        finally:
+            merged.close()
+
+    if target in DOC_FORMATS:
+        fmt_code = 0 if target == "doc" else 16
+        prepared: list[tuple[str, Path]] = []
+        for idx, src in enumerate(saved_paths):
+            ext = src.suffix.lower().lstrip(".")
+            if ext in DOC_FORMATS:
+                prepared.append(("word", src))
+            elif ext == "pdf":
+                tmp_docx = job_dir / f"_merge_pdf_{idx}.docx"
+                _build_docx_from_pdf(src, tmp_docx)
+                prepared.append(("word", tmp_docx))
+            elif ext in IMAGE_FORMATS:
+                with open_image_normalized(src) as im:
+                    tmp_png = job_dir / f"_merge_img_{idx}.png"
+                    save_image_as_format(im, tmp_png, "png")
+                    prepared.append(("img", tmp_png))
+
+        def _word_merge(word):
+            first_kind, first_path = prepared[0]
+            if first_kind == "word":
+                doc = word.Documents.Open(str(first_path), ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False)
+                opened_existing = True
+            else:
+                doc = word.Documents.Add()
+                doc.PageSetup.LeftMargin = 36
+                doc.PageSetup.RightMargin = 36
+                doc.PageSetup.TopMargin = 36
+                doc.PageSetup.BottomMargin = 36
+                opened_existing = False
+
+            try:
+                max_w = doc.PageSetup.PageWidth - doc.PageSetup.LeftMargin - doc.PageSetup.RightMargin
+                max_h = doc.PageSetup.PageHeight - doc.PageSetup.TopMargin - doc.PageSetup.BottomMargin
+                sel = word.Selection
+
+                def insert_pic(img_p: Path) -> None:
+                    shape = sel.InlineShapes.AddPicture(FileName=str(img_p), LinkToFile=False, SaveWithDocument=True)
+                    shape.LockAspectRatio = True
+                    if shape.Width > max_w:
+                        shape.Width = max_w
+                    if shape.Height > max_h:
+                        shape.Height = max_h
+                    sel.MoveRight(1, 1)
+
+                if not opened_existing:
+                    insert_pic(first_path)
+
+                for kind, item_path in prepared[1:]:
+                    sel.EndKey(6)  # wdStory
+                    if page_break:
+                        sel.InsertBreak(7)  # wdPageBreak
+                    if kind == "word":
+                        sel.InsertFile(str(item_path), ConfirmConversions=False)
+                    else:
+                        insert_pic(item_path)
+
+                doc.SaveAs2(str(out_path), FileFormat=fmt_code)
+                return int(doc.ComputeStatistics(2))
+            finally:
+                doc.Close(False)
+
+        pages = _run_word_com(_word_merge)
+        return pages, f"Merged {len(saved_paths)} files ({pages} page(s)) into {target.upper()} at full quality"
+
+    if target in IMAGE_FORMATS:
+        frames: list[Image.Image] = []
+        try:
+            for idx, src in enumerate(saved_paths):
+                ext = src.suffix.lower().lstrip(".")
+                if ext in IMAGE_FORMATS:
+                    frames.append(open_image_normalized(src))
+                elif ext in ("pdf", "doc", "docx"):
+                    if ext == "pdf":
+                        pdf_src = src
+                    else:
+                        pdf_src = job_dir / f"_merge_doc_img_{idx}.pdf"
+                        word_to_word_or_pdf(src, pdf_src, "pdf")
+                    with pymupdf.open(pdf_src) as doc:
+                        zoom = dpi / 72.0
+                        mat = pymupdf.Matrix(zoom, zoom)
+                        for pg in doc:
+                            pix = pg.get_pixmap(matrix=mat, alpha=False)
+                            frames.append(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
+
+            if not frames:
+                raise ValueError("No visual pages/images found to merge.")
+
+            # Convert all frames cleanly to RGBA for transparent compositing onto white (or transparent PNG)
+            norm_frames: list[Image.Image] = []
+            for fr in frames:
+                if fr.mode in ("RGBA", "LA") or (fr.mode == "P" and "transparency" in fr.info):
+                    norm_frames.append(fr.convert("RGBA"))
+                else:
+                    norm_frames.append(fr.convert("RGB"))
+
+            if match_scale == "fit_width" and len(norm_frames) > 1:
+                if layout == "horizontal":
+                    target_h = max(im.height for im in norm_frames)
+                    resized = []
+                    for im in norm_frames:
+                        if im.height != target_h:
+                            nw = max(1, int(round(im.width * (target_h / im.height))))
+                            resized.append(im.resize((nw, target_h), Image.Resampling.LANCZOS))
+                        else:
+                            resized.append(im)
+                    norm_frames = resized
+                else:
+                    target_w = max(im.width for im in norm_frames)
+                    resized = []
+                    for im in norm_frames:
+                        if im.width != target_w:
+                            nh = max(1, int(round(im.height * (target_w / im.width))))
+                            resized.append(im.resize((target_w, nh), Image.Resampling.LANCZOS))
+                        else:
+                            resized.append(im)
+                    norm_frames = resized
+
+            g = max(0, min(100, int(gap)))
+            n = len(norm_frames)
+            if layout == "horizontal":
+                canvas_w = sum(im.width for im in norm_frames) + g * max(0, n - 1)
+                canvas_h = max(im.height for im in norm_frames)
+            elif layout == "grid" and n > 1:
+                cols = 2
+                col_w = [max(norm_frames[i].width for i in range(c, n, cols)) for c in range(cols)]
+                rows = (n + 1) // 2
+                row_h = [max(norm_frames[r * 2 + c].height for c in range(cols) if r * 2 + c < n) for r in range(rows)]
+                canvas_w = sum(col_w) + g * (cols - 1)
+                canvas_h = sum(row_h) + g * max(0, rows - 1)
+            else:
+                canvas_w = max(im.width for im in norm_frames)
+                canvas_h = sum(im.height for im in norm_frames) + g * max(0, n - 1)
+
+            if target in ("jpg", "jpeg") and (canvas_w > 65500 or canvas_h > 65500):
+                raise ValueError(
+                    f"Combined image dimensions ({canvas_w}x{canvas_h}) exceed the JPEG 65,500px limit. "
+                    "Use Grid layout, PNG output, or PDF output."
+                )
+
+            bg_color = (255, 255, 255, 0) if target == "png" else (255, 255, 255)
+            canvas_mode = "RGBA" if target == "png" else "RGB"
+            canvas = Image.new(canvas_mode, (canvas_w, canvas_h), bg_color)
+
+            def paste_item(im_src: Image.Image, x: int, y: int) -> None:
+                if im_src.mode == "RGBA":
+                    canvas.paste(im_src, (x, y), mask=im_src.split()[3])
+                else:
+                    canvas.paste(im_src, (x, y))
+
+            if layout == "horizontal":
+                cur_x = 0
+                for im in norm_frames:
+                    y_off = (canvas_h - im.height) // 2
+                    paste_item(im, cur_x, y_off)
+                    cur_x += im.width + g
+            elif layout == "grid" and n > 1:
+                cur_y = 0
+                for r in range(rows):
+                    cur_x = 0
+                    for c in range(cols):
+                        idx_i = r * 2 + c
+                        if idx_i < n:
+                            im = norm_frames[idx_i]
+                            x_off = cur_x + (col_w[c] - im.width) // 2
+                            y_off = cur_y + (row_h[r] - im.height) // 2
+                            paste_item(im, x_off, y_off)
+                        cur_x += col_w[c] + g
+                    cur_y += row_h[r] + g
+            else:
+                cur_y = 0
+                for im in norm_frames:
+                    x_off = (canvas_w - im.width) // 2
+                    paste_item(im, x_off, cur_y)
+                    cur_y += im.height + g
+
+            if target in ("jpg", "jpeg"):
+                canvas.save(out_path, format="JPEG", quality=98, subsampling=0, optimize=True)
+            else:
+                canvas.save(out_path, format="PNG", optimize=True, compress_level=6)
+
+            return 1, f"Merged {n} image/page(s) into {canvas_w}x{canvas_h} {target.upper()} (full quality)"
+        finally:
+            for fr in frames:
+                try:
+                    fr.close()
+                except Exception:
+                    pass
+
+    raise ValueError(f"Unsupported merge target format: {target_format}")
+
+
+def compress_single_file(
+    src_path: Path,
+    out_path: Path,
+    preset: str = "balanced",
+    custom_quality: int | None = None,
+    max_dim: int | None = None,
+    work_dir: Path | None = None,
+) -> tuple[int, int, str]:
+    ext = src_path.suffix.lower().lstrip(".")
+    orig_size = src_path.stat().st_size
+
+    preset_cfg = {
+        "light": {"jpg_q": 85, "pdf_thresh": 220, "pdf_dpi": 180, "pdf_q": 85, "dim": 0},
+        "balanced": {"jpg_q": 68, "pdf_thresh": 150, "pdf_dpi": 120, "pdf_q": 68, "dim": 2200},
+        "maximum": {"jpg_q": 45, "pdf_thresh": 110, "pdf_dpi": 96, "pdf_q": 45, "dim": 1440},
+    }
+    cfg = preset_cfg.get(preset, preset_cfg["balanced"])
+    q = int(custom_quality) if (custom_quality is not None and preset == "custom") else cfg["jpg_q"]
+    q = max(15, min(95, q))
+    dim = int(max_dim) if max_dim is not None else cfg["dim"]
+
+    if ext in ("jpg", "jpeg", "png"):
+        raw = src_path.read_bytes()
+        comp = _compress_image_bytes(raw, ext, preset if preset != "custom" else "balanced", q, dim)
+        if len(comp) >= len(raw) and ext == "png" and preset == "light":
+            # Lossless couldn't shrink an already-crushed PNG; try 256-color palette quantization
+            comp_q = _compress_image_bytes(raw, ext, "balanced", q, dim)
+            if len(comp_q) < len(raw):
+                comp = comp_q
+
+        if len(comp) < len(raw):
+            out_path.write_bytes(comp)
+            return orig_size, len(comp), "Compressed"
+        shutil.copy2(src_path, out_path)
+        return orig_size, orig_size, "Already at minimum size for selected settings"
+
+    if ext == "pdf":
+        doc = pymupdf.open(src_path)
+        try:
+            pdf_thresh = 160 if preset == "custom" else cfg["pdf_thresh"]
+            pdf_dpi = (140 if q >= 70 else (110 if q >= 45 else 85)) if preset == "custom" else cfg["pdf_dpi"]
+            pdf_q = q if preset == "custom" else cfg["pdf_q"]
+            doc.rewrite_images(dpi_threshold=pdf_thresh, dpi_target=pdf_dpi, quality=pdf_q)
+            try:
+                doc.subset_fonts()
+            except Exception:
+                pass
+            doc.save(out_path, garbage=4, deflate=True, clean=True)
+        finally:
+            doc.close()
+
+        new_size = out_path.stat().st_size
+        if new_size >= orig_size:
+            shutil.copy2(src_path, out_path)
+            return orig_size, orig_size, "Already optimized (no smaller PDF possible)"
+        return orig_size, new_size, "Compressed images & PDF streams"
+
+    if ext == "docx":
+        new_size = _compress_docx_zip(
+            src_path,
+            out_path,
+            preset if preset != "custom" else "balanced",
+            q,
+            dim if dim > 0 else 1600,
+        )
+        if new_size >= orig_size:
+            shutil.copy2(src_path, out_path)
+            return orig_size, orig_size, "Already optimized"
+        return orig_size, new_size, "Compressed embedded media & XML"
+
+    if ext == "doc":
+        tmp_dir = work_dir or out_path.parent
+        tmp_docx = tmp_dir / f"_{src_path.stem}_to_comp.docx"
+        tmp_docx_comp = tmp_dir / f"_{src_path.stem}_comp.docx"
+        word_to_word_or_pdf(src_path, tmp_docx, "docx")
+        compress_single_file(tmp_docx, tmp_docx_comp, preset=preset, custom_quality=custom_quality, max_dim=max_dim, work_dir=tmp_dir)
+        word_to_word_or_pdf(tmp_docx_comp, out_path, "doc")
+        new_size = out_path.stat().st_size
+        if new_size >= orig_size:
+            shutil.copy2(src_path, out_path)
+            return orig_size, orig_size, "Already optimized"
+        return orig_size, new_size, "Recompressed embedded images & Word binary"
+
+    raise ValueError(f"Unsupported compression format: .{ext}")
+
+
+def expand_single_file(
+    src_path: Path,
+    out_path: Path,
+    preset: str = "high",
+    custom_scale: float | None = None,
+    custom_quality: int | None = None,
+    pdf_raster_dpi: int = 0,
+    work_dir: Path | None = None,
+) -> tuple[int, int, str]:
+    ext = src_path.suffix.lower().lstrip(".")
+    orig_size = src_path.stat().st_size
+    tmp_dir = work_dir or out_path.parent
+
+    preset_cfg = {
+        "moderate": {"scale": 1.5, "jpg_q": 95, "png_cl": 2, "mult": 1.5},
+        "high": {"scale": 2.0, "jpg_q": 98, "png_cl": 0, "mult": 2.0},
+        "maximum": {"scale": 3.0, "jpg_q": 100, "png_cl": 0, "mult": 3.0},
+    }
+    cfg = preset_cfg.get(preset, preset_cfg["high"])
+    scale = float(custom_scale) if (custom_scale is not None and preset == "custom") else cfg["scale"]
+    scale = max(1.0, min(4.0, scale))
+    jpg_q = int(custom_quality) if (custom_quality is not None and preset == "custom") else cfg["jpg_q"]
+    jpg_q = max(80, min(100, jpg_q))
+    png_cl = 0 if preset == "custom" else cfg["png_cl"]
+    mult = max(1.25, scale) if preset == "custom" else cfg["mult"]
+
+    if ext in ("jpg", "jpeg"):
+        with open_image_normalized(src_path) as im:
+            up_im = _upscale_image_obj(im, scale)
+            out_bytes = _encode_jpeg_bytes(up_im, jpg_q, subsampling=0, optimize=False)
+            if len(out_bytes) <= orig_size:
+                out_bytes = _encode_jpeg_bytes(up_im, 100, subsampling=0, optimize=False)
+            if len(out_bytes) <= orig_size:
+                target_b = max(orig_size + 4, int(round(orig_size * mult)))
+                raw = src_path.read_bytes()
+                base_b = raw if (raw[:2] == b"\xff\xd8" and len(raw) <= target_b - 4) else out_bytes
+                if len(base_b) <= target_b - 4:
+                    out_bytes = _pad_jpeg_bytes_exact(base_b, target_b)
+            out_path.write_bytes(out_bytes)
+            return orig_size, len(out_bytes), f"Upscaled {up_im.size[0]}x{up_im.size[1]} (q={jpg_q}, 4:4:4)"
+
+    if ext == "png":
+        with open_image_normalized(src_path) as im:
+            up_im = _upscale_image_obj(im, scale)
+            out_bytes = _encode_png_bytes(up_im, compress_level=png_cl, optimize=False)
+            if len(out_bytes) <= orig_size:
+                out_bytes = _encode_png_bytes(up_im, compress_level=0, optimize=False)
+            if len(out_bytes) <= orig_size:
+                target_b = max(orig_size + 14, int(round(orig_size * mult)))
+                out_bytes = _pad_png_bytes_exact(out_bytes, target_b)
+            out_path.write_bytes(out_bytes)
+            return orig_size, len(out_bytes), f"Upscaled {up_im.size[0]}x{up_im.size[1]} PNG"
+
+    if ext == "pdf":
+        if pdf_raster_dpi > 0:
+            render_dpi = max(150, min(400, int(pdf_raster_dpi)))
+            src_doc = pymupdf.open(src_path)
+            dst_doc = pymupdf.open()
+            try:
+                if src_doc.is_encrypted:
+                    raise ValueError("Password-protected PDFs cannot be expanded; please unlock first.")
+                zoom = render_dpi / 72.0
+                mat = pymupdf.Matrix(zoom, zoom)
+                for pg in src_doc:
+                    pix = pg.get_pixmap(matrix=mat, alpha=False)
+                    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                    jb = _encode_jpeg_bytes(im, jpg_q, subsampling=0, optimize=False)
+                    new_pg = dst_doc.new_page(width=pg.rect.width, height=pg.rect.height)
+                    new_pg.insert_image(new_pg.rect, stream=jb)
+                dst_doc.save(out_path, garbage=0, deflate=False, use_objstms=0)
+            finally:
+                src_doc.close()
+                dst_doc.close()
+            new_sz = out_path.stat().st_size
+            return orig_size, new_sz, f"Rendered PDF pages at {render_dpi} DPI"
+
+        doc = pymupdf.open(src_path)
+        try:
+            if doc.is_encrypted:
+                raise ValueError("Password-protected PDFs cannot be expanded; please unlock first.")
+            cand_pdf = tmp_dir / f"_{src_path.stem}_exp_preset.pdf"
+            doc.save(cand_pdf, garbage=0, deflate=False, expand=255, use_objstms=0, pretty=True)
+        finally:
+            doc.close()
+
+        cand_bytes = cand_pdf.read_bytes()
+        min_goal = int(round(orig_size * mult))
+        if len(cand_bytes) < min_goal:
+            cand_bytes = _pad_pdf_bytes_exact(cand_bytes, min_goal)
+        out_path.write_bytes(cand_bytes)
+        return orig_size, len(cand_bytes), "Expanded PDF streams (lossless text & vectors)"
+
+    if ext == "docx":
+        entries: list[tuple[str, bytes]] = []
+        upscaled_imgs = 0
+        with zipfile.ZipFile(src_path, "r") as zin:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename.startswith("word/media/") and item.filename.lower().endswith((".png", ".jpg", ".jpeg")):
+                    m_ext = Path(item.filename).suffix.lower().lstrip(".")
+                    try:
+                        with Image.open(io.BytesIO(data)) as m_im:
+                            m_norm = ImageOps.exif_transpose(m_im)
+                            m_norm.load()
+                        up_im = _upscale_image_obj(m_norm, scale)
+                        if m_ext in ("jpg", "jpeg"):
+                            data = _encode_jpeg_bytes(up_im, jpg_q, subsampling=0)
+                        else:
+                            data = _encode_png_bytes(up_im, compress_level=png_cl)
+                        upscaled_imgs += 1
+                    except Exception:
+                        pass
+                entries.append((item.filename, data))
+
+        cand_docx = tmp_dir / f"_{src_path.stem}_exp_stored.docx"
+        with zipfile.ZipFile(cand_docx, "w", zipfile.ZIP_STORED) as zout:
+            for fn, fdata in entries:
+                zout.writestr(fn, fdata)
+
+        cand_sz = cand_docx.stat().st_size
+        min_goal = int(round(orig_size * mult))
+        if cand_sz < min_goal:
+            new_sz, _ = _build_docx_exact_size(cand_docx, out_path, target_bytes=min_goal, upscale_media=False, work_dir=tmp_dir)
+            return orig_size, new_sz, f"Expanded DOCX ({upscaled_imgs} image(s) upscaled, uncompressed package)"
+        shutil.copy2(cand_docx, out_path)
+        return orig_size, cand_sz, f"Expanded DOCX ({upscaled_imgs} image(s) upscaled, uncompressed package)"
+
+    if ext == "doc":
+        tmp_docx = tmp_dir / f"_{src_path.stem}_to_exp.docx"
+        word_to_word_or_pdf(src_path, tmp_docx, "docx")
+        with zipfile.ZipFile(tmp_docx, "r") as zin:
+            has_media = any(
+                fn.startswith("word/media/") and fn.lower().endswith((".png", ".jpg", ".jpeg"))
+                for fn in zin.namelist()
+            )
+        work_doc = src_path
+        if has_media:
+            tmp_docx_exp = tmp_dir / f"_{src_path.stem}_exp.docx"
+            expand_single_file(tmp_docx, tmp_docx_exp, preset=preset, custom_scale=custom_scale, custom_quality=custom_quality, work_dir=tmp_dir)
+            tmp_doc_conv = tmp_dir / f"_{src_path.stem}_exp_conv.doc"
+            word_to_word_or_pdf(tmp_docx_exp, tmp_doc_conv, "doc")
+            work_doc = tmp_doc_conv
+
+        min_goal = int(round(orig_size * mult))
+        cur_sz = work_doc.stat().st_size
+        if cur_sz < min_goal:
+            new_sz, _ = _expand_doc_via_word(work_doc, out_path, target_bytes=min_goal, work_dir=tmp_dir)
+            return orig_size, new_sz, "Expanded Word DOC binary" + (" & upscaled media" if has_media else "")
+        shutil.copy2(work_doc, out_path)
+        return orig_size, cur_sz, "Expanded Word DOC binary & upscaled media"
+
+    raise ValueError(f"Unsupported expand format: .{ext}")
+
+
+def _make_zip(files: list[Path], zip_path: Path) -> Path:
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        used_names: set[str] = set()
+        for fp in files:
+            arcname = fp.name
+            if arcname in used_names:
+                stem, suf = fp.stem, fp.suffix
+                i = 2
+                while f"{stem}_{i}{suf}" in used_names:
+                    i += 1
+                arcname = f"{stem}_{i}{suf}"
+            used_names.add(arcname)
+            zf.write(fp, arcname=arcname)
+    return zip_path
+
+
+def _validate_upload_content(filename: str, ext: str, content: bytes) -> None:
+    """Validates magic bytes and container structure so disguised payloads are rejected in RAM."""
+    if ext in (".jpg", ".jpeg"):
+        if not content.startswith(b"\xff\xd8\xff"):
+            raise ValueError(f"File '{filename}' is not a valid JPEG image.")
+    elif ext == ".png":
+        if not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError(f"File '{filename}' is not a valid PNG image.")
+    elif ext == ".pdf":
+        if b"%PDF-" not in content[:1024]:
+            raise ValueError(f"File '{filename}' is not a valid PDF document.")
+    elif ext == ".doc":
+        if not content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+            raise ValueError(f"File '{filename}' is not a valid Word .doc file.")
+    elif ext == ".docx":
+        if not content.startswith(b"PK"):
+            raise ValueError(f"File '{filename}' is not a valid .docx archive.")
+        try:
+            with zipfile.ZipFile(io.BytesIO(content), "r") as zf:
+                names = set(zf.namelist())
+                if "[Content_Types].xml" not in names or not any(n.startswith("word/") for n in names):
+                    raise ValueError(f"File '{filename}' is missing required Word .docx structure.")
+                total_uncomp = sum(info.file_size for info in zf.infolist())
+                if total_uncomp > MAX_ZIP_UNCOMPRESSED_BYTES:
+                    raise ValueError(f"File '{filename}' exceeds safe archive extraction limit.")
+        except zipfile.BadZipFile:
+            raise ValueError(f"File '{filename}' is a corrupted .docx archive.")
+
+
+async def _save_uploads(files: list[UploadFile], in_dir: Path) -> list[Path]:
+    if len(files) > MAX_UPLOAD_FILES:
+        raise ValueError(f"Too many files in one batch (maximum {MAX_UPLOAD_FILES}).")
+    saved: list[Path] = []
+    seen: set[str] = set()
+    total_bytes = 0
+    for uf in files:
+        safe = sanitize_filename(uf.filename or "upload")
+        ext = Path(safe).suffix.lower()
+        if ext not in SUPPORTED_INPUT_EXTS:
+            raise ValueError(f"Unsupported file type '{safe}'. Allowed: jpg, jpeg, png, doc, docx, pdf.")
+        candidate = safe
+        idx = 2
+        while candidate in seen:
+            p = Path(safe)
+            candidate = f"{p.stem}_{idx}{p.suffix}"
+            idx += 1
+        seen.add(candidate)
+        content = await uf.read()
+        if not content:
+            raise ValueError(f"File '{safe}' is empty.")
+        if len(content) > MAX_UPLOAD_FILE_BYTES:
+            raise ValueError(f"File '{safe}' exceeds 100 MB per-file safety limit.")
+        total_bytes += len(content)
+        if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+            raise ValueError("Combined upload size exceeds 250 MB batch limit.")
+        _validate_upload_content(safe, ext, content)
+        dest = in_dir / candidate
+        dest.write_bytes(content)
+        saved.append(dest)
+    return saved
+
+
+def _convert_sync(
+    saved_paths: list[Path],
+    job_id: str,
+    job_dir: Path,
+    target_format: str,
+    merge: bool,
+    dpi: int,
+    page_size: str,
+    quality: int,
+) -> dict[str, Any]:
+    out_dir = job_dir / "out"
+    target = target_format.lower()
+    items: list[dict[str, Any]] = []
+    all_out_files: list[Path] = []
+
+    all_images = all(p.suffix.lower().lstrip(".") in IMAGE_FORMATS for p in saved_paths)
+    if merge and len(saved_paths) > 1 and all_images and target in ({"pdf"} | DOC_FORMATS):
+        merged_name = f"combined_{len(saved_paths)}_images.{target}"
+        out_path = out_dir / merged_name
+        total_orig = sum(p.stat().st_size for p in saved_paths)
+        if target == "pdf":
+            images_to_pdf(saved_paths, out_path, page_size=page_size)
+        else:
+            images_to_word(saved_paths, out_path, target, job_dir)
+        all_out_files.append(out_path)
+        items.append({
+            "original_name": f"{len(saved_paths)} images combined",
+            "output_name": merged_name,
+            "original_bytes": total_orig,
+            "output_bytes": out_path.stat().st_size,
+            "pages": len(saved_paths),
+            "download_url": f"/api/download/{job_id}/{merged_name}",
+            "note": f"Merged {len(saved_paths)} images into 1 {target.upper()}",
+        })
+        return {"job_id": job_id, "items": items, "bundle_url": None}
+
+    for src in saved_paths:
+        src_ext = src.suffix.lower().lstrip(".")
+        stem = src.stem
+        orig_bytes = src.stat().st_size
+
+        if src_ext in IMAGE_FORMATS and target in IMAGE_FORMATS:
+            out_name = f"{stem}.{target}"
+            out_path = out_dir / out_name
+            with open_image_normalized(src) as im:
+                save_image_as_format(im, out_path, target, quality=quality)
+            all_out_files.append(out_path)
+            items.append({
+                "original_name": src.name,
+                "output_name": out_name,
+                "original_bytes": orig_bytes,
+                "output_bytes": out_path.stat().st_size,
+                "pages": 1,
+                "download_url": f"/api/download/{job_id}/{out_name}",
+                "note": f"{src_ext.upper()} -> {target.upper()}",
+            })
+
+        elif src_ext in IMAGE_FORMATS and target == "pdf":
+            out_name = f"{stem}.pdf"
+            out_path = out_dir / out_name
+            images_to_pdf([src], out_path, page_size=page_size)
+            all_out_files.append(out_path)
+            items.append({
+                "original_name": src.name,
+                "output_name": out_name,
+                "original_bytes": orig_bytes,
+                "output_bytes": out_path.stat().st_size,
+                "pages": 1,
+                "download_url": f"/api/download/{job_id}/{out_name}",
+                "note": f"{src_ext.upper()} -> PDF",
+            })
+
+        elif src_ext in IMAGE_FORMATS and target in DOC_FORMATS:
+            out_name = f"{stem}.{target}"
+            out_path = out_dir / out_name
+            images_to_word([src], out_path, target, job_dir)
+            all_out_files.append(out_path)
+            items.append({
+                "original_name": src.name,
+                "output_name": out_name,
+                "original_bytes": orig_bytes,
+                "output_bytes": out_path.stat().st_size,
+                "pages": 1,
+                "download_url": f"/api/download/{job_id}/{out_name}",
+                "note": f"{src_ext.upper()} -> {target.upper()}",
+            })
+
+        elif src_ext == "pdf" and target in IMAGE_FORMATS:
+            page_imgs = pdf_to_images(src, out_dir, stem, target, dpi=dpi)
+            all_out_files.extend(page_imgs)
+            if len(page_imgs) == 1:
+                out_path = page_imgs[0]
+                items.append({
+                    "original_name": src.name,
+                    "output_name": out_path.name,
+                    "original_bytes": orig_bytes,
+                    "output_bytes": out_path.stat().st_size,
+                    "pages": 1,
+                    "download_url": f"/api/download/{job_id}/{out_path.name}",
+                    "note": f"PDF (1 page) -> {target.upper()}",
+                })
+            else:
+                zip_name = f"{stem}_{target}_pages.zip"
+                zip_path = _make_zip(page_imgs, out_dir / zip_name)
+                items.append({
+                    "original_name": src.name,
+                    "output_name": zip_name,
+                    "original_bytes": orig_bytes,
+                    "output_bytes": zip_path.stat().st_size,
+                    "pages": len(page_imgs),
+                    "download_url": f"/api/download/{job_id}/{zip_name}",
+                    "note": f"PDF ({len(page_imgs)} pages) -> ZIP of {target.upper()}s",
+                })
+
+        elif src_ext == "pdf" and target in DOC_FORMATS:
+            out_name = f"{stem}.{target}"
+            out_path = out_dir / out_name
+            pdf_to_word(src, out_path, target, job_dir)
+            all_out_files.append(out_path)
+            items.append({
+                "original_name": src.name,
+                "output_name": out_name,
+                "original_bytes": orig_bytes,
+                "output_bytes": out_path.stat().st_size,
+                "pages": None,
+                "download_url": f"/api/download/{job_id}/{out_name}",
+                "note": f"PDF -> {target.upper()}",
+            })
+
+        elif src_ext == "pdf" and target == "pdf":
+            out_name = f"{stem}.pdf"
+            out_path = out_dir / out_name
+            shutil.copy2(src, out_path)
+            all_out_files.append(out_path)
+            items.append({
+                "original_name": src.name,
+                "output_name": out_name,
+                "original_bytes": orig_bytes,
+                "output_bytes": out_path.stat().st_size,
+                "pages": None,
+                "download_url": f"/api/download/{job_id}/{out_name}",
+                "note": "Copied PDF",
+            })
+
+        elif src_ext in DOC_FORMATS and target in ({"pdf"} | DOC_FORMATS):
+            out_name = f"{stem}.{target}"
+            out_path = out_dir / out_name
+            word_to_word_or_pdf(src, out_path, target)
+            all_out_files.append(out_path)
+            items.append({
+                "original_name": src.name,
+                "output_name": out_name,
+                "original_bytes": orig_bytes,
+                "output_bytes": out_path.stat().st_size,
+                "pages": None,
+                "download_url": f"/api/download/{job_id}/{out_name}",
+                "note": f"{src_ext.upper()} -> {target.upper()}",
+            })
+
+        elif src_ext in DOC_FORMATS and target in IMAGE_FORMATS:
+            tmp_pdf = job_dir / f"_{stem}_render.pdf"
+            word_to_word_or_pdf(src, tmp_pdf, "pdf")
+            page_imgs = pdf_to_images(tmp_pdf, out_dir, stem, target, dpi=dpi)
+            all_out_files.extend(page_imgs)
+            if len(page_imgs) == 1:
+                out_path = page_imgs[0]
+                items.append({
+                    "original_name": src.name,
+                    "output_name": out_path.name,
+                    "original_bytes": orig_bytes,
+                    "output_bytes": out_path.stat().st_size,
+                    "pages": 1,
+                    "download_url": f"/api/download/{job_id}/{out_path.name}",
+                    "note": f"{src_ext.upper()} (1 page) -> {target.upper()}",
+                })
+            else:
+                zip_name = f"{stem}_{target}_pages.zip"
+                zip_path = _make_zip(page_imgs, out_dir / zip_name)
+                items.append({
+                    "original_name": src.name,
+                    "output_name": zip_name,
+                    "original_bytes": orig_bytes,
+                    "output_bytes": zip_path.stat().st_size,
+                    "pages": len(page_imgs),
+                    "download_url": f"/api/download/{job_id}/{zip_name}",
+                    "note": f"{src_ext.upper()} ({len(page_imgs)} pages) -> ZIP of {target.upper()}s",
+                })
+        else:
+            raise ValueError(f"Unsupported conversion: {src_ext} -> {target}")
+
+    bundle_url = None
+    if len(items) > 1:
+        _make_zip(all_out_files, out_dir / "batch_converted.zip")
+        bundle_url = f"/api/download/{job_id}/batch_converted.zip"
+
+    return {"job_id": job_id, "items": items, "bundle_url": bundle_url}
+
+
+def _compress_sync(
+    saved_paths: list[Path],
+    job_id: str,
+    job_dir: Path,
+    compress_mode: str,
+    preset: str,
+    custom_quality: int | None,
+    max_dim: int | None,
+    target_bytes: int | None,
+) -> dict[str, Any]:
+    out_dir = job_dir / "out"
+    items: list[dict[str, Any]] = []
+    all_out_files: list[Path] = []
+
+    for src in saved_paths:
+        out_name = f"{src.stem}_compressed{src.suffix.lower()}"
+        out_path = out_dir / out_name
+        if compress_mode == "target_size" and target_bytes is not None:
+            orig_b, new_b, note = compress_to_target_size(src, out_path, target_bytes=target_bytes, work_dir=job_dir)
+        else:
+            orig_b, new_b, note = compress_single_file(
+                src, out_path, preset=preset, custom_quality=custom_quality, max_dim=max_dim, work_dir=job_dir
+            )
+        saved_pct = round(((orig_b - new_b) / orig_b) * 100, 1) if orig_b > 0 else 0.0
+        all_out_files.append(out_path)
+        items.append({
+            "original_name": src.name,
+            "output_name": out_name,
+            "original_bytes": orig_b,
+            "output_bytes": new_b,
+            "saved_percent": saved_pct,
+            "download_url": f"/api/download/{job_id}/{out_name}",
+            "note": note,
+        })
+
+    bundle_url = None
+    if len(items) > 1:
+        _make_zip(all_out_files, out_dir / "batch_compressed.zip")
+        bundle_url = f"/api/download/{job_id}/batch_compressed.zip"
+
+    return {"job_id": job_id, "items": items, "bundle_url": bundle_url}
+
+
+def _expand_sync(
+    saved_paths: list[Path],
+    job_id: str,
+    job_dir: Path,
+    expand_mode: str,
+    preset: str,
+    custom_scale: float | None,
+    custom_quality: int | None,
+    pdf_raster_dpi: int,
+    target_bytes: int | None,
+    preserve_dims: bool,
+    shrink_if_larger: bool,
+    match_mode: str,
+) -> dict[str, Any]:
+    out_dir = job_dir / "out"
+    items: list[dict[str, Any]] = []
+    all_out_files: list[Path] = []
+
+    for src in saved_paths:
+        out_name = f"{src.stem}_expanded{src.suffix.lower()}"
+        out_path = out_dir / out_name
+        if expand_mode == "exact_size" and target_bytes is not None:
+            orig_b, new_b, note = expand_to_exact_size(
+                src,
+                out_path,
+                target_bytes=target_bytes,
+                preserve_dims=preserve_dims,
+                shrink_if_larger=shrink_if_larger,
+                match_mode=match_mode,
+                work_dir=job_dir,
+            )
+            exact_match = new_b == target_bytes
+        else:
+            orig_b, new_b, note = expand_single_file(
+                src,
+                out_path,
+                preset=preset,
+                custom_scale=custom_scale,
+                custom_quality=custom_quality,
+                pdf_raster_dpi=pdf_raster_dpi,
+                work_dir=job_dir,
+            )
+            exact_match = False
+
+        expanded_pct = round(((new_b - orig_b) / orig_b) * 100, 1) if orig_b > 0 else 0.0
+        all_out_files.append(out_path)
+        items.append({
+            "original_name": src.name,
+            "output_name": out_name,
+            "original_bytes": orig_b,
+            "output_bytes": new_b,
+            "expanded_percent": expanded_pct,
+            "exact_match": exact_match,
+            "download_url": f"/api/download/{job_id}/{out_name}",
+            "note": note,
+        })
+
+    bundle_url = None
+    if len(items) > 1:
+        _make_zip(all_out_files, out_dir / "batch_expanded.zip")
+        bundle_url = f"/api/download/{job_id}/batch_expanded.zip"
+
+    return {"job_id": job_id, "items": items, "bundle_url": bundle_url}
+
+
+def _merge_sync(
+    saved_paths: list[Path],
+    job_id: str,
+    job_dir: Path,
+    target_format: str,
+    layout: str,
+    match_scale: str,
+    gap: int,
+    page_size: str,
+    page_break: bool,
+    dpi: int,
+) -> dict[str, Any]:
+    out_dir = job_dir / "out"
+    target = target_format.lower()
+    out_name = f"{saved_paths[0].stem}_merged.{target}"
+    out_path = out_dir / out_name
+    total_orig = sum(p.stat().st_size for p in saved_paths)
+
+    pages, note = merge_files(
+        saved_paths=saved_paths,
+        out_path=out_path,
+        target_format=target,
+        job_dir=job_dir,
+        layout=layout,
+        match_scale=match_scale,
+        gap=gap,
+        page_size=page_size,
+        page_break=page_break,
+        dpi=dpi,
+    )
+
+    items = [{
+        "original_name": f"{len(saved_paths)} files merged",
+        "output_name": out_name,
+        "original_bytes": total_orig,
+        "output_bytes": out_path.stat().st_size,
+        "pages": pages,
+        "download_url": f"/api/download/{job_id}/{out_name}",
+        "note": note,
+    }]
+    return {"job_id": job_id, "items": items, "bundle_url": None}
+
+
+def _get_client_ip(request) -> str:
+    if TRUST_PROXY_IP:
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        xri = request.headers.get("x-real-ip", "").strip()
+        if xri:
+            return xri
+    return request.client.host if request.client and request.client.host else "unknown"
+
+
+def _check_rate_limit(client_ip: str, bucket: str, limit: int, window_seconds: float = 60.0) -> bool:
+    now = time.monotonic()
+    key = (client_ip, bucket)
+    with _RATE_LOCK:
+        dq = _RATE_BUCKETS[key]
+        while dq and (now - dq[0]) > window_seconds:
+            dq.popleft()
+        if len(dq) >= limit:
+            return False
+        dq.append(now)
+    return True
+
+
+def _extract_session_creds(request) -> tuple[str, str]:
+    sid = request.headers.get("x-session-id", "").strip()
+    tok = request.headers.get("x-session-token", "").strip()
+    return sid, tok
+
+
+def _authenticate_session(request) -> dict[str, Any]:
+    sid, tok = _extract_session_creds(request)
+    if not sid or not tok:
+        raise PermissionError("Missing tab session credentials.")
+    client_ip = _get_client_ip(request)
+    with _SESSIONS_LOCK:
+        sess = _SESSIONS.get(sid)
+        if not sess or sess.get("wiped"):
+            raise PermissionError("Session expired or wiped.")
+        if not hmac.compare_digest(sess["token"], tok):
+            raise PermissionError("Invalid session token.")
+        if STRICT_IP_BINDING and sess["ip"] != client_ip:
+            raise PermissionError("Session IP mismatch.")
+        sess["last_seen"] = time.time()
+        return sess
+
+
+def _vault_job_outputs(sess: dict[str, Any], job_id: str, out_dir: Path, result: dict[str, Any]) -> None:
+    """Encrypts produced outputs into AES-256-GCM under the tab's RAM-only key before plaintext wipe."""
+    sid = sess["session_id"]
+    aesgcm = AESGCM(bytes(sess["aes_key"]))
+    expected_names: set[str] = set()
+    for item in result.get("items", []):
+        dl = item.get("download_url", "")
+        if dl:
+            expected_names.add(Path(dl).name)
+    bundle = result.get("bundle_url")
+    if bundle:
+        expected_names.add(Path(bundle).name)
+
+    vault_files: dict[str, dict[str, Any]] = {}
+    for fname in expected_names:
+        fpath = (out_dir / fname).resolve()
+        if not str(fpath).startswith(str(out_dir.resolve())) or not fpath.is_file():
+            continue
+        pt = fpath.read_bytes()
+        nonce = os.urandom(12)
+        aad = f"{sid}:{job_id}:{fname}".encode("utf-8")
+        ct = aesgcm.encrypt(nonce, pt, aad)
+        if len(ct) <= MAX_RAM_VAULT_BYTES:
+            vault_files[fname] = {"nonce": nonce, "ct": ct, "enc_path": None, "size": len(pt)}
+        else:
+            enc_path = JOBS_DIR / f"enc_{secrets.token_hex(16)}.enc"
+            enc_path.write_bytes(ct)
+            vault_files[fname] = {"nonce": nonce, "ct": None, "enc_path": enc_path, "size": len(pt)}
+
+    with _SESSIONS_LOCK:
+        if sess.get("wiped"):
+            for finfo in vault_files.values():
+                if finfo.get("enc_path") is not None:
+                    secure_delete_file(Path(finfo["enc_path"]))
+            raise PermissionError("Session wiped while processing.")
+        _wipe_session_jobs_unlocked(sess)
+        sess["jobs"][job_id] = {"files": vault_files}
+
+
+async def api_create_session(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "session_create", 30, 60.0):
+        return JSONResponse({"error": "Too many session requests. Please wait a moment."}, status_code=429)
+
+    with _SESSIONS_LOCK:
+        if len(_SESSIONS) >= MAX_ACTIVE_SESSIONS:
+            oldest = min(
+                (s for s in _SESSIONS.values() if s.get("active_jobs", 0) <= 0),
+                key=lambda s: s.get("last_seen", 0),
+                default=None,
+            )
+            if oldest is not None:
+                old_sid = oldest["session_id"]
+                _SESSIONS.pop(old_sid, None)
+                oldest["wiped"] = True
+                _wipe_session_jobs_unlocked(oldest)
+                kb = oldest.get("aes_key")
+                if isinstance(kb, bytearray):
+                    for i in range(len(kb)):
+                        kb[i] = 0
+
+        sid = secrets.token_urlsafe(24)
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        _SESSIONS[sid] = {
+            "session_id": sid,
+            "token": token,
+            "aes_key": bytearray(AESGCM.generate_key(bit_length=256)),
+            "ip": client_ip,
+            "created_at": now,
+            "last_seen": now,
+            "ws_connected": False,
+            "ws_disconnected_at": None,
+            "active_jobs": 0,
+            "jobs": {},
+            "wiped": False,
+        }
+    return JSONResponse({
+        "ticket_id": sid,
+        "session_id": sid,
+        "session_token": token,
+        "status": "LIVE",
+        "ttl_seconds": SESSION_HEARTBEAT_TTL_SECONDS,
+    })
+
+
+async def api_session_ping(request):
+    try:
+        _authenticate_session(request)
+        return JSONResponse({"ok": True})
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+
+
+async def api_session_wipe(request):
+    sid, tok = _extract_session_creds(request)
+    if not sid or not tok:
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                sid = str(body.get("session_id", "")).strip()
+                tok = str(body.get("session_token", "")).strip()
+        except Exception:
+            pass
+
+    if sid and tok:
+        client_ip = _get_client_ip(request)
+        with _SESSIONS_LOCK:
+            sess = _SESSIONS.get(sid)
+            ip_ok = (not STRICT_IP_BINDING) or (sess is not None and sess["ip"] == client_ip)
+            valid = bool(sess and hmac.compare_digest(sess["token"], tok) and ip_ok)
+        if valid:
+            wipe_session(sid)
+            return JSONResponse({"wiped": True, "ticket_closed": True})
+        if sess is not None:
+            return JSONResponse({"error": "Invalid session credentials."}, status_code=403)
+    return JSONResponse({"wiped": True, "ticket_closed": True})
+
+
+async def ws_ticket(websocket: WebSocket):
+    host_hdr = websocket.headers.get("host", "")
+    hostname = _extract_hostname(host_hdr)
+    if hostname not in _ALLOWED_HOSTNAMES:
+        await websocket.close(code=1008)
+        return
+
+    origin = websocket.headers.get("origin", "").strip()
+    if origin and urllib.parse.urlparse(origin).netloc.lower() != host_hdr.strip().lower():
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    sid = ""
+    try:
+        raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
+        auth = json.loads(raw_auth)
+        sid = str(auth.get("session_id", "")).strip()
+        tok = str(auth.get("session_token", "")).strip()
+        if not sid or not tok:
+            await websocket.close(code=1008)
+            return
+
+        client_ip = _get_client_ip(websocket)
+        with _SESSIONS_LOCK:
+            sess = _SESSIONS.get(sid)
+            ip_ok = (not STRICT_IP_BINDING) or (sess is not None and sess["ip"] == client_ip)
+            if not sess or sess.get("wiped") or not hmac.compare_digest(sess["token"], tok) or not ip_ok:
+                await websocket.close(code=1008)
+                return
+            sess["ws_connected"] = True
+            sess["ws_disconnected_at"] = None
+            sess["last_seen"] = time.time()
+
+        await websocket.send_json({"type": "ticket_live", "ticket_id": sid, "status": "LIVE"})
+
+        while True:
+            try:
+                msg_raw = await asyncio.wait_for(websocket.receive_text(), timeout=25.0)
+                with _SESSIONS_LOCK:
+                    sess_cur = _SESSIONS.get(sid)
+                    if not sess_cur or sess_cur.get("wiped"):
+                        await websocket.close(code=1000)
+                        return
+                    sess_cur["last_seen"] = time.time()
+                if "ping" in msg_raw:
+                    await websocket.send_json({"type": "pong", "ticket_id": sid, "status": "LIVE"})
+            except asyncio.TimeoutError:
+                with _SESSIONS_LOCK:
+                    sess_cur = _SESSIONS.get(sid)
+                    if not sess_cur or sess_cur.get("wiped"):
+                        await websocket.close(code=1000)
+                        return
+                await websocket.send_json({"type": "ping", "ticket_id": sid, "status": "LIVE"})
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        if sid:
+            with _SESSIONS_LOCK:
+                sess_end = _SESSIONS.get(sid)
+                if sess_end and not sess_end.get("wiped"):
+                    sess_end["ws_connected"] = False
+                    sess_end["ws_disconnected_at"] = time.time()
+
+
+async def home(request):
+    if GOOGLE_SITE_VERIFICATION:
+        html_txt = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        meta_tag = f'  <meta name="google-site-verification" content="{GOOGLE_SITE_VERIFICATION}" />\n</head>'
+        html_txt = html_txt.replace("</head>", meta_tag, 1)
+        return HTMLResponse(html_txt)
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+async def healthz(request):
+    return JSONResponse({"status": "ok"})
+
+
+async def robots_txt(request):
+    host_hdr = request.headers.get("host", "127.0.0.1:8765").strip()
+    scheme = "https" if (TRUST_PROXY_IP and request.headers.get("x-forwarded-proto", "").lower() == "https") or request.url.scheme == "https" else "http"
+    body = f"User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: {scheme}://{host_hdr}/sitemap.xml\n"
+    return PlainTextResponse(body)
+
+
+async def sitemap_xml(request):
+    host_hdr = request.headers.get("host", "127.0.0.1:8765").strip()
+    scheme = "https" if (TRUST_PROXY_IP and request.headers.get("x-forwarded-proto", "").lower() == "https") or request.url.scheme == "https" else "http"
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        f"  <url><loc>{scheme}://{host_hdr}/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>\n"
+        "</urlset>\n"
+    )
+    return Response(content=xml, media_type="application/xml")
+
+
+async def health(request):
+    return JSONResponse({
+        "status": "ok",
+        "offline": True,
+        "internet_required": False,
+        "zero_retention": True,
+        "formats": sorted(SUPPORTED_TARGET_FORMATS),
+        "features": ["convert", "compress", "expand", "merge"],
+        "app_dir": str(APP_DIR),
+    })
+
+
+async def _run_protected_job(request, uploads: list[UploadFile], worker_fn):
+    sess = _authenticate_session(request)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "process", 40, 60.0):
+        raise ValueError("Rate limit exceeded. Please wait a moment before submitting more files.")
+
+    with _SESSIONS_LOCK:
+        if sess.get("wiped"):
+            raise PermissionError("Session wiped.")
+        sess["active_jobs"] += 1
+
+    job_id, job_dir = create_job_dir()
+    try:
+        saved = await _save_uploads(uploads, job_dir / "in")
+        result = await run_in_threadpool(worker_fn, saved, job_id, job_dir)
+        _vault_job_outputs(sess, job_id, job_dir / "out", result)
+        return result
+    finally:
+        secure_delete_dir(job_dir)
+        with _SESSIONS_LOCK:
+            sess["active_jobs"] = max(0, sess.get("active_jobs", 1) - 1)
+            sess["last_seen"] = time.time()
+
+
+async def api_convert(request):
+    try:
+        form = await request.form()
+        uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
+        if not uploads:
+            return JSONResponse({"error": "Please attach at least one file."}, status_code=400)
+
+        target = str(form.get("target_format", "")).strip().lower()
+        if target not in SUPPORTED_TARGET_FORMATS:
+            return JSONResponse({"error": f"Invalid target format '{target}'."}, status_code=400)
+
+        merge = str(form.get("merge", "false")).lower() == "true"
+        dpi = max(72, min(400, int(form.get("dpi", 200) or 200)))
+        page_size = str(form.get("page_size", "fit")).lower()
+        quality = max(30, min(100, int(form.get("quality", 92) or 92)))
+
+        result = await _run_protected_job(
+            request,
+            uploads,
+            lambda saved, job_id, job_dir: _convert_sync(saved, job_id, job_dir, target, merge, dpi, page_size, quality),
+        )
+        return JSONResponse(result)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_compress(request):
+    try:
+        form = await request.form()
+        uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
+        if not uploads:
+            return JSONResponse({"error": "Please attach at least one file."}, status_code=400)
+
+        compress_mode = str(form.get("compress_mode", "preset")).strip().lower()
+        if compress_mode not in {"preset", "target_size"}:
+            compress_mode = "preset"
+
+        preset = str(form.get("preset", "balanced")).strip().lower()
+        if preset not in {"light", "balanced", "maximum", "custom"}:
+            preset = "balanced"
+
+        raw_q = form.get("quality")
+        custom_q = int(raw_q) if raw_q not in (None, "", "null") else None
+        raw_dim = form.get("max_dim")
+        max_dim = int(raw_dim) if raw_dim not in (None, "", "null") else None
+
+        target_bytes: int | None = None
+        if compress_mode == "target_size":
+            raw_val = form.get("target_size")
+            if raw_val in (None, "", "null"):
+                return JSONResponse({"error": "Please enter a numerical target size (e.g., 100 KB or 0.5 MB)."}, status_code=400)
+            target_val = float(raw_val)
+            if not math.isfinite(target_val) or target_val <= 0:
+                return JSONResponse({"error": "Target size must be greater than 0."}, status_code=400)
+            unit = str(form.get("target_unit", "kb")).strip().lower()
+            mult = 1024 * 1024 if unit == "mb" else 1024
+            target_bytes = max(1024, int(round(target_val * mult)))
+
+        result = await _run_protected_job(
+            request,
+            uploads,
+            lambda saved, job_id, job_dir: _compress_sync(
+                saved, job_id, job_dir, compress_mode, preset, custom_q, max_dim, target_bytes
+            ),
+        )
+        return JSONResponse(result)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_expand(request):
+    try:
+        form = await request.form()
+        uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
+        if not uploads:
+            return JSONResponse({"error": "Please attach at least one file."}, status_code=400)
+
+        expand_mode = str(form.get("expand_mode", "exact_size")).strip().lower()
+        if expand_mode not in {"exact_size", "preset"}:
+            expand_mode = "exact_size"
+
+        preset = str(form.get("preset", "high")).strip().lower()
+        if preset not in {"moderate", "high", "maximum", "custom"}:
+            preset = "high"
+
+        raw_scale = form.get("scale")
+        custom_scale = float(raw_scale) if raw_scale not in (None, "", "null") else None
+        raw_q = form.get("quality")
+        custom_q = int(raw_q) if raw_q not in (None, "", "null") else None
+        raw_pdf_dpi = form.get("pdf_raster_dpi")
+        pdf_raster_dpi = int(raw_pdf_dpi) if raw_pdf_dpi not in (None, "", "null") else 0
+
+        preserve_dims = str(form.get("preserve_dims", "false")).strip().lower() == "true"
+        shrink_if_larger = str(form.get("shrink_if_larger", "false")).strip().lower() == "true"
+        match_mode = str(form.get("match_mode", "exact")).strip().lower()
+        if match_mode not in {"exact", "at_least"}:
+            match_mode = "exact"
+
+        target_bytes: int | None = None
+        if expand_mode == "exact_size":
+            raw_val = form.get("target_size")
+            if raw_val in (None, "", "null"):
+                return JSONResponse({"error": "Please enter the exact size required (e.g., 200 KB or 2 MB)."}, status_code=400)
+            target_val = float(raw_val)
+            if not math.isfinite(target_val) or target_val <= 0:
+                return JSONResponse({"error": "Exact size required must be greater than 0."}, status_code=400)
+            unit = str(form.get("target_unit", "kb")).strip().lower()
+            mult = 1024 * 1024 if unit == "mb" else 1024
+            computed = int(round(target_val * mult))
+            if computed > MAX_EXPAND_BYTES:
+                return JSONResponse({"error": "Maximum expand target size is 200 MB per file."}, status_code=400)
+            target_bytes = max(1024, computed)
+
+        result = await _run_protected_job(
+            request,
+            uploads,
+            lambda saved, job_id, job_dir: _expand_sync(
+                saved,
+                job_id,
+                job_dir,
+                expand_mode,
+                preset,
+                custom_scale,
+                custom_q,
+                pdf_raster_dpi,
+                target_bytes,
+                preserve_dims,
+                shrink_if_larger,
+                match_mode,
+            ),
+        )
+        return JSONResponse(result)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_merge(request):
+    try:
+        form = await request.form()
+        uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
+        if not uploads:
+            return JSONResponse({"error": "Please attach files to merge."}, status_code=400)
+
+        target = str(form.get("target_format", "")).strip().lower()
+        if target not in SUPPORTED_TARGET_FORMATS:
+            return JSONResponse({"error": f"Invalid merge format '{target}'."}, status_code=400)
+
+        layout = str(form.get("layout", "vertical")).strip().lower()
+        if layout not in {"vertical", "horizontal", "grid"}:
+            layout = "vertical"
+        match_scale = str(form.get("match_scale", "original")).strip().lower()
+        if match_scale not in {"original", "fit_width"}:
+            match_scale = "original"
+        gap = max(0, min(100, int(form.get("gap", 0) or 0)))
+        page_size = str(form.get("page_size", "fit")).strip().lower()
+        page_break = str(form.get("page_break", "true")).lower() == "true"
+        dpi = max(72, min(400, int(form.get("dpi", 200) or 200)))
+
+        result = await _run_protected_job(
+            request,
+            uploads,
+            lambda saved, job_id, job_dir: _merge_sync(
+                saved, job_id, job_dir, target, layout, match_scale, gap, page_size, page_break, dpi
+            ),
+        )
+        return JSONResponse(result)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_download(request):
+    try:
+        sess = _authenticate_session(request)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "download", 120, 60.0):
+        return JSONResponse({"error": "Download rate limit exceeded."}, status_code=429)
+
+    job_id = request.path_params["job_id"]
+    fname = Path(request.path_params["filename"]).name
+
+    with _SESSIONS_LOCK:
+        job_entry = sess.get("jobs", {}).get(job_id)
+        finfo = job_entry.get("files", {}).get(fname) if job_entry else None
+        if finfo is None:
+            return JSONResponse({"error": "File not found, expired, or wiped."}, status_code=404)
+        nonce = finfo["nonce"]
+        ct = finfo.get("ct")
+        enc_path = finfo.get("enc_path")
+        aes_key = bytes(sess["aes_key"])
+        sid = sess["session_id"]
+
+    if ct is None and enc_path is not None:
+        ep = Path(enc_path)
+        if not ep.is_file():
+            return JSONResponse({"error": "File not found or wiped."}, status_code=404)
+        ct = ep.read_bytes()
+    if ct is None:
+        return JSONResponse({"error": "File not found or wiped."}, status_code=404)
+
+    try:
+        aad = f"{sid}:{job_id}:{fname}".encode("utf-8")
+        pt = AESGCM(aes_key).decrypt(nonce, ct, aad)
+    except Exception:
+        return JSONResponse({"error": "Decryption verification failed."}, status_code=403)
+
+    safe_dl = sanitize_filename(fname)
+    return Response(
+        content=pt,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_dl}"',
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+routes = [
+    Route("/", home, methods=["GET"]),
+    Route("/healthz", healthz, methods=["GET"]),
+    Route("/robots.txt", robots_txt, methods=["GET"]),
+    Route("/sitemap.xml", sitemap_xml, methods=["GET"]),
+    Route("/api/health", health, methods=["GET"]),
+    Route("/api/session", api_create_session, methods=["POST"]),
+    Route("/api/session/ping", api_session_ping, methods=["POST"]),
+    Route("/api/session/wipe", api_session_wipe, methods=["POST"]),
+    WebSocketRoute("/api/ws/ticket", ws_ticket),
+    Route("/api/convert", api_convert, methods=["POST"]),
+    Route("/api/compress", api_compress, methods=["POST"]),
+    Route("/api/expand", api_expand, methods=["POST"]),
+    Route("/api/merge", api_merge, methods=["POST"]),
+    Route("/api/download/{job_id}/{filename}", api_download, methods=["GET"]),
+    Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
+]
+
+
+def _extract_hostname(host_header: str) -> str:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end != -1 else h
+    return h.split(":", 1)[0]
+
+
+class _SecurityMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        path = request.url.path
+        if path == "/healthz" and request.method == "GET":
+            return await call_next(request)
+
+        host_hdr = request.headers.get("host", "")
+        hostname = _extract_hostname(host_hdr)
+        if hostname not in _ALLOWED_HOSTNAMES:
+            return JSONResponse({"error": "Blocked untrusted Host header."}, status_code=403)
+
+        if path.startswith("/api/"):
+            sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
+            if sec_fetch and sec_fetch != "same-origin":
+                return JSONResponse({"error": "Cross-site API request blocked."}, status_code=403)
+
+            origin = request.headers.get("origin", "").strip()
+            if origin:
+                if urllib.parse.urlparse(origin).netloc.lower() != host_hdr.strip().lower():
+                    return JSONResponse({"error": "Cross-origin API request blocked."}, status_code=403)
+            else:
+                referer = request.headers.get("referer", "").strip()
+                if referer and urllib.parse.urlparse(referer).netloc.lower() != host_hdr.strip().lower():
+                    return JSONResponse({"error": "Cross-site Referer blocked."}, status_code=403)
+
+            if path != "/api/session/wipe":
+                if request.headers.get("x-requested-with", "") != "LocalFileStudio":
+                    return JSONResponse({"error": "Missing required client header."}, status_code=403)
+
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
+            f"connect-src 'self' ws://{host_hdr} wss://{host_hdr}; object-src 'none'; "
+            "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        )
+        proto = request.headers.get("x-forwarded-proto", "").lower() if TRUST_PROXY_IP else request.url.scheme
+        if proto == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
+
+@asynccontextmanager
+async def _lifespan(app_instance):
+    wipe_all_jobs_on_disk()
+    _REAPER_STOP.clear()
+    reaper = threading.Thread(target=_reaper_loop, name="session-reaper", daemon=True)
+    reaper.start()
+    try:
+        yield
+    finally:
+        _REAPER_STOP.set()
+        with _SESSIONS_LOCK:
+            sids = list(_SESSIONS.keys())
+        for sid in sids:
+            wipe_session(sid)
+        wipe_all_jobs_on_disk()
+
+
+app = Starlette(debug=False, routes=routes, lifespan=_lifespan)
+app.add_middleware(_SecurityMiddleware)
+
+
+def find_available_port(host: str, preferred: int = 8765) -> int:
+    for port in range(preferred, preferred + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    return preferred
+
+
+def get_lan_ipv4_addresses() -> list[str]:
+    ips: list[str] = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            primary = s.getsockname()[0]
+            if primary and not primary.startswith("127."):
+                ips.append(primary)
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if addr and not addr.startswith("127.") and addr not in ips:
+                ips.append(addr)
+    except OSError:
+        pass
+    return ips
+
+
+if __name__ == "__main__":
+    import sys
+    import webbrowser
+
+    if sys.stdout is None or sys.stderr is None:
+        log_f = open(APP_DIR / "server.log", "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_f
+        if sys.stderr is None:
+            sys.stderr = log_f
+
+    parser = argparse.ArgumentParser(description="Local Offline File Converter & Compressor")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (127.0.0.1 for local-only, 0.0.0.0 for LAN)")
+    parser.add_argument("--port", type=int, default=0, help="Port (0 auto-selects starting from 8765)")
+    parser.add_argument("--open-browser", action="store_true", help="Open the local UI automatically in default browser")
+    args = parser.parse_args()
+
+    chosen_port = args.port if args.port > 0 else find_available_port(args.host, 8765)
+    url = f"http://127.0.0.1:{chosen_port}"
+    print(f"LOCAL FILE CONVERTER RUNNING AT {url} (OFFLINE MODE)", flush=True)
+    if args.host == "0.0.0.0":
+        lan_ips = get_lan_ipv4_addresses()
+        _ALLOWED_HOSTNAMES.update(ip.lower() for ip in lan_ips)
+        if lan_ips:
+            primary_url = f"http://{lan_ips[0]}:{chosen_port}"
+            print("LAN LINKS (for phone / other devices on same Wi-Fi):", flush=True)
+            for ip in lan_ips:
+                print(f"  -> http://{ip}:{chosen_port}", flush=True)
+            try:
+                (APP_DIR / "Phone-Link.txt").write_text(primary_url + "\n", encoding="utf-8")
+                (APP_DIR / "Phone-Link.url").write_text(f"[InternetShortcut]\nURL={primary_url}\n", encoding="utf-8")
+            except OSError:
+                pass
+    if args.open_browser:
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=chosen_port,
+        log_level="warning",
+        access_log=False,
+        server_header=False,
+        use_colors=False,
+    )
