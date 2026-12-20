@@ -5079,7 +5079,7 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         if is_direct_cors and allowed_ext_origin:
             _apply_cors_headers(response, origin)
-        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=(self)"
+        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=(self), web-share=(self), clipboard-write=(self)"
         response.headers["Content-Security-Policy"] = (
             f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
             f"media-src 'self' blob:; frame-src 'self' blob:; "

@@ -1465,9 +1465,34 @@
     if (shareErrorBox) { shareErrorBox.textContent = ""; shareErrorBox.classList.add("hidden"); }
   }
 
-  function showShareNotice(msg) {
+  function showShareNotice(msg, actions = []) {
     clearShareAlerts();
-    shareNoticeBox.textContent = msg;
+    shareNoticeBox.appendChild(document.createTextNode(msg));
+    if (actions && actions.length > 0) {
+      const bar = document.createElement("div");
+      bar.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;";
+      actions.forEach((act) => {
+        if (act.href) {
+          const a = document.createElement("a");
+          a.href = act.href;
+          if (!act.sameTab) {
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+          }
+          a.className = "ghost-dark-btn";
+          a.textContent = act.label;
+          bar.appendChild(a);
+        } else if (typeof act.onClick === "function") {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ghost-dark-btn";
+          btn.textContent = act.label;
+          btn.addEventListener("click", act.onClick);
+          bar.appendChild(btn);
+        }
+      });
+      shareNoticeBox.appendChild(bar);
+    }
     shareNoticeBox.classList.remove("hidden");
   }
 
@@ -1482,7 +1507,7 @@
       showError("Sign in to share files via WhatsApp, email, or Bluetooth.");
       return;
     }
-    activeShareTarget = { ...target, shareId: null, shareUrl: "" };
+    activeShareTarget = { ...target, shareId: null, shareUrl: "", preparedFile: null, linkPromise: null };
     shareFileName.textContent = target.filename;
     shareFileMeta.textContent = `${fmtBytes(target.outputBytes || 0)} · Private expiring link`;
     shareLinkInput.value = "";
@@ -1491,6 +1516,8 @@
     shareRevokeBtn.classList.add("hidden");
     clearShareAlerts();
     shareDialog.showModal();
+    // Pre-create expiring link right away so WhatsApp / Gmail / Copy work synchronously inside the click gesture
+    ensureShareLink().catch(() => {});
   }
 
   async function ensureShareLink() {
@@ -1498,22 +1525,34 @@
       throw new Error("This file is not available for link sharing.");
     }
     if (activeShareTarget.shareUrl) return activeShareTarget.shareUrl;
-    const endpoint = activeShareTarget.isVaultFile ? "/api/vault/share/link" : "/api/share/link";
-    const { res, data } = await apiJson(endpoint, {
-      method: "POST",
-      body: JSON.stringify({ file_id: activeShareTarget.fileId, ttl_hours: 24 }),
-    });
-    if (!res.ok) throw new Error(data.error || "Could not create share link.");
-    activeShareTarget.shareId = data.share_id;
-    activeShareTarget.shareUrl = data.share_url;
-    shareLinkInput.value = data.share_url;
-    shareCopyLinkBtn.classList.remove("hidden");
-    shareRevokeBtn.classList.remove("hidden");
-    return data.share_url;
+    if (activeShareTarget.linkPromise) return activeShareTarget.linkPromise;
+    const snap = activeShareTarget;
+    const endpoint = snap.isVaultFile ? "/api/vault/share/link" : "/api/share/link";
+    snap.linkPromise = (async () => {
+      try {
+        const { res, data } = await apiJson(endpoint, {
+          method: "POST",
+          body: JSON.stringify({ file_id: snap.fileId, ttl_hours: 24 }),
+        });
+        if (!res.ok) throw new Error(data.error || "Could not create share link.");
+        if (activeShareTarget === snap) {
+          snap.shareId = data.share_id;
+          snap.shareUrl = data.share_url;
+          shareLinkInput.value = data.share_url;
+          shareCopyLinkBtn.classList.remove("hidden");
+          shareRevokeBtn.classList.remove("hidden");
+        }
+        return data.share_url;
+      } finally {
+        snap.linkPromise = null;
+      }
+    })();
+    return snap.linkPromise;
   }
 
   async function fetchShareFileObject() {
     if (!activeShareTarget) return null;
+    if (activeShareTarget.preparedFile) return activeShareTarget.preparedFile;
     const targetUrl = activeShareTarget.isHistoryUrl ? activeShareTarget.downloadUrl : directUrl(activeShareTarget.downloadUrl);
     const res = await fetch(targetUrl, {
       method: "GET",
@@ -1522,30 +1561,37 @@
     });
     if (!res.ok) throw new Error("Could not prepare the file for sharing.");
     const blob = await res.blob();
-    return new File([blob], activeShareTarget.filename, { type: blob.type || "application/octet-stream" });
+    const fileObj = new File([blob], activeShareTarget.filename, { type: blob.type || "application/octet-stream" });
+    activeShareTarget.preparedFile = fileObj;
+    return fileObj;
   }
 
   async function tryNativeFileShare(fallbackFn, channelLabel) {
     if (!activeShareTarget) return;
     clearShareAlerts();
-    try {
-      if (navigator.share && navigator.canShare) {
-        const fileObj = await fetchShareFileObject();
-        if (fileObj && navigator.canShare({ files: [fileObj] })) {
+    const canWebShare = Boolean(navigator.share && navigator.canShare);
+
+    // Only call navigator.share synchronously if the File object is already cached in memory
+    // (awaiting a network fetch expires transient user activation -> NotAllowedError / "Permission denied"!).
+    if (canWebShare && activeShareTarget.preparedFile) {
+      const f = activeShareTarget.preparedFile;
+      if (navigator.canShare({ files: [f] })) {
+        try {
           await navigator.share({
-            files: [fileObj],
+            files: [f],
             title: activeShareTarget.filename,
             text: `Shared via File Studio: ${activeShareTarget.filename}`,
           });
           showShareNotice(`Opened share sheet for ${channelLabel}.`);
           return;
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+          // Any permission/gesture error falls through cleanly to fallback links instead of failing!
         }
       }
-      await fallbackFn();
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      showShareError(err?.message || `Could not share via ${channelLabel}.`);
     }
+
+    await fallbackFn();
   }
 
   if (closeShareBtn) closeShareBtn.addEventListener("click", () => shareDialog.close());
@@ -1554,7 +1600,7 @@
     shareCreateLinkBtn.addEventListener("click", async () => {
       try {
         await ensureShareLink();
-        showShareNotice("Private share link created. Anyone with the link can download until it expires or you revoke it.");
+        showShareNotice("Private share link ready. Anyone with the link can download until it expires or you revoke it.");
       } catch (err) {
         showShareError(err?.message || "Could not create share link.");
       }
@@ -1568,7 +1614,14 @@
         await navigator.clipboard.writeText(activeShareTarget.shareUrl);
         showShareNotice("Share link copied to clipboard.");
       } catch {
-        showShareError("Select the link box to copy it manually.");
+        try {
+          shareLinkInput.focus();
+          shareLinkInput.select();
+          document.execCommand("copy");
+          showShareNotice("Share link copied.");
+        } catch {
+          showShareError("Select the link box above and press Ctrl+C to copy.");
+        }
       }
     });
   }
@@ -1597,40 +1650,117 @@
   }
 
   if (shareWhatsAppBtn) {
-    shareWhatsAppBtn.addEventListener("click", () =>
-      tryNativeFileShare(async () => {
-        const url = await ensureShareLink();
-        const text = `File Studio: ${activeShareTarget.filename}\n${url}`;
-        window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener");
-        showShareNotice("Opened WhatsApp with your private expiring download link.");
-      }, "WhatsApp")
-    );
+    shareWhatsAppBtn.addEventListener("click", async () => {
+      if (!activeShareTarget) return;
+      clearShareAlerts();
+      const buildWaUrl = (link) => `https://wa.me/?text=${encodeURIComponent(`File Studio: ${activeShareTarget.filename}\n${link}`)}`;
+      // Fast synchronous path if shareUrl is already pre-created (never blocked by popup blocker!)
+      if (activeShareTarget.shareUrl) {
+        const waUrl = buildWaUrl(activeShareTarget.shareUrl);
+        window.open(waUrl, "_blank", "noopener,noreferrer");
+        showShareNotice("Opening WhatsApp with your private expiring link. If blocked by the browser, tap below:", [
+          { label: "Open WhatsApp", href: waUrl },
+        ]);
+        return;
+      }
+      try {
+        const link = await ensureShareLink();
+        const waUrl = buildWaUrl(link);
+        const pop = window.open(waUrl, "_blank", "noopener,noreferrer");
+        showShareNotice(
+          pop
+            ? "Opened WhatsApp with your private expiring download link."
+            : "Link ready! Your browser blocked the auto-popup — tap below to open WhatsApp:",
+          [{ label: "Open WhatsApp", href: waUrl }]
+        );
+      } catch (err) {
+        showShareError(err?.message || "Could not prepare WhatsApp link.");
+      }
+    });
   }
 
   if (shareBluetoothBtn) {
     shareBluetoothBtn.addEventListener("click", () =>
       tryNativeFileShare(async () => {
         if (!activeShareTarget) return;
+        const canWebShare = Boolean(navigator.share && navigator.canShare);
+        if (canWebShare) {
+          showShareNotice("Preparing file for your device share sheet…");
+          try {
+            const f = await fetchShareFileObject();
+            if (f && navigator.canShare({ files: [f] })) {
+              showShareNotice("File ready! Tap below to open your device's Bluetooth / Nearby share sheet:", [
+                {
+                  label: "Open share sheet",
+                  onClick: async () => {
+                    try {
+                      await navigator.share({
+                        files: [f],
+                        title: activeShareTarget.filename,
+                        text: `Shared via File Studio: ${activeShareTarget.filename}`,
+                      });
+                      showShareNotice("Opened share sheet.");
+                    } catch (err) {
+                      if (err && err.name === "AbortError") return;
+                      showShareError("Your browser denied the share sheet. Downloading the file instead.");
+                      downloadProtectedFile(activeShareTarget.downloadUrl, activeShareTarget.filename, null);
+                    }
+                  },
+                },
+              ]);
+              return;
+            }
+          } catch {}
+        }
         await downloadProtectedFile(
-          activeShareTarget.isHistoryUrl ? activeShareTarget.downloadUrl : activeShareTarget.downloadUrl,
+          activeShareTarget.downloadUrl,
           activeShareTarget.filename,
           null
         );
-        showShareNotice("This desktop browser doesn't expose Bluetooth directly. The file was downloaded so you can send it with Nearby Sharing, AirDrop, or your device's Bluetooth tool.");
+        showShareNotice("This browser doesn't expose Bluetooth directly. The file was downloaded so you can send it with Nearby Sharing, AirDrop, or Bluetooth.");
       }, "Bluetooth / Nearby")
     );
   }
 
   if (shareEmailAppBtn) {
-    shareEmailAppBtn.addEventListener("click", () =>
-      tryNativeFileShare(async () => {
-        const url = await ensureShareLink();
-        const subj = encodeURIComponent(`Shared file: ${activeShareTarget.filename}`);
-        const body = encodeURIComponent(`Here is the file "${activeShareTarget.filename}" (private expiring link):\n${url}`);
-        window.location.href = `mailto:?subject=${subj}&body=${body}`;
-        showShareNotice("Opened your mail app with a private expiring download link.");
-      }, "Email")
-    );
+    shareEmailAppBtn.addEventListener("click", async () => {
+      if (!activeShareTarget) return;
+      clearShareAlerts();
+      const buildLinks = (link) => {
+        const subj = `Shared file: ${activeShareTarget.filename}`;
+        const body = `Here is the file "${activeShareTarget.filename}" (private expiring link):\n${link}`;
+        return {
+          gmailUrl: `https://mail.google.com/mail/?view=cm&fs=1&su=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`,
+          mailtoUrl: `mailto:?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}`,
+        };
+      };
+      // Fast synchronous path if shareUrl is already pre-created (works cleanly without popup/gesture denial!)
+      if (activeShareTarget.shareUrl) {
+        const { gmailUrl, mailtoUrl } = buildLinks(activeShareTarget.shareUrl);
+        window.open(gmailUrl, "_blank", "noopener,noreferrer");
+        showShareNotice("Link ready! Choose Gmail or your default mail app below:", [
+          { label: "Open Gmail", href: gmailUrl },
+          { label: "Open Mail app", href: mailtoUrl, sameTab: true },
+        ]);
+        return;
+      }
+      try {
+        const link = await ensureShareLink();
+        const { gmailUrl, mailtoUrl } = buildLinks(link);
+        const pop = window.open(gmailUrl, "_blank", "noopener,noreferrer");
+        showShareNotice(
+          pop
+            ? "Opened Gmail compose with your private expiring link. You can also use your default mail app:"
+            : "Link ready! Choose Gmail or your default mail app below:",
+          [
+            { label: "Open Gmail", href: gmailUrl },
+            { label: "Open Mail app", href: mailtoUrl, sameTab: true },
+          ]
+        );
+      } catch (err) {
+        showShareError(err?.message || "Could not prepare email link.");
+      }
+    });
   }
 
   if (shareEmailSendBtn) {
