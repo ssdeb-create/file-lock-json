@@ -3253,6 +3253,113 @@ async def api_history_delete_task(request):
     return JSONResponse({"deleted": True})
 
 
+async def api_share_create_link(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Please sign in to create a share link."}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "share_link", 30, 300.0):
+        return JSONResponse({"error": "Too many share links created. Please wait a moment."}, status_code=429)
+    try:
+        body = await request.json()
+        file_id = str(body.get("file_id", "")).strip()
+        ttl_hours = int(body.get("ttl_hours", 24) or 24)
+        if not file_id:
+            return JSONResponse({"error": "Missing file_id."}, status_code=400)
+        info = await run_in_threadpool(AUTH_SERVICE.create_share_link, user["id"], file_id, ttl_hours)
+        base_url = _get_base_url(request)
+        share_url = f"{base_url}/api/share/d/{urllib.parse.quote(info['token'], safe='')}"
+        return JSONResponse({
+            "share_id": info["share_id"],
+            "share_url": share_url,
+            "filename": info["filename"],
+            "output_bytes": info["output_bytes"],
+            "expires_at": info["expires_at"],
+            "expires_hours": info["expires_hours"],
+        })
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not create share link: {exc}"}, status_code=400)
+
+
+async def api_share_revoke_link(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    share_id = request.path_params["share_id"]
+    revoked = await run_in_threadpool(AUTH_SERVICE.revoke_share_link, user["id"], share_id)
+    if not revoked:
+        return JSONResponse({"error": "Share link not found."}, status_code=404)
+    return JSONResponse({"revoked": True})
+
+
+async def api_share_email(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Please sign in to send files by email."}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "share_email_ip", 10, 600.0) or not _check_rate_limit(user["id"], "share_email_user", 8, 600.0):
+        return JSONResponse({"error": "Too many shared emails sent recently. Please wait a few minutes."}, status_code=429)
+    try:
+        body = await request.json()
+        file_id = str(body.get("file_id", "")).strip()
+        recipient = normalize_email(str(body.get("recipient", "")))
+        note = _XML_CTRL_RE.sub("", str(body.get("note", ""))).strip()[:300]
+        if not file_id:
+            return JSONResponse({"error": "Missing file_id."}, status_code=400)
+        info = await run_in_threadpool(AUTH_SERVICE.create_share_link, user["id"], file_id, 24)
+        base_url = _get_base_url(request)
+        share_url = f"{base_url}/api/share/d/{urllib.parse.quote(info['token'], safe='')}"
+        await run_in_threadpool(
+            EMAIL_SERVICE.send_file_share_email,
+            recipient,
+            user["email"],
+            info["filename"],
+            share_url,
+            info["expires_hours"],
+            note,
+        )
+        return JSONResponse({
+            "sent": True,
+            "share_id": info["share_id"],
+            "share_url": share_url,
+            "expires_at": info["expires_at"],
+            "message": f"Download link sent to {recipient}.",
+        })
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except (EmailConfigError, EmailDeliveryError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not send email: {exc}"}, status_code=400)
+
+
+async def api_share_download(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "share_download", 60, 60.0):
+        return JSONResponse({"error": "Too many download requests. Please wait a moment."}, status_code=429)
+    raw_token = request.path_params["token"]
+    try:
+        fname, pt = await run_in_threadpool(AUTH_SERVICE.resolve_and_decrypt_shared_file, raw_token)
+        safe_dl = sanitize_filename(fname)
+        return Response(
+            content=pt,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_dl}"',
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "Could not load shared file."}, status_code=500)
+
+
 def _clean_job_title(raw_title: Any) -> str:
     txt = _XML_CTRL_RE.sub("", str(raw_title or "")).strip()
     return txt[:120]
@@ -4228,6 +4335,10 @@ routes = [
     Route("/api/history/tasks/{task_id}/bundle", api_history_download_bundle, methods=["GET"]),
     Route("/api/history/files/{file_id}", api_history_delete_file, methods=["DELETE"]),
     Route("/api/history/tasks/{task_id}", api_history_delete_task, methods=["DELETE"]),
+    Route("/api/share/link", api_share_create_link, methods=["POST"]),
+    Route("/api/share/link/{share_id}", api_share_revoke_link, methods=["DELETE"]),
+    Route("/api/share/email", api_share_email, methods=["POST"]),
+    Route("/api/share/d/{token}", api_share_download, methods=["GET"]),
     Route("/api/session", api_create_session, methods=["POST"]),
     Route("/api/session/ping", api_session_ping, methods=["POST"]),
     Route("/api/session/wipe", api_session_wipe, methods=["POST"]),
@@ -4316,7 +4427,7 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
             _apply_cors_headers(preflight, origin)
             return preflight
 
-        if path.startswith("/api/"):
+        if path.startswith("/api/") and not (path.startswith("/api/share/d/") and request.method == "GET"):
             sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
             if sec_fetch and sec_fetch != "same-origin":
                 if not (is_direct_cors and allowed_ext_origin):

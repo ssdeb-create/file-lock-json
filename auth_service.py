@@ -562,8 +562,9 @@ class AuthRetentionService:
 
     def purge_expired(self) -> dict[str, int]:
         if not self.is_ready():
-            return {"retained_files": 0, "task_history": 0, "auth_sessions": 0, "verifications": 0}
+            return {"retained_files": 0, "task_history": 0, "auth_sessions": 0, "verifications": 0, "share_links": 0}
         now = time.time()
+        sl = self.db.execute("DELETE FROM share_links WHERE expires_at <= ? OR revoked = ?", (now, True))
         rf = self.db.execute("DELETE FROM retained_files WHERE expires_at <= ?", (now,))
         th = self.db.execute("DELETE FROM task_history WHERE expires_at <= ?", (now,))
         au = self.db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
@@ -784,8 +785,9 @@ class AuthRetentionService:
         if not row:
             raise AuthError("Retained file not found.", status_code=404, code="not_found")
         if float(row["expires_at"]) <= now:
+            self.db.execute("DELETE FROM share_links WHERE file_id = ?", (file_id,))
             self.db.execute("DELETE FROM retained_files WHERE id = ?", (file_id,))
-            raise AuthError("This created file expired after its 1-day retention window.", status_code=410, code="expired")
+            raise AuthError("This created file has expired after its retention window.", status_code=410, code="expired")
 
         nonce = self.db.from_blob(row["nonce"])
         ct = self.db.from_blob(row["encrypted_blob"])
@@ -835,13 +837,72 @@ class AuthRetentionService:
         return f"{slug}.zip", buf.getvalue()
 
     def delete_retained_file(self, user_id: str, file_id: str) -> bool:
+        self.db.execute("DELETE FROM share_links WHERE file_id = ? AND user_id = ?", (file_id, user_id))
         rc = self.db.execute("DELETE FROM retained_files WHERE id = ? AND user_id = ?", (file_id, user_id))
         return rc > 0
 
     def delete_history_task(self, user_id: str, task_id: str) -> bool:
+        file_rows = self.db.fetchall("SELECT id FROM retained_files WHERE task_id = ? AND user_id = ?", (task_id, user_id))
+        for fr in file_rows:
+            self.db.execute("DELETE FROM share_links WHERE file_id = ? AND user_id = ?", (fr["id"], user_id))
         self.db.execute("DELETE FROM retained_files WHERE task_id = ? AND user_id = ?", (task_id, user_id))
         rc = self.db.execute("DELETE FROM task_history WHERE id = ? AND user_id = ?", (task_id, user_id))
         return rc > 0
+
+    def create_share_link(self, user_id: str, file_id: str, ttl_hours: int = 24) -> dict[str, Any]:
+        self._require_ready()
+        self.purge_expired()
+        now = time.time()
+        row = self.db.fetchone(
+            "SELECT id, output_filename, output_bytes, expires_at FROM retained_files WHERE id = ? AND user_id = ?",
+            (file_id, user_id),
+        )
+        if not row:
+            raise AuthError("File not found or no longer available to share.", status_code=404, code="not_found")
+        file_exp = float(row["expires_at"])
+        if file_exp <= now:
+            raise AuthError("This file has expired and can no longer be shared.", status_code=410, code="expired")
+
+        clamped_hours = max(1, min(168, int(ttl_hours or 24)))
+        link_exp = min(file_exp, now + clamped_hours * 3600)
+        share_id = secrets.token_urlsafe(12)
+        raw_token = secrets.token_urlsafe(32)
+        self.db.execute(
+            """
+            INSERT INTO share_links (id, token_hash, file_id, user_id, created_at, expires_at, revoked)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (share_id, self._hash_token(raw_token), file_id, user_id, now, link_exp, False),
+        )
+        return {
+            "share_id": share_id,
+            "token": raw_token,
+            "file_id": file_id,
+            "filename": row["output_filename"],
+            "output_bytes": int(row["output_bytes"]),
+            "expires_at": link_exp,
+            "expires_hours": max(1, int(round((link_exp - now) / 3600.0))),
+        }
+
+    def revoke_share_link(self, user_id: str, share_id: str) -> bool:
+        rc = self.db.execute("DELETE FROM share_links WHERE id = ? AND user_id = ?", (share_id, user_id))
+        return rc > 0
+
+    def resolve_and_decrypt_shared_file(self, raw_token: str) -> tuple[str, bytes]:
+        self._require_ready()
+        if not raw_token or len(raw_token) < 20:
+            raise AuthError("Invalid share link.", status_code=404, code="invalid_share")
+        now = time.time()
+        link = self.db.fetchone(
+            "SELECT id, file_id, user_id, expires_at, revoked FROM share_links WHERE token_hash = ?",
+            (self._hash_token(raw_token),),
+        )
+        if not link or bool(link["revoked"]):
+            raise AuthError("This share link is invalid or has been revoked.", status_code=404, code="invalid_share")
+        if float(link["expires_at"]) <= now:
+            self.db.execute("DELETE FROM share_links WHERE id = ?", (link["id"],))
+            raise AuthError("This share link has expired.", status_code=410, code="expired_share")
+        return self.decrypt_retained_file(link["user_id"], link["file_id"])
 
     @staticmethod
     def _public_user(row: dict[str, Any]) -> dict[str, Any]:

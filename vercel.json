@@ -18,6 +18,10 @@
       "destination": "https://file-lock-json.onrender.com/api/history/:path*"
     },
     {
+      "source": "/api/share/:path*",
+      "destination": "https://file-lock-json.onrender.com/api/share/:path*"
+    },
+    {
       "source": "/api/health",
       "destination": "https://file-lock-json.onrender.com/api/health"
     },

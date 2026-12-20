@@ -227,6 +227,49 @@ class EmailService:
         )
         self.send_email(to_email, subject, text_body, html_body)
 
+    def send_file_share_email(
+        self,
+        to_email: str,
+        sender_email: str,
+        filename: str,
+        share_url: str,
+        expires_hours: int,
+        note: str = "",
+    ) -> None:
+        safe_fn = html.escape(filename)
+        safe_sender = html.escape(sender_email)
+        safe_url = html.escape(share_url, quote=True)
+        safe_note = html.escape(note.strip()) if note.strip() else ""
+        note_text = f"\nMessage: {note.strip()}\n" if note.strip() else ""
+        note_html = (
+            f"<p style=\"margin:0 0 14px;padding:10px 12px;background:#f2f4f0;border-radius:8px;color:#1c2421;\">{safe_note}</p>"
+            if safe_note
+            else ""
+        )
+        subject = f"[File Studio] {sender_email} shared '{filename}' with you"
+        text_body = (
+            f"{sender_email} shared a file with you using File Studio.\n\n"
+            f"File: {filename}\n"
+            f"Expires in: about {expires_hours} hour{'s' if expires_hours != 1 else ''}\n"
+            f"{note_text}\n"
+            f"Download link:\n{share_url}\n"
+            + self._no_reply_footer_text()
+        )
+        html_body = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            "border:1px solid #e3e6e1;border-radius:14px;color:#1c2421;background:#ffffff;\">"
+            "<h2 style=\"margin:0 0 10px;font-size:18px;\">A file was shared with you</h2>"
+            f"<p style=\"margin:0 0 14px;color:#5a6660;\"><strong>{safe_sender}</strong> shared <strong>{safe_fn}</strong> via File Studio.</p>"
+            f"{note_html}"
+            "<p style=\"margin:0 0 14px;\">"
+            f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2e6f5e;color:#ffffff;"
+            "text-decoration:none;padding:11px 18px;border-radius:8px;font-weight:600;\">Download file</a></p>"
+            f"<p style=\"margin:0;font-size:12px;color:#7c8781;\">This private download link expires in about {expires_hours} hour{'s' if expires_hours != 1 else ''}.</p>"
+            + self._no_reply_footer_html()
+            + "</div>"
+        )
+        self.send_email(to_email, subject, text_body, html_body)
+
     def _post_json(self, url: str, payload: dict[str, object], headers: dict[str, str] | None = None) -> dict[str, object]:
         req_headers = {
             "Content-Type": "application/json",

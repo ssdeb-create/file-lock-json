@@ -276,6 +276,19 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_retained_files_task ON retained_files(task_id)",
                 "CREATE INDEX IF NOT EXISTS idx_retained_files_user_exp ON retained_files(user_id, expires_at)",
                 "CREATE INDEX IF NOT EXISTS idx_retained_files_exp ON retained_files(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS share_links (
+                    id TEXT PRIMARY KEY,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    file_id TEXT NOT NULL REFERENCES retained_files(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at {double_type} NOT NULL,
+                    expires_at {double_type} NOT NULL,
+                    revoked {bool_type} NOT NULL DEFAULT {bool_false}
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_share_links_file ON share_links(file_id)",
+                "CREATE INDEX IF NOT EXISTS idx_share_links_exp ON share_links(expires_at)",
             ]
 
             with self.connection() as conn:

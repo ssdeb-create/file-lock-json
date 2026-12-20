@@ -1899,6 +1899,105 @@ input[type="checkbox"] {
   }
 }
 
+/* File sharing dialog */
+.share-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  padding: 7px 12px;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 550;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.share-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.share-file-banner {
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.share-file-banner strong {
+  color: var(--text);
+  font-size: 0.9rem;
+  word-break: break-word;
+}
+
+.share-options-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.share-channel-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  padding: 13px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.share-channel-card:hover {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.share-ch-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+.share-ch-icon.wa { background: #e8f5ee; color: #1f7a4d; }
+.share-ch-icon.bt { background: #ebf0f7; color: #2f5580; }
+.share-ch-icon.mail { background: #f2f1eb; color: #5b5442; }
+
+.share-ch-copy strong {
+  display: block;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.share-ch-copy span {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--subtle);
+  margin-top: 1px;
+}
+
+@media (max-width: 680px) {
+  .share-options-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .mt-0 { margin-top: 0 !important; }
 .mt-12 { margin-top: 12px !important; }
 .mt-18 { margin-top: 18px !important; }

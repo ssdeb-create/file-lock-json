@@ -20,6 +20,7 @@
   let scanLocationLabel = "";
   let selectedMdPreset = "clean";
   let lastMarkdownPreview = "";
+  let activeShareTarget = null; // { fileId, filename, outputBytes, downloadUrl, isHistoryUrl, shareId, shareUrl }
   let filesQueue = [];
   let isBusy = false;
   let tabSessionId = null;
@@ -197,6 +198,23 @@
   const mdDetailLine = document.getElementById("mdDetailLine");
   const mdPreviewCode = document.getElementById("mdPreviewCode");
   const mdCopyBtn = document.getElementById("mdCopyBtn");
+
+  const shareDialog = document.getElementById("shareDialog");
+  const closeShareBtn = document.getElementById("closeShareBtn");
+  const shareFileName = document.getElementById("shareFileName");
+  const shareFileMeta = document.getElementById("shareFileMeta");
+  const shareNoticeBox = document.getElementById("shareNoticeBox");
+  const shareErrorBox = document.getElementById("shareErrorBox");
+  const shareWhatsAppBtn = document.getElementById("shareWhatsAppBtn");
+  const shareBluetoothBtn = document.getElementById("shareBluetoothBtn");
+  const shareEmailAppBtn = document.getElementById("shareEmailAppBtn");
+  const shareEmailInput = document.getElementById("shareEmailInput");
+  const shareEmailNoteInput = document.getElementById("shareEmailNoteInput");
+  const shareEmailSendBtn = document.getElementById("shareEmailSendBtn");
+  const shareLinkInput = document.getElementById("shareLinkInput");
+  const shareCreateLinkBtn = document.getElementById("shareCreateLinkBtn");
+  const shareCopyLinkBtn = document.getElementById("shareCopyLinkBtn");
+  const shareRevokeBtn = document.getElementById("shareRevokeBtn");
 
   const runBtn = document.getElementById("runBtn");
   const errorBox = document.getElementById("errorBox");
@@ -569,6 +587,18 @@
           const fActs = document.createElement("div");
           fActs.className = "history-file-actions";
 
+          const shareBtn = document.createElement("button");
+          shareBtn.type = "button";
+          shareBtn.className = "share-btn";
+          shareBtn.textContent = "Share";
+          shareBtn.addEventListener("click", () => openShareDialog({
+            fileId: rf.file_id,
+            filename: rf.output_filename,
+            outputBytes: rf.output_bytes,
+            downloadUrl: rf.download_url,
+            isHistoryUrl: true,
+          }));
+
           const dlBtn = document.createElement("button");
           dlBtn.type = "button";
           dlBtn.className = "dl-btn";
@@ -588,6 +618,7 @@
             if (res.ok) fetchHistory();
           });
 
+          fActs.appendChild(shareBtn);
           fActs.appendChild(dlBtn);
           fActs.appendChild(delBtn);
           fRow.appendChild(fInfo);
@@ -1339,6 +1370,211 @@
     });
   });
 
+  function clearShareAlerts() {
+    if (shareNoticeBox) { shareNoticeBox.textContent = ""; shareNoticeBox.classList.add("hidden"); }
+    if (shareErrorBox) { shareErrorBox.textContent = ""; shareErrorBox.classList.add("hidden"); }
+  }
+
+  function showShareNotice(msg) {
+    clearShareAlerts();
+    shareNoticeBox.textContent = msg;
+    shareNoticeBox.classList.remove("hidden");
+  }
+
+  function showShareError(msg) {
+    clearShareAlerts();
+    shareErrorBox.textContent = msg;
+    shareErrorBox.classList.remove("hidden");
+  }
+
+  function openShareDialog(target) {
+    if (!currentUser) {
+      showError("Sign in to share files via WhatsApp, email, or Bluetooth.");
+      return;
+    }
+    activeShareTarget = { ...target, shareId: null, shareUrl: "" };
+    shareFileName.textContent = target.filename;
+    shareFileMeta.textContent = `${fmtBytes(target.outputBytes || 0)} · Private expiring link`;
+    shareLinkInput.value = "";
+    shareEmailNoteInput.value = "";
+    shareCopyLinkBtn.classList.add("hidden");
+    shareRevokeBtn.classList.add("hidden");
+    clearShareAlerts();
+    shareDialog.showModal();
+  }
+
+  async function ensureShareLink() {
+    if (!activeShareTarget || !activeShareTarget.fileId) {
+      throw new Error("This file is not available for link sharing.");
+    }
+    if (activeShareTarget.shareUrl) return activeShareTarget.shareUrl;
+    const { res, data } = await apiJson("/api/share/link", {
+      method: "POST",
+      body: JSON.stringify({ file_id: activeShareTarget.fileId, ttl_hours: 24 }),
+    });
+    if (!res.ok) throw new Error(data.error || "Could not create share link.");
+    activeShareTarget.shareId = data.share_id;
+    activeShareTarget.shareUrl = data.share_url;
+    shareLinkInput.value = data.share_url;
+    shareCopyLinkBtn.classList.remove("hidden");
+    shareRevokeBtn.classList.remove("hidden");
+    return data.share_url;
+  }
+
+  async function fetchShareFileObject() {
+    if (!activeShareTarget) return null;
+    const targetUrl = activeShareTarget.isHistoryUrl ? activeShareTarget.downloadUrl : directUrl(activeShareTarget.downloadUrl);
+    const res = await fetch(targetUrl, {
+      method: "GET",
+      headers: activeShareTarget.isHistoryUrl ? { "X-Requested-With": "LocalFileStudio" } : authHeaders(),
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error("Could not prepare the file for sharing.");
+    const blob = await res.blob();
+    return new File([blob], activeShareTarget.filename, { type: blob.type || "application/octet-stream" });
+  }
+
+  async function tryNativeFileShare(fallbackFn, channelLabel) {
+    if (!activeShareTarget) return;
+    clearShareAlerts();
+    try {
+      if (navigator.share && navigator.canShare) {
+        const fileObj = await fetchShareFileObject();
+        if (fileObj && navigator.canShare({ files: [fileObj] })) {
+          await navigator.share({
+            files: [fileObj],
+            title: activeShareTarget.filename,
+            text: `Shared via File Studio: ${activeShareTarget.filename}`,
+          });
+          showShareNotice(`Opened share sheet for ${channelLabel}.`);
+          return;
+        }
+      }
+      await fallbackFn();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      showShareError(err?.message || `Could not share via ${channelLabel}.`);
+    }
+  }
+
+  if (closeShareBtn) closeShareBtn.addEventListener("click", () => shareDialog.close());
+
+  if (shareCreateLinkBtn) {
+    shareCreateLinkBtn.addEventListener("click", async () => {
+      try {
+        await ensureShareLink();
+        showShareNotice("Private share link created. Anyone with the link can download until it expires or you revoke it.");
+      } catch (err) {
+        showShareError(err?.message || "Could not create share link.");
+      }
+    });
+  }
+
+  if (shareCopyLinkBtn) {
+    shareCopyLinkBtn.addEventListener("click", async () => {
+      if (!activeShareTarget?.shareUrl) return;
+      try {
+        await navigator.clipboard.writeText(activeShareTarget.shareUrl);
+        showShareNotice("Share link copied to clipboard.");
+      } catch {
+        showShareError("Select the link box to copy it manually.");
+      }
+    });
+  }
+
+  if (shareRevokeBtn) {
+    shareRevokeBtn.addEventListener("click", async () => {
+      if (!activeShareTarget?.shareId) return;
+      try {
+        const { res, data } = await apiJson(`/api/share/link/${encodeURIComponent(activeShareTarget.shareId)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) throw new Error(data.error || "Could not revoke share link.");
+        activeShareTarget.shareId = null;
+        activeShareTarget.shareUrl = "";
+        shareLinkInput.value = "";
+        shareCopyLinkBtn.classList.add("hidden");
+        shareRevokeBtn.classList.add("hidden");
+        showShareNotice("Share link revoked. It can no longer be used.");
+      } catch (err) {
+        showShareError(err?.message || "Could not revoke share link.");
+      }
+    });
+  }
+
+  if (shareWhatsAppBtn) {
+    shareWhatsAppBtn.addEventListener("click", () =>
+      tryNativeFileShare(async () => {
+        const url = await ensureShareLink();
+        const text = `File Studio: ${activeShareTarget.filename}\n${url}`;
+        window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener");
+        showShareNotice("Opened WhatsApp with your private expiring download link.");
+      }, "WhatsApp")
+    );
+  }
+
+  if (shareBluetoothBtn) {
+    shareBluetoothBtn.addEventListener("click", () =>
+      tryNativeFileShare(async () => {
+        if (!activeShareTarget) return;
+        await downloadProtectedFile(
+          activeShareTarget.isHistoryUrl ? activeShareTarget.downloadUrl : activeShareTarget.downloadUrl,
+          activeShareTarget.filename,
+          null
+        );
+        showShareNotice("This desktop browser doesn't expose Bluetooth directly. The file was downloaded so you can send it with Nearby Sharing, AirDrop, or your device's Bluetooth tool.");
+      }, "Bluetooth / Nearby")
+    );
+  }
+
+  if (shareEmailAppBtn) {
+    shareEmailAppBtn.addEventListener("click", () =>
+      tryNativeFileShare(async () => {
+        const url = await ensureShareLink();
+        const subj = encodeURIComponent(`Shared file: ${activeShareTarget.filename}`);
+        const body = encodeURIComponent(`Here is the file "${activeShareTarget.filename}" (private expiring link):\n${url}`);
+        window.location.href = `mailto:?subject=${subj}&body=${body}`;
+        showShareNotice("Opened your mail app with a private expiring download link.");
+      }, "Email")
+    );
+  }
+
+  if (shareEmailSendBtn) {
+    shareEmailSendBtn.addEventListener("click", async () => {
+      if (!activeShareTarget?.fileId) return;
+      const recipient = (shareEmailInput.value || "").trim();
+      if (!recipient) {
+        showShareError("Enter a recipient email address first.");
+        return;
+      }
+      shareEmailSendBtn.disabled = true;
+      shareEmailSendBtn.textContent = "Sending...";
+      clearShareAlerts();
+      try {
+        const { res, data } = await apiJson("/api/share/email", {
+          method: "POST",
+          body: JSON.stringify({
+            file_id: activeShareTarget.fileId,
+            recipient,
+            note: (shareEmailNoteInput.value || "").trim(),
+          }),
+        });
+        if (!res.ok) throw new Error(data.error || "Could not send share email.");
+        activeShareTarget.shareId = data.share_id;
+        activeShareTarget.shareUrl = data.share_url;
+        shareLinkInput.value = data.share_url;
+        shareCopyLinkBtn.classList.remove("hidden");
+        shareRevokeBtn.classList.remove("hidden");
+        showShareNotice(data.message || `Download link sent to ${recipient}.`);
+      } catch (err) {
+        showShareError(err?.message || "Could not send share email.");
+      } finally {
+        shareEmailSendBtn.disabled = false;
+        shareEmailSendBtn.textContent = "Send email";
+      }
+    });
+  }
+
   infoBtn.addEventListener("click", () => infoDialog.showModal());
   closeDialogBtn.addEventListener("click", () => infoDialog.close());
 
@@ -1670,23 +1906,44 @@
         sub.appendChild(badge);
       }
 
+      const acts = document.createElement("div");
+      acts.className = "history-file-actions";
+
+      if (currentUser && item.retained_file_id) {
+        const shBtn = document.createElement("button");
+        shBtn.type = "button";
+        shBtn.className = "share-btn";
+        shBtn.textContent = "Share";
+        shBtn.addEventListener("click", () => openShareDialog({
+          fileId: item.retained_file_id,
+          filename: item.output_name,
+          outputBytes: item.output_bytes,
+          downloadUrl: item.download_url,
+          isHistoryUrl: false,
+        }));
+        acts.appendChild(shBtn);
+      }
+
       const dl = document.createElement("button");
       dl.type = "button";
       dl.className = "dl-btn";
       dl.textContent = "Download";
       dl.addEventListener("click", () => downloadProtectedFile(item.download_url, item.output_name, dl));
+      acts.appendChild(dl);
 
       info.appendChild(title);
       info.appendChild(sub);
       li.appendChild(info);
-      li.appendChild(dl);
+      li.appendChild(acts);
       resultsList.appendChild(li);
     });
 
-    if (mode === "convert") resultsTitle.textContent = "Conversion Ready";
-    else if (mode === "compress") resultsTitle.textContent = "Compression Complete";
-    else if (mode === "expand") resultsTitle.textContent = "Expansion Complete";
-    else resultsTitle.textContent = "Merge Complete";
+    if (mode === "convert") resultsTitle.textContent = "Conversion ready";
+    else if (mode === "compress") resultsTitle.textContent = "Compression complete";
+    else if (mode === "expand") resultsTitle.textContent = "Expansion complete";
+    else if (mode === "scan") resultsTitle.textContent = "Scanned PDF ready";
+    else if (mode === "markdown") resultsTitle.textContent = "Markdown ready";
+    else resultsTitle.textContent = "Merge complete";
 
     if (mode === "compress" && totalIn > 0) {
       const pct = (((totalIn - totalOut) / totalIn) * 100).toFixed(1);
