@@ -31,12 +31,16 @@
   let currentBundleUrl = null;
   let currentBundleName = "batch_files.zip";
   let currentUser = null;
+  let vaultFilesQueue = []; // { id, name, size, mime_type }
 
   const accountBadge = document.getElementById("accountBadge");
   const openAuthBtn = document.getElementById("openAuthBtn");
   const jumpHistoryBtn = document.getElementById("jumpHistoryBtn");
   const openChangePwBtn = document.getElementById("openChangePwBtn");
   const logoutBtn = document.getElementById("logoutBtn");
+  const vaultSidebarGroup = document.getElementById("vaultSidebarGroup");
+  const toolsWorkspaceMain = document.getElementById("toolsWorkspaceMain");
+  const vaultWorkspaceMain = document.getElementById("vaultWorkspaceMain");
 
   const authGateCard = document.getElementById("authGateCard");
   const workspaceSection = document.getElementById("workspaceSection");
@@ -360,10 +364,14 @@
       jumpHistoryBtn.classList.remove("hidden");
       openChangePwBtn.classList.remove("hidden");
       logoutBtn.classList.remove("hidden");
+      if (vaultSidebarGroup) vaultSidebarGroup.classList.remove("hidden");
       historyCard.classList.remove("hidden");
       wipeNowBtn.textContent = "Clear results";
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
       fetchHistory();
+      if (window.LFCVault && typeof window.LFCVault.onAuthChange === "function") {
+        window.LFCVault.onAuthChange(currentUser);
+      }
     } else {
       const isGuestActive = sessionStorage.getItem("lfc_guest") === "1";
       accountBadge.textContent = "Guest";
@@ -372,12 +380,18 @@
       jumpHistoryBtn.classList.add("hidden");
       openChangePwBtn.classList.add("hidden");
       logoutBtn.classList.add("hidden");
+      if (vaultSidebarGroup) vaultSidebarGroup.classList.add("hidden");
+      vaultFilesQueue = [];
+      if (mode === "vault") switchMode("convert");
       historyCard.classList.add("hidden");
       historyList.replaceChildren();
       wipeNowBtn.textContent = "Clear session";
       authGateCard.classList.toggle("hidden", isGuestActive);
       workspaceSection.classList.toggle("hidden", !isGuestActive);
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
+      if (window.LFCVault && typeof window.LFCVault.onAuthChange === "function") {
+        window.LFCVault.onAuthChange(null);
+      }
     }
   }
 
@@ -618,6 +632,15 @@
             if (res.ok) fetchHistory();
           });
 
+          const saveVaultBtn = document.createElement("button");
+          saveVaultBtn.type = "button";
+          saveVaultBtn.className = "ghost-dark-btn";
+          saveVaultBtn.textContent = "Save to Vault";
+          saveVaultBtn.addEventListener("click", () => {
+            if (window.LFCVault) window.LFCVault.openSaveDialog(rf.file_id, rf.output_filename);
+          });
+
+          fActs.appendChild(saveVaultBtn);
           fActs.appendChild(shareBtn);
           fActs.appendChild(dlBtn);
           fActs.appendChild(delBtn);
@@ -780,6 +803,7 @@
   async function wipeAllNow() {
     if (currentUser) {
       filesQueue = [];
+      vaultFilesQueue = [];
       currentBundleUrl = null;
       fileInput.value = "";
       resultsCard.classList.add("hidden");
@@ -949,10 +973,61 @@
     }
   }
 
+  function totalQueuedCount() {
+    return filesQueue.length + vaultFilesQueue.length;
+  }
+
   function renderQueue() {
     fileList.innerHTML = "";
-    fileQueueWrap.classList.toggle("hidden", filesQueue.length === 0);
-    queueCount.textContent = `${filesQueue.length} file${filesQueue.length === 1 ? "" : "s"} selected`;
+    const total = totalQueuedCount();
+    fileQueueWrap.classList.toggle("hidden", total === 0);
+    queueCount.textContent = `${total} file${total === 1 ? "" : "s"} selected`;
+
+    vaultFilesQueue.forEach((vf, idx) => {
+      const ext = getExt(vf.name);
+      const li = document.createElement("li");
+      li.className = "file-item from-vault";
+
+      const meta = document.createElement("div");
+      meta.className = "file-meta";
+
+      const badge = document.createElement("span");
+      badge.className = `ext-badge ${ext}`;
+      badge.textContent = ext || "?";
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "file-name";
+      nameSpan.textContent = vf.name;
+
+      const vaultPill = document.createElement("span");
+      vaultPill.className = "vault-origin-pill";
+      vaultPill.textContent = "Vault";
+
+      meta.appendChild(badge);
+      meta.appendChild(nameSpan);
+      meta.appendChild(vaultPill);
+
+      const right = document.createElement("div");
+      right.className = "file-right";
+      const sizeSpan = document.createElement("span");
+      sizeSpan.className = "file-size";
+      sizeSpan.textContent = fmtBytes(vf.size || 0);
+      right.appendChild(sizeSpan);
+
+      const rem = document.createElement("button");
+      rem.type = "button";
+      rem.className = "remove-btn";
+      rem.title = "Remove Vault file";
+      rem.textContent = "×";
+      rem.addEventListener("click", () => {
+        vaultFilesQueue.splice(idx, 1);
+        renderQueue();
+      });
+      right.appendChild(rem);
+      li.appendChild(meta);
+      li.appendChild(right);
+      fileList.appendChild(li);
+    });
 
     filesQueue.forEach((file, idx) => {
       const ext = getExt(file.name);
@@ -1160,18 +1235,19 @@
       runBtn.textContent = `Create PDF from ${scanPages.length} page${scanPages.length === 1 ? "" : "s"}`;
       return;
     }
-    if (filesQueue.length === 0) {
+    const qCount = totalQueuedCount();
+    if (qCount === 0) {
       runBtn.disabled = true;
       runBtn.textContent = "Select files to start";
       return;
     }
-    if (mode === "merge" && filesQueue.length < 2) {
+    if (mode === "merge" && qCount < 2) {
       runBtn.disabled = true;
       runBtn.textContent = "Add at least 2 files to merge";
       return;
     }
     runBtn.disabled = false;
-    const countLabel = `${filesQueue.length} file${filesQueue.length === 1 ? "" : "s"}`;
+    const countLabel = `${qCount} file${qCount === 1 ? "" : "s"}`;
     if (mode === "convert") {
       runBtn.textContent = `Convert ${countLabel} to ${selectedFormat.toUpperCase()}`;
     } else if (mode === "compress") {
@@ -1234,6 +1310,7 @@
 
   clearFilesBtn.addEventListener("click", () => {
     filesQueue = [];
+    vaultFilesQueue = [];
     clearError();
     renderQueue();
   });
@@ -1248,31 +1325,44 @@
     }
   });
 
-  tabBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      mode = btn.dataset.mode;
-      tabBtns.forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      convertPanel.classList.toggle("hidden", mode !== "convert");
-      compressPanel.classList.toggle("hidden", mode !== "compress");
-      expandPanel.classList.toggle("hidden", mode !== "expand");
-      mergePanel.classList.toggle("hidden", mode !== "merge");
-      if (scanPanel) scanPanel.classList.toggle("hidden", mode !== "scan");
-      if (markdownPanel) markdownPanel.classList.toggle("hidden", mode !== "markdown");
-      dropZone.classList.toggle("hidden", mode === "scan");
-      fileQueueWrap.classList.toggle("hidden", mode === "scan" || filesQueue.length === 0);
-      if (mode !== "scan") stopScanCamera();
-      if (TOOL_META[mode]) {
-        if (toolHeading) toolHeading.textContent = TOOL_META[mode].title;
-        if (toolSubheading) toolSubheading.textContent = TOOL_META[mode].sub;
-      }
-      clearError();
-      updateContextualOptions();
-      updateRunButton();
+  function switchMode(nextMode) {
+    mode = nextMode;
+    const allTabs = document.querySelectorAll(".tab-btn");
+    allTabs.forEach((b) => {
+      const active = b.dataset.mode === mode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
     });
+    const isVault = mode === "vault";
+    if (toolsWorkspaceMain) toolsWorkspaceMain.classList.toggle("hidden", isVault);
+    if (vaultWorkspaceMain) vaultWorkspaceMain.classList.toggle("hidden", !isVault);
+    if (isVault) {
+      stopScanCamera();
+      if (window.LFCVault && typeof window.LFCVault.refresh === "function") {
+        window.LFCVault.refresh();
+      }
+      return;
+    }
+    convertPanel.classList.toggle("hidden", mode !== "convert");
+    compressPanel.classList.toggle("hidden", mode !== "compress");
+    expandPanel.classList.toggle("hidden", mode !== "expand");
+    mergePanel.classList.toggle("hidden", mode !== "merge");
+    if (scanPanel) scanPanel.classList.toggle("hidden", mode !== "scan");
+    if (markdownPanel) markdownPanel.classList.toggle("hidden", mode !== "markdown");
+    dropZone.classList.toggle("hidden", mode === "scan");
+    fileQueueWrap.classList.toggle("hidden", mode === "scan" || totalQueuedCount() === 0);
+    if (mode !== "scan") stopScanCamera();
+    if (TOOL_META[mode]) {
+      if (toolHeading) toolHeading.textContent = TOOL_META[mode].title;
+      if (toolSubheading) toolSubheading.textContent = TOOL_META[mode].sub;
+    }
+    clearError();
+    updateContextualOptions();
+    updateRunButton();
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchMode(btn.dataset.mode));
   });
 
   fmtPills.forEach((pill) => {
@@ -1408,7 +1498,8 @@
       throw new Error("This file is not available for link sharing.");
     }
     if (activeShareTarget.shareUrl) return activeShareTarget.shareUrl;
-    const { res, data } = await apiJson("/api/share/link", {
+    const endpoint = activeShareTarget.isVaultFile ? "/api/vault/share/link" : "/api/share/link";
+    const { res, data } = await apiJson(endpoint, {
       method: "POST",
       body: JSON.stringify({ file_id: activeShareTarget.fileId, ttl_hours: 24 }),
     });
@@ -1486,7 +1577,10 @@
     shareRevokeBtn.addEventListener("click", async () => {
       if (!activeShareTarget?.shareId) return;
       try {
-        const { res, data } = await apiJson(`/api/share/link/${encodeURIComponent(activeShareTarget.shareId)}`, {
+        const revokePath = activeShareTarget.isVaultFile
+          ? `/api/vault/share/link/${encodeURIComponent(activeShareTarget.shareId)}`
+          : `/api/share/link/${encodeURIComponent(activeShareTarget.shareId)}`;
+        const { res, data } = await apiJson(revokePath, {
           method: "DELETE",
         });
         if (!res.ok) throw new Error(data.error || "Could not revoke share link.");
@@ -1555,6 +1649,7 @@
           method: "POST",
           body: JSON.stringify({
             file_id: activeShareTarget.fileId,
+            is_vault_file: Boolean(activeShareTarget.isVaultFile),
             recipient,
             note: (shareEmailNoteInput.value || "").trim(),
           }),
@@ -1722,7 +1817,7 @@
   }
 
   runBtn.addEventListener("click", async () => {
-    if (mode === "scan" ? scanPages.length === 0 : filesQueue.length === 0) return;
+    if (mode === "scan" ? scanPages.length === 0 : totalQueuedCount() === 0) return;
     if (isBusy) return;
     clearError();
     resultsCard.classList.add("hidden");
@@ -1735,6 +1830,9 @@
         scanPages.forEach((p) => fd.append("files", p.file));
       } else {
         filesQueue.forEach((f) => fd.append("files", f));
+        if (vaultFilesQueue.length > 0) {
+          fd.append("vault_file_ids", JSON.stringify(vaultFilesQueue.map((vf) => vf.id)));
+        }
       }
       const jt = jobTitleInput.value.trim();
       if (jt) fd.append("job_title", jt);
@@ -1910,6 +2008,15 @@
       acts.className = "history-file-actions";
 
       if (currentUser && item.retained_file_id) {
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "ghost-dark-btn";
+        saveBtn.textContent = "Save to Vault";
+        saveBtn.addEventListener("click", () => {
+          if (window.LFCVault) window.LFCVault.openSaveDialog(item.retained_file_id, item.output_name);
+        });
+        acts.appendChild(saveBtn);
+
         const shBtn = document.createElement("button");
         shBtn.type = "button";
         shBtn.className = "share-btn";
@@ -2113,6 +2220,7 @@
   });
 
   jumpHistoryBtn.addEventListener("click", () => {
+    if (mode === "vault") switchMode("convert");
     fetchHistory();
     historyCard.scrollIntoView({ behavior: "smooth", block: "start" });
   });
@@ -2299,6 +2407,34 @@
       resendVerifyBtn.textContent = "Resend Verification Mail";
     }
   });
+
+  window.LFCAppBridge = {
+    getUser: () => currentUser,
+    fmtBytes,
+    openShareDialog,
+    switchMode,
+    loadVaultFilesIntoTool: (targetMode, items) => {
+      const allowed = new Set(["jpg", "jpeg", "png", "doc", "docx", "pdf"]);
+      const accepted = [];
+      const rejected = [];
+      (items || []).forEach((it) => {
+        const ext = getExt(it.name || "");
+        if (!allowed.has(ext)) rejected.push(it.name);
+        else accepted.push({ id: it.id, name: it.name, size: it.size || 0, mime_type: it.mime_type || "" });
+      });
+      if (accepted.length === 0) {
+        switchMode(targetMode);
+        showError(`None of the selected Vault files are supported by ${targetMode} (allowed: jpg, jpeg, png, doc, docx, pdf).`);
+        return;
+      }
+      vaultFilesQueue = accepted;
+      switchMode(targetMode);
+      renderQueue();
+      if (rejected.length > 0) {
+        showError(`Skipped unsupported Vault file(s): ${rejected.join(", ")}. Allowed: jpg, jpeg, png, doc, docx, pdf.`);
+      }
+    },
+  };
 
   window.addEventListener("pagehide", wipeSessionOnUnload);
   window.addEventListener("beforeunload", wipeSessionOnUnload);

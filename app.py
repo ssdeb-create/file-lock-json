@@ -51,6 +51,13 @@ from auth_service import (
 )
 from db import Database, load_local_env_files
 from mailer import EmailConfigError, EmailDeliveryError, EmailService
+import ai_sorter
+from vault_service import MAX_VAULT_FILE_BYTES, VaultError, VaultService
+
+try:
+    import segno
+except ImportError:
+    segno = None  # type: ignore[assignment]
 
 try:
     import pythoncom
@@ -129,6 +136,7 @@ load_local_env_files(APP_DIR)
 DB = Database(APP_DIR)
 EMAIL_SERVICE = EmailService()
 AUTH_SERVICE = AuthRetentionService(APP_DIR, DB, EMAIL_SERVICE)
+VAULT_SERVICE = VaultService(DB, AUTH_SERVICE._master_secret_bytes)
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -3008,6 +3016,9 @@ async def api_auth_status(request):
         "authenticated": user is not None,
         "user": user,
         "auth_ready": AUTH_SERVICE.is_ready(),
+        "vault_ready": VAULT_SERVICE.is_ready(),
+        "vault_storage": VAULT_SERVICE.storage.info(),
+        "ai_engine": ai_sorter.ai_engine_info(),
         "email_ready": EMAIL_SERVICE.is_configured(),
         "email_provider": EMAIL_SERVICE.active_provider(),
         "storage_mode": DB.backend,
@@ -3304,20 +3315,30 @@ async def api_share_email(request):
     try:
         body = await request.json()
         file_id = str(body.get("file_id", "")).strip()
+        is_vault = bool(body.get("is_vault_file", False))
         recipient = normalize_email(str(body.get("recipient", "")))
         note = _XML_CTRL_RE.sub("", str(body.get("note", ""))).strip()[:300]
         if not file_id:
             return JSONResponse({"error": "Missing file_id."}, status_code=400)
-        info = await run_in_threadpool(AUTH_SERVICE.create_share_link, user["id"], file_id, 24)
         base_url = _get_base_url(request)
-        share_url = f"{base_url}/api/share/d/{urllib.parse.quote(info['token'], safe='')}"
+        if is_vault:
+            meta = await run_in_threadpool(VAULT_SERVICE.get_file_row, user["id"], file_id)
+            info = await run_in_threadpool(VAULT_SERVICE.create_share_link, user["id"], file_id, 24)
+            share_url = f"{base_url}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
+            share_filename = meta["name"]
+            share_hours = 24
+        else:
+            info = await run_in_threadpool(AUTH_SERVICE.create_share_link, user["id"], file_id, 24)
+            share_url = f"{base_url}/api/share/d/{urllib.parse.quote(info['token'], safe='')}"
+            share_filename = info["filename"]
+            share_hours = info["expires_hours"]
         await run_in_threadpool(
             EMAIL_SERVICE.send_file_share_email,
             recipient,
             user["email"],
-            info["filename"],
+            share_filename,
             share_url,
-            info["expires_hours"],
+            share_hours,
             note,
         )
         return JSONResponse({
@@ -3378,6 +3399,59 @@ def _default_job_title(mode: str, input_names: list[str], detail: str) -> str:
     return f"{mode.title()} {label}"[:120]
 
 
+def _parse_vault_file_ids(form) -> list[str]:
+    raw = str(form.get("vault_file_ids", "") or "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            return []
+        return [str(x).strip() for x in parsed if str(x).strip()][:MAX_UPLOAD_FILES]
+    except Exception:
+        return [p.strip() for p in raw.split(",") if p.strip()][:MAX_UPLOAD_FILES]
+
+
+def _materialize_vault_files(
+    user_id: str,
+    vault_file_ids: list[str],
+    in_dir: Path,
+    existing_names: set[str],
+    starting_total_bytes: int = 0,
+) -> tuple[list[Path], list[str]]:
+    saved: list[Path] = []
+    names: list[str] = []
+    total_bytes = starting_total_bytes
+    for fid in vault_file_ids:
+        meta, content = VAULT_SERVICE.read_file_bytes(user_id, fid)
+        raw_name = meta["name"]
+        safe = sanitize_filename(raw_name)
+        ext = Path(safe).suffix.lower()
+        if ext not in SUPPORTED_INPUT_EXTS:
+            raise ValueError(
+                f"Vault file '{raw_name}' ({ext or 'unknown'}) is not supported by this tool. "
+                "Allowed: jpg, jpeg, png, doc, docx, pdf."
+            )
+        if len(content) > MAX_UPLOAD_FILE_BYTES:
+            raise ValueError(f"Vault file '{raw_name}' exceeds 100 MB per-file safety limit.")
+        total_bytes += len(content)
+        if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+            raise ValueError("Combined batch size exceeds 250 MB limit.")
+        _validate_upload_content(safe, ext, content)
+        candidate = safe
+        idx = 2
+        while candidate in existing_names:
+            p = Path(safe)
+            candidate = f"{p.stem}_{idx}{p.suffix}"
+            idx += 1
+        existing_names.add(candidate)
+        dest = in_dir / candidate
+        dest.write_bytes(content)
+        saved.append(dest)
+        names.append(re.sub(r"[\x00-\x1f\x7f]", "", Path(raw_name).name)[:255] or "file")
+    return saved, names
+
+
 async def _run_protected_job(
     request,
     uploads: list[UploadFile],
@@ -3387,18 +3461,24 @@ async def _run_protected_job(
     default_detail: str,
     file_retention_seconds: int | None = None,
     custom_summary: str | None = None,
+    vault_file_ids: list[str] | None = None,
 ):
     sess = _authenticate_session(request)
     client_ip = _get_client_ip(request)
     if not _check_rate_limit(client_ip, "process", 40, 60.0):
         raise ValueError("Rate limit exceeded. Please wait a moment before submitting more files.")
 
+    v_ids = vault_file_ids or []
     auth_user = await run_in_threadpool(_get_job_authenticated_user, request)
+    if v_ids and auth_user is None:
+        raise PermissionError("Please sign in to process files directly from your Vault.")
+    if len(uploads) + len(v_ids) > MAX_UPLOAD_FILES:
+        raise ValueError(f"Too many files in one batch (maximum {MAX_UPLOAD_FILES}).")
+
     exact_input_filenames = [
         re.sub(r"[\x00-\x1f\x7f]", "", Path(uf.filename or "file").name)[:255] or "file"
         for uf in uploads
     ]
-    resolved_title = _clean_job_title(job_title) or _default_job_title(mode, exact_input_filenames, default_detail)
 
     with _SESSIONS_LOCK:
         if sess.get("wiped"):
@@ -3407,7 +3487,22 @@ async def _run_protected_job(
 
     job_id, job_dir = create_job_dir()
     try:
-        saved = await _save_uploads(uploads, job_dir / "in")
+        saved = await _save_uploads(uploads, job_dir / "in") if uploads else []
+        if v_ids and auth_user is not None:
+            existing_names = {p.name for p in saved}
+            current_bytes = sum(p.stat().st_size for p in saved)
+            v_saved, v_names = await run_in_threadpool(
+                _materialize_vault_files,
+                auth_user["id"],
+                v_ids,
+                job_dir / "in",
+                existing_names,
+                current_bytes,
+            )
+            saved.extend(v_saved)
+            exact_input_filenames.extend(v_names)
+
+        resolved_title = _clean_job_title(job_title) or _default_job_title(mode, exact_input_filenames, default_detail)
         result = await run_in_threadpool(worker_fn, saved, job_id, job_dir)
         _vault_job_outputs(sess, job_id, job_dir / "out", result)
         if auth_user is not None and AUTH_SERVICE.is_ready():
@@ -3448,8 +3543,9 @@ async def api_convert(request):
     try:
         form = await request.form()
         uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
-        if not uploads:
-            return JSONResponse({"error": "Please attach at least one file."}, status_code=400)
+        vault_ids = _parse_vault_file_ids(form)
+        if not uploads and not vault_ids:
+            return JSONResponse({"error": "Please attach at least one file or select from Vault."}, status_code=400)
 
         target = str(form.get("target_format", "")).strip().lower()
         if target not in SUPPORTED_TARGET_FORMATS:
@@ -3468,6 +3564,7 @@ async def api_convert(request):
             mode="convert",
             job_title=job_title,
             default_detail=f"to {target.upper()}",
+            vault_file_ids=vault_ids,
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -3480,8 +3577,9 @@ async def api_compress(request):
     try:
         form = await request.form()
         uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
-        if not uploads:
-            return JSONResponse({"error": "Please attach at least one file."}, status_code=400)
+        vault_ids = _parse_vault_file_ids(form)
+        if not uploads and not vault_ids:
+            return JSONResponse({"error": "Please attach at least one file or select from Vault."}, status_code=400)
 
         compress_mode = str(form.get("compress_mode", "preset")).strip().lower()
         if compress_mode not in {"preset", "target_size"}:
@@ -3523,6 +3621,7 @@ async def api_compress(request):
             mode="compress",
             job_title=job_title,
             default_detail=detail,
+            vault_file_ids=vault_ids,
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -3535,8 +3634,9 @@ async def api_expand(request):
     try:
         form = await request.form()
         uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
-        if not uploads:
-            return JSONResponse({"error": "Please attach at least one file."}, status_code=400)
+        vault_ids = _parse_vault_file_ids(form)
+        if not uploads and not vault_ids:
+            return JSONResponse({"error": "Please attach at least one file or select from Vault."}, status_code=400)
 
         expand_mode = str(form.get("expand_mode", "exact_size")).strip().lower()
         if expand_mode not in {"exact_size", "preset"}:
@@ -3600,6 +3700,7 @@ async def api_expand(request):
             mode="expand",
             job_title=job_title,
             default_detail=detail,
+            vault_file_ids=vault_ids,
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -3612,8 +3713,9 @@ async def api_merge(request):
     try:
         form = await request.form()
         uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
-        if not uploads:
-            return JSONResponse({"error": "Please attach files to merge."}, status_code=400)
+        vault_ids = _parse_vault_file_ids(form)
+        if not uploads and not vault_ids:
+            return JSONResponse({"error": "Please attach files to merge or select from Vault."}, status_code=400)
 
         target = str(form.get("target_format", "")).strip().lower()
         if target not in SUPPORTED_TARGET_FORMATS:
@@ -3640,6 +3742,7 @@ async def api_merge(request):
             mode="merge",
             job_title=job_title,
             default_detail=f"into 1 {target.upper()}",
+            vault_file_ids=vault_ids,
         )
         return JSONResponse(result)
     except PermissionError as exc:
@@ -4234,8 +4337,9 @@ async def api_markdown(request):
     try:
         form = await request.form()
         uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
-        if not uploads:
-            return JSONResponse({"error": "Please attach at least one PDF, DOC, or DOCX file."}, status_code=400)
+        vault_ids = _parse_vault_file_ids(form)
+        if not uploads and not vault_ids:
+            return JSONResponse({"error": "Please attach at least one PDF, DOC, or DOCX file or select from Vault."}, status_code=400)
 
         preset = str(form.get("preset", "clean")).strip().lower()
         if preset not in {"clean", "compact", "preserve"}:
@@ -4255,12 +4359,505 @@ async def api_markdown(request):
             mode="markdown",
             job_title=job_title,
             default_detail="to Markdown",
+            vault_file_ids=vault_ids,
         )
         return JSONResponse(result)
     except PermissionError as exc:
         return JSONResponse({"error": str(exc)}, status_code=401)
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+# -------------------- SORTLY VAULT API (SIGNED-IN ONLY, PERMANENT STORAGE) --------------------
+
+_SAFE_INLINE_MIMES = {
+    "image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif",
+    "application/pdf", "text/plain", "text/markdown", "text/csv",
+    "audio/mpeg", "audio/wav", "audio/ogg", "audio/mp4",
+    "video/mp4", "video/webm",
+}
+_TEXT_PREVIEW_EXTS = {
+    ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".yaml", ".yml",
+    ".toml", ".log", ".ini", ".cfg", ".xml", ".html", ".htm", ".css",
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".py", ".rb", ".go", ".rs",
+    ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".sh", ".ps1", ".sql",
+}
+
+
+def _vault_require_user(request) -> dict[str, Any] | None:
+    return _get_authenticated_user(request)
+
+
+async def api_vault_overview(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        overview = await run_in_threadpool(VAULT_SERVICE.get_overview, user["id"])
+        overview["vault_ready"] = VAULT_SERVICE.is_ready()
+        return JSONResponse(overview)
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not load Vault: {exc}"}, status_code=500)
+
+
+async def api_vault_create_folder(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        body = await request.json()
+        folder = await run_in_threadpool(
+            VAULT_SERVICE.create_folder,
+            user["id"],
+            str(body.get("name", "")),
+            str(body.get("description", "")),
+            str(body.get("color", "")),
+        )
+        return JSONResponse({"folder": folder})
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not create folder: {exc}"}, status_code=400)
+
+
+async def api_vault_update_folder(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    fid = request.path_params["folder_id"]
+    try:
+        body = await request.json()
+        folder = await run_in_threadpool(
+            lambda: VAULT_SERVICE.update_folder(
+                user["id"],
+                fid,
+                name=body.get("name") if "name" in body else None,
+                description=body.get("description") if "description" in body else None,
+                color=body.get("color") if "color" in body else None,
+            )
+        )
+        return JSONResponse({"folder": folder})
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not update folder: {exc}"}, status_code=400)
+
+
+async def api_vault_delete_folder(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    fid = request.path_params["folder_id"]
+    deleted = await run_in_threadpool(VAULT_SERVICE.delete_folder, user["id"], fid)
+    if not deleted:
+        return JSONResponse({"error": "Folder not found."}, status_code=404)
+    return JSONResponse({"deleted": True})
+
+
+async def api_vault_upload_files(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "vault_upload", 60, 60.0):
+        return JSONResponse({"error": "Too many uploads. Please wait a moment."}, status_code=429)
+    try:
+        form = await request.form()
+        uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
+        if not uploads:
+            return JSONResponse({"error": "Please select at least one file to upload."}, status_code=400)
+        if len(uploads) > MAX_UPLOAD_FILES:
+            return JSONResponse({"error": f"Upload up to {MAX_UPLOAD_FILES} files at a time."}, status_code=400)
+        target_folder_id = str(form.get("folder_id", "") or "").strip() or None
+        new_folder_name = str(form.get("new_folder_name", "") or "").strip() or None
+        auto_sort = str(form.get("auto_sort", "true")).strip().lower() != "false"
+        source = str(form.get("source", "upload") or "upload").strip()[:32]
+
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        for uf in uploads:
+            content = await uf.read()
+            fname = uf.filename or "file"
+            if len(content) > MAX_VAULT_FILE_BYTES:
+                errors.append({"file": fname, "error": f"Exceeds {MAX_VAULT_FILE_BYTES // (1024 * 1024)} MB Vault limit."})
+                continue
+            try:
+                res = await run_in_threadpool(
+                    lambda fn=fname, ct=content, mt=(uf.content_type or ""): VAULT_SERVICE.ingest_file(
+                        user["id"],
+                        fn,
+                        ct,
+                        mime_type=mt,
+                        source=source,
+                        target_folder_id=target_folder_id,
+                        new_folder_name=new_folder_name,
+                        auto_sort=auto_sort,
+                    )
+                )
+                results.append(res)
+            except VaultError as exc:
+                errors.append({"file": fname, "error": exc.message})
+            except Exception as exc:
+                errors.append({"file": fname, "error": str(exc)})
+
+        status = 200 if results else 400
+        return JSONResponse({"results": results, "errors": errors}, status_code=status)
+    except Exception as exc:
+        return JSONResponse({"error": f"Upload failed: {exc}"}, status_code=400)
+
+
+async def api_vault_from_retained(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        body = await request.json()
+        retained_id = str(body.get("retained_file_id", "")).strip()
+        if not retained_id:
+            return JSONResponse({"error": "Missing retained_file_id."}, status_code=400)
+        folder_id = str(body.get("folder_id", "") or "").strip() or None
+        new_folder_name = str(body.get("new_folder_name", "") or "").strip() or None
+        auto_sort = bool(body.get("auto_sort", not folder_id and not new_folder_name))
+        source = str(body.get("source", "tool") or "tool").strip()[:32]
+        fname, pt = await run_in_threadpool(AUTH_SERVICE.decrypt_retained_file, user["id"], retained_id)
+        res = await run_in_threadpool(
+            lambda: VAULT_SERVICE.ingest_file(
+                user["id"],
+                fname,
+                pt,
+                source=source,
+                target_folder_id=folder_id,
+                new_folder_name=new_folder_name,
+                auto_sort=auto_sort,
+            )
+        )
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not save file to Vault: {exc}"}, status_code=400)
+
+
+async def api_vault_download_file(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    inline = request.query_params.get("inline", "") == "1"
+    try:
+        meta, pt = await run_in_threadpool(VAULT_SERVICE.read_file_bytes, user["id"], file_id)
+        safe_dl = sanitize_filename(meta["name"])
+        ext = Path(meta["name"]).suffix.lower()
+        mime = (meta["mime_type"] or "application/octet-stream").lower()
+        if inline:
+            if ext in _TEXT_PREVIEW_EXTS or mime in {"application/json", "application/xml"}:
+                resp_mime = "text/plain; charset=utf-8"
+                disp = "inline"
+            elif mime in _SAFE_INLINE_MIMES:
+                resp_mime = mime
+                disp = "inline"
+            else:
+                resp_mime = "application/octet-stream"
+                disp = "attachment"
+        else:
+            resp_mime = "application/octet-stream"
+            disp = "attachment"
+        return Response(
+            content=pt,
+            media_type=resp_mime,
+            headers={
+                "Content-Disposition": f'{disp}; filename="{safe_dl}"',
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not read file: {exc}"}, status_code=500)
+
+
+async def api_vault_update_file(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        updated = await run_in_threadpool(
+            lambda: VAULT_SERVICE.update_file(
+                user["id"],
+                file_id,
+                name=body.get("name") if "name" in body else None,
+                folder_id=body.get("folder_id") if "folder_id" in body else "__UNCHANGED__",
+                new_folder_name=body.get("new_folder_name") if "new_folder_name" in body else None,
+                starred=bool(body["starred"]) if "starred" in body else None,
+                trashed=bool(body["trashed"]) if "trashed" in body else None,
+                restore_duplicate=bool(body.get("restore_duplicate", False)),
+            )
+        )
+        return JSONResponse({"file": updated})
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not update file: {exc}"}, status_code=400)
+
+
+async def api_vault_delete_file(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    deleted = await run_in_threadpool(VAULT_SERVICE.delete_file_forever, user["id"], file_id)
+    if not deleted:
+        return JSONResponse({"error": "Vault file not found."}, status_code=404)
+    return JSONResponse({"deleted": True})
+
+
+async def api_vault_resort_file(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        res = await run_in_threadpool(VAULT_SERVICE.resort_file, user["id"], file_id)
+        return JSONResponse(res)
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Re-sort failed: {exc}"}, status_code=500)
+
+
+async def api_vault_summarize_file(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        res = await run_in_threadpool(VAULT_SERVICE.summarize_vault_file, user["id"], file_id)
+        return JSONResponse(res)
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Summary failed: {exc}"}, status_code=500)
+
+
+async def api_vault_protect_pdf(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        password = str(body.get("password", ""))
+        save_to_vault = bool(body.get("save_to_vault", True))
+        res = await run_in_threadpool(
+            lambda: VAULT_SERVICE.protect_pdf(user["id"], file_id, password, save_to_vault=save_to_vault)
+        )
+        if save_to_vault:
+            return JSONResponse(res)
+        return Response(
+            content=res["pdf_bytes"],
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{sanitize_filename(res["filename"])}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not lock PDF: {exc}"}, status_code=400)
+
+
+async def api_vault_qr_export(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    if segno is None:
+        return JSONResponse({"error": "QR generator dependency (segno) is not installed."}, status_code=503)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        qr_mode = str(body.get("mode", "encrypted")).strip().lower()
+        if qr_mode == "share_link":
+            ttl_hours = int(body.get("ttl_hours", 24) or 24)
+            info = await run_in_threadpool(VAULT_SERVICE.create_share_link, user["id"], file_id, ttl_hours)
+            base_url = _get_base_url(request)
+            share_url = f"{base_url}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
+            qr = segno.make(share_url, error="m")
+            buf = io.BytesIO()
+            qr.save(buf, kind="svg", scale=6, border=2, dark="#1c2421", light="#ffffff")
+            return JSONResponse({
+                "mode": "share_link",
+                "svg": buf.getvalue().decode("utf-8"),
+                "share_id": info["share_id"],
+                "share_url": share_url,
+                "expires_at": info["expires_at"],
+            })
+        password = str(body.get("password", ""))
+        payload = await run_in_threadpool(VAULT_SERVICE.build_encrypted_qr_payload, user["id"], file_id, password)
+        qr = segno.make(payload, error="l")
+        buf = io.BytesIO()
+        qr.save(buf, kind="svg", scale=4, border=2, dark="#1c2421", light="#ffffff")
+        return JSONResponse({
+            "mode": "encrypted",
+            "svg": buf.getvalue().decode("utf-8"),
+            "payload_bytes": len(payload),
+        })
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not generate QR code: {exc}"}, status_code=400)
+
+
+async def api_vault_share_create(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        body = await request.json()
+        file_id = str(body.get("file_id", "")).strip()
+        ttl_hours = int(body.get("ttl_hours", 24) or 24)
+        info = await run_in_threadpool(VAULT_SERVICE.create_share_link, user["id"], file_id, ttl_hours)
+        base_url = _get_base_url(request)
+        share_url = f"{base_url}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
+        return JSONResponse({
+            "share_id": info["share_id"],
+            "share_url": share_url,
+            "expires_at": info["expires_at"],
+        })
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not create Vault share link: {exc}"}, status_code=400)
+
+
+async def api_vault_share_revoke(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    share_id = request.path_params["share_id"]
+    revoked = await run_in_threadpool(VAULT_SERVICE.revoke_share_link, user["id"], share_id)
+    if not revoked:
+        return JSONResponse({"error": "Share link not found."}, status_code=404)
+    return JSONResponse({"revoked": True})
+
+
+async def api_vault_share_download(request):
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "share_download", 60, 60.0):
+        return JSONResponse({"error": "Too many download requests."}, status_code=429)
+    raw_token = request.path_params["token"]
+    try:
+        fname, _mime, pt = await run_in_threadpool(VAULT_SERVICE.resolve_and_decrypt_shared_file, raw_token)
+        safe_dl = sanitize_filename(fname)
+        return Response(
+            content=pt,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_dl}"',
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "Could not load shared Vault file."}, status_code=500)
+
+
+async def api_vault_empty_trash(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    removed = await run_in_threadpool(VAULT_SERVICE.empty_trash, user["id"])
+    return JSONResponse({"removed": removed})
+
+
+async def api_vault_scan_duplicates(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        res = await run_in_threadpool(VAULT_SERVICE.scan_duplicates, user["id"])
+        return JSONResponse(res)
+    except Exception as exc:
+        return JSONResponse({"error": f"Duplicate scan failed: {exc}"}, status_code=500)
+
+
+async def api_vault_undo_sort(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    event_id = request.path_params["event_id"]
+    try:
+        res = await run_in_threadpool(VAULT_SERVICE.undo_sort, user["id"], event_id)
+        return JSONResponse(res)
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+
+
+async def api_vault_zip(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        body = await request.json()
+        file_ids = body.get("file_ids") if isinstance(body.get("file_ids"), list) else None
+        folder_id = str(body.get("folder_id", "") or "").strip() or None
+        zip_name = str(body.get("zip_name", "vault_files"))
+        fname, zbytes = await run_in_threadpool(
+            lambda: VAULT_SERVICE.build_zip(user["id"], file_ids=file_ids, folder_id=folder_id, zip_name=zip_name)
+        )
+        return Response(
+            content=zbytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not create ZIP: {exc}"}, status_code=500)
+
+
+async def api_vault_classify_local(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        body = await request.json()
+        file_name = str(body.get("file_name", "file"))[:255]
+        mime_type = str(body.get("mime_type", "application/octet-stream"))[:120]
+        size = max(0, int(body.get("size", 0) or 0))
+        excerpt = str(body.get("excerpt", ""))[:10000]
+        folders = body.get("folders") if isinstance(body.get("folders"), list) else []
+        clean_folders = [
+            {"name": str(f.get("name", ""))[:48], "description": str(f.get("description", ""))[:200]}
+            for f in folders[:100]
+            if isinstance(f, dict) and str(f.get("name", "")).strip()
+        ]
+        decision = await run_in_threadpool(
+            ai_sorter.classify_file,
+            file_name,
+            mime_type,
+            size,
+            excerpt,
+            clean_folders,
+        )
+        return JSONResponse(decision)
+    except Exception as exc:
+        return JSONResponse({"error": f"Classification failed: {exc}"}, status_code=400)
 
 
 async def api_download(request):
@@ -4339,6 +4936,27 @@ routes = [
     Route("/api/share/link/{share_id}", api_share_revoke_link, methods=["DELETE"]),
     Route("/api/share/email", api_share_email, methods=["POST"]),
     Route("/api/share/d/{token}", api_share_download, methods=["GET"]),
+    Route("/api/share/v/{token}", api_vault_share_download, methods=["GET"]),
+    Route("/api/vault/overview", api_vault_overview, methods=["GET"]),
+    Route("/api/vault/folders", api_vault_create_folder, methods=["POST"]),
+    Route("/api/vault/folders/{folder_id}", api_vault_update_folder, methods=["PATCH"]),
+    Route("/api/vault/folders/{folder_id}", api_vault_delete_folder, methods=["DELETE"]),
+    Route("/api/vault/files", api_vault_upload_files, methods=["POST"]),
+    Route("/api/vault/files/from-retained", api_vault_from_retained, methods=["POST"]),
+    Route("/api/vault/files/{file_id}", api_vault_download_file, methods=["GET"]),
+    Route("/api/vault/files/{file_id}", api_vault_update_file, methods=["PATCH"]),
+    Route("/api/vault/files/{file_id}", api_vault_delete_file, methods=["DELETE"]),
+    Route("/api/vault/files/{file_id}/resort", api_vault_resort_file, methods=["POST"]),
+    Route("/api/vault/files/{file_id}/summarize", api_vault_summarize_file, methods=["POST"]),
+    Route("/api/vault/files/{file_id}/protect-pdf", api_vault_protect_pdf, methods=["POST"]),
+    Route("/api/vault/files/{file_id}/qr", api_vault_qr_export, methods=["POST"]),
+    Route("/api/vault/share/link", api_vault_share_create, methods=["POST"]),
+    Route("/api/vault/share/link/{share_id}", api_vault_share_revoke, methods=["DELETE"]),
+    Route("/api/vault/trash/empty", api_vault_empty_trash, methods=["POST"]),
+    Route("/api/vault/duplicates/scan", api_vault_scan_duplicates, methods=["POST"]),
+    Route("/api/vault/sort-events/{event_id}/undo", api_vault_undo_sort, methods=["POST"]),
+    Route("/api/vault/zip", api_vault_zip, methods=["POST"]),
+    Route("/api/vault/classify-local", api_vault_classify_local, methods=["POST"]),
     Route("/api/session", api_create_session, methods=["POST"]),
     Route("/api/session/ping", api_session_ping, methods=["POST"]),
     Route("/api/session/wipe", api_session_wipe, methods=["POST"]),
@@ -4427,7 +5045,9 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
             _apply_cors_headers(preflight, origin)
             return preflight
 
-        if path.startswith("/api/") and not (path.startswith("/api/share/d/") and request.method == "GET"):
+        if path.startswith("/api/") and not (
+            (path.startswith("/api/share/d/") or path.startswith("/api/share/v/")) and request.method == "GET"
+        ):
             sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
             if sec_fetch and sec_fetch != "same-origin":
                 if not (is_direct_cors and allowed_ext_origin):
@@ -4455,7 +5075,8 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
             _apply_cors_headers(response, origin)
         response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=(self)"
         response.headers["Content-Security-Policy"] = (
-            f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
+            f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
+            f"media-src 'self' blob:; frame-src 'self' blob:; "
             f"connect-src 'self' ws://{host_hdr} wss://{host_hdr}; object-src 'none'; "
             "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         )

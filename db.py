@@ -289,6 +289,80 @@ class Database:
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_share_links_file ON share_links(file_id)",
                 "CREATE INDEX IF NOT EXISTS idx_share_links_exp ON share_links(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS vault_folders (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    color TEXT NOT NULL DEFAULT 'sage',
+                    created_by_ai {bool_type} NOT NULL DEFAULT {bool_false},
+                    parent_id TEXT REFERENCES vault_folders(id) ON DELETE CASCADE,
+                    created_at {double_type} NOT NULL,
+                    updated_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_vault_folders_user_name ON vault_folders(user_id, LOWER(name))",
+                "CREATE INDEX IF NOT EXISTS idx_vault_folders_user ON vault_folders(user_id)",
+                f"""
+                CREATE TABLE IF NOT EXISTS vault_files (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    folder_id TEXT REFERENCES vault_folders(id) ON DELETE SET NULL,
+                    name TEXT NOT NULL,
+                    mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+                    size {bigint_type} NOT NULL DEFAULT 0,
+                    storage_backend TEXT NOT NULL DEFAULT 'db',
+                    storage_key TEXT,
+                    nonce {blob_type} NOT NULL,
+                    encrypted_blob {blob_type} NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    key_points_json TEXT NOT NULL DEFAULT '[]',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    starred {bool_type} NOT NULL DEFAULT {bool_false},
+                    trashed {bool_type} NOT NULL DEFAULT {bool_false},
+                    trashed_at {double_type},
+                    content_hash TEXT,
+                    duplicate_of TEXT REFERENCES vault_files(id) ON DELETE SET NULL,
+                    source TEXT NOT NULL DEFAULT 'upload',
+                    created_at {double_type} NOT NULL,
+                    updated_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_vault_files_user_folder ON vault_files(user_id, folder_id)",
+                "CREATE INDEX IF NOT EXISTS idx_vault_files_user_hash ON vault_files(user_id, content_hash)",
+                "CREATE INDEX IF NOT EXISTS idx_vault_files_user_trashed ON vault_files(user_id, trashed)",
+                "CREATE INDEX IF NOT EXISTS idx_vault_files_user_created ON vault_files(user_id, created_at DESC)",
+                f"""
+                CREATE TABLE IF NOT EXISTS vault_sort_events (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    file_id TEXT REFERENCES vault_files(id) ON DELETE CASCADE,
+                    file_name TEXT NOT NULL,
+                    folder_id TEXT REFERENCES vault_folders(id) ON DELETE SET NULL,
+                    folder_name TEXT NOT NULL,
+                    previous_folder_id TEXT,
+                    reason TEXT NOT NULL DEFAULT '',
+                    confidence {double_type},
+                    created_folder {bool_type} NOT NULL DEFAULT {bool_false},
+                    undone {bool_type} NOT NULL DEFAULT {bool_false},
+                    created_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_vault_sort_events_user_created ON vault_sort_events(user_id, created_at DESC)",
+                f"""
+                CREATE TABLE IF NOT EXISTS vault_share_links (
+                    id TEXT PRIMARY KEY,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    vault_file_id TEXT NOT NULL REFERENCES vault_files(id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at {double_type} NOT NULL,
+                    expires_at {double_type} NOT NULL,
+                    revoked {bool_type} NOT NULL DEFAULT {bool_false}
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_vault_share_links_file ON vault_share_links(vault_file_id)",
+                "CREATE INDEX IF NOT EXISTS idx_vault_share_links_exp ON vault_share_links(expires_at)",
             ]
 
             with self.connection() as conn:

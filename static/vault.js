@@ -1,0 +1,1315 @@
+(() => {
+  const vaultMetaLine = document.getElementById("vaultMetaLine");
+  const vaultNoticeBox = document.getElementById("vaultNoticeBox");
+  const vaultErrorBox = document.getElementById("vaultErrorBox");
+  const vaultFolderList = document.getElementById("vaultFolderList");
+  const vaultNewFolderToggle = document.getElementById("vaultNewFolderToggle");
+  const vaultNewFolderBox = document.getElementById("vaultNewFolderBox");
+  const vaultNewFolderInput = document.getElementById("vaultNewFolderInput");
+  const vaultCreateFolderBtn = document.getElementById("vaultCreateFolderBtn");
+  const vaultCancelFolderBtn = document.getElementById("vaultCancelFolderBtn");
+  const vaultNavBtns = document.querySelectorAll(".vault-nav-btn");
+  const vCountAll = document.getElementById("vCountAll");
+  const vCountStarred = document.getElementById("vCountStarred");
+  const vCountRecent = document.getElementById("vCountRecent");
+  const vCountDup = document.getElementById("vCountDup");
+  const vCountTrash = document.getElementById("vCountTrash");
+
+  const vaultSearchInput = document.getElementById("vaultSearchInput");
+  const vaultAutoSortToggle = document.getElementById("vaultAutoSortToggle");
+  const vaultGridBtn = document.getElementById("vaultGridBtn");
+  const vaultListBtn = document.getElementById("vaultListBtn");
+  const vaultDropZone = document.getElementById("vaultDropZone");
+  const vaultUploadBtn = document.getElementById("vaultUploadBtn");
+  const vaultFileInput = document.getElementById("vaultFileInput");
+  const vaultTrashBanner = document.getElementById("vaultTrashBanner");
+  const vaultEmptyTrashBtn = document.getElementById("vaultEmptyTrashBtn");
+  const vaultSelectionBar = document.getElementById("vaultSelectionBar");
+  const vaultSelCount = document.getElementById("vaultSelCount");
+  const vaultSelClearBtn = document.getElementById("vaultSelClearBtn");
+  const vaultBulkMoveSelect = document.getElementById("vaultBulkMoveSelect");
+  const vaultBulkZipBtn = document.getElementById("vaultBulkZipBtn");
+  const vaultBulkTrashBtn = document.getElementById("vaultBulkTrashBtn");
+  const vaultEmptyState = document.getElementById("vaultEmptyState");
+  const vaultFilesContainer = document.getElementById("vaultFilesContainer");
+
+  const vaultDeviceBtn = document.getElementById("vaultDeviceBtn");
+  const vaultDuplicatesBtn = document.getElementById("vaultDuplicatesBtn");
+  const vaultActivityBtn = document.getElementById("vaultActivityBtn");
+  const vaultZipBtn = document.getElementById("vaultZipBtn");
+
+  // Preview dialog
+  const vpDialog = document.getElementById("vaultPreviewDialog");
+  const vpTitle = document.getElementById("vpTitle");
+  const vpMeta = document.getElementById("vpMeta");
+  const vpCloseBtn = document.getElementById("vpCloseBtn");
+  const vpNoticeBox = document.getElementById("vpNoticeBox");
+  const vpErrorBox = document.getElementById("vpErrorBox");
+  const vpCanvas = document.getElementById("vpCanvas");
+  const vpSummarizeBtn = document.getElementById("vpSummarizeBtn");
+  const vpSummaryText = document.getElementById("vpSummaryText");
+  const vpKeyPoints = document.getElementById("vpKeyPoints");
+  const vpTags = document.getElementById("vpTags");
+  const vpRenameInput = document.getElementById("vpRenameInput");
+  const vpRenameBtn = document.getElementById("vpRenameBtn");
+  const vpMoveSelect = document.getElementById("vpMoveSelect");
+  const vpResortBtn = document.getElementById("vpResortBtn");
+  const vpSendToolsBlock = document.getElementById("vpSendToolsBlock");
+  const vpProtectPdfBlock = document.getElementById("vpProtectPdfBlock");
+  const vpPdfPwInput = document.getElementById("vpPdfPwInput");
+  const vpProtectPdfBtn = document.getElementById("vpProtectPdfBtn");
+  const vpQrModeSelect = document.getElementById("vpQrModeSelect");
+  const vpQrPwInput = document.getElementById("vpQrPwInput");
+  const vpQrBtn = document.getElementById("vpQrBtn");
+  const vpQrPreview = document.getElementById("vpQrPreview");
+  const vpShareBtn = document.getElementById("vpShareBtn");
+  const vpDownloadBtn = document.getElementById("vpDownloadBtn");
+  const vpRestoreDupBtn = document.getElementById("vpRestoreDupBtn");
+  const vpTrashBtn = document.getElementById("vpTrashBtn");
+  const vpDeleteForeverBtn = document.getElementById("vpDeleteForeverBtn");
+
+  // Save-to-Vault dialog
+  const vsDialog = document.getElementById("vaultSaveDialog");
+  const vsFileName = document.getElementById("vsFileName");
+  const vsCloseBtn = document.getElementById("vsCloseBtn");
+  const vsNoticeBox = document.getElementById("vsNoticeBox");
+  const vsErrorBox = document.getElementById("vsErrorBox");
+  const vsAutoSortBtn = document.getElementById("vsAutoSortBtn");
+  const vsFolderSelect = document.getElementById("vsFolderSelect");
+  const vsNewFolderInput = document.getElementById("vsNewFolderInput");
+  const vsSaveManualBtn = document.getElementById("vsSaveManualBtn");
+
+  // Sort Activity dialog
+  const vaDialog = document.getElementById("vaultActivityDialog");
+  const vaCloseBtn = document.getElementById("vaCloseBtn");
+  const vaEmpty = document.getElementById("vaEmpty");
+  const vaList = document.getElementById("vaList");
+
+  // Local PC folder sorter dialog
+  const vdDialog = document.getElementById("vaultDeviceDialog");
+  const vdCloseBtn = document.getElementById("vdCloseBtn");
+  const vdNoticeBox = document.getElementById("vdNoticeBox");
+  const vdErrorBox = document.getElementById("vdErrorBox");
+  const vdPickBtn = document.getElementById("vdPickBtn");
+  const vdRunBtn = document.getElementById("vdRunBtn");
+  const vdList = document.getElementById("vdList");
+
+  const COLOR_MAP = {
+    sage: "#2e6f5e",
+    amber: "#b87a1c",
+    cyan: "#1c7a8d",
+    violet: "#6b4fb8",
+    rose: "#b84b68",
+    emerald: "#228559",
+    sky: "#2d6fb8",
+    orange: "#c96228",
+  };
+  const TEXT_EXT_RE = /\.(txt|md|markdown|csv|tsv|json|ya?ml|toml|log|ini|cfg|xml|html?|css|jsx?|tsx?|mjs|py|rb|go|rs|java|c|h|cpp|hpp|cs|sh|ps1|sql|rtf)$/i;
+
+  let folders = [];
+  let files = [];
+  let activity = [];
+  let storageInfo = null;
+  let aiInfo = null;
+  let activeView = { kind: "all", folderId: null };
+  let searchQuery = "";
+  let layout = "grid";
+  let selectedIds = new Set();
+  let activePreviewFile = null;
+  let activePreviewObjectUrl = null;
+  let activeQrObjectUrl = null;
+  let pendingRetainedSave = null; // { fileId, filename }
+  let localDirHandle = null;
+  let localEntries = [];
+
+  const bridge = () => window.LFCAppBridge;
+  const fmtBytes = (n) => (bridge()?.fmtBytes ? bridge().fmtBytes(n) : `${n || 0} B`);
+
+  function showMsg(el, msg) {
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+  function hideMsg(el) {
+    if (!el) return;
+    el.textContent = "";
+    el.classList.add("hidden");
+  }
+  function clearAlerts() {
+    hideMsg(vaultNoticeBox);
+    hideMsg(vaultErrorBox);
+  }
+  function setNotice(msg) {
+    hideMsg(vaultErrorBox);
+    showMsg(vaultNoticeBox, msg);
+  }
+  function setError(msg) {
+    hideMsg(vaultNoticeBox);
+    showMsg(vaultErrorBox, msg);
+  }
+
+  async function api(url, opts = {}) {
+    const headers = { "X-Requested-With": "LocalFileStudio", ...(opts.headers || {}) };
+    if (opts.body && !(opts.body instanceof FormData) && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await fetch(url, { ...opts, headers, cache: "no-store" });
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  }
+
+  function folderNameById(fid) {
+    if (!fid) return "Unfiled";
+    const found = folders.find((f) => f.id === fid);
+    return found ? found.name : "Unfiled";
+  }
+
+  function extOf(name) {
+    const idx = String(name || "").lastIndexOf(".");
+    return idx >= 0 ? name.slice(idx + 1).toLowerCase() : "";
+  }
+
+  function populateFolderSelect(sel, includeUnfiled = true, placeholder = null) {
+    if (!sel) return;
+    sel.replaceChildren();
+    if (placeholder) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = placeholder;
+      sel.appendChild(opt);
+    }
+    if (includeUnfiled) {
+      const opt = document.createElement("option");
+      opt.value = "__UNFILED__";
+      opt.textContent = "Unfiled (no folder)";
+      sel.appendChild(opt);
+    }
+    folders.forEach((f) => {
+      const opt = document.createElement("option");
+      opt.value = f.id;
+      opt.textContent = f.name;
+      sel.appendChild(opt);
+    });
+  }
+
+  async function refresh() {
+    if (!bridge()?.getUser?.()) return;
+    try {
+      const { res, data } = await api("/api/vault/overview", { method: "GET" });
+      if (!res.ok) {
+        if (res.status !== 401) setError(data.error || "Could not load Vault.");
+        return;
+      }
+      folders = data.folders || [];
+      files = data.files || [];
+      activity = data.activity || [];
+      storageInfo = data.storage || null;
+      aiInfo = data.ai || null;
+      // Drop selections that no longer exist
+      const alive = new Set(files.map((f) => f.id));
+      selectedIds.forEach((id) => {
+        if (!alive.has(id)) selectedIds.delete(id);
+      });
+      renderMeta();
+      renderSidebar();
+      renderFiles();
+      renderSelectionBar();
+      populateFolderSelect(vaultBulkMoveSelect, true, "Move to...");
+      populateFolderSelect(vsFolderSelect, true, "Select folder...");
+    } catch {
+      setError("Network error while loading Vault.");
+    }
+  }
+
+  function renderMeta() {
+    if (!vaultMetaLine) return;
+    const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+    const parts = [];
+    if (storageInfo?.label) parts.push(storageInfo.label);
+    if (aiInfo?.label) parts.push(aiInfo.label);
+    parts.push(`${fmtBytes(totalBytes)} stored · Never expires`);
+    vaultMetaLine.textContent = parts.join(" · ");
+  }
+
+  function renderSidebar() {
+    const activeFiles = files.filter((f) => !f.trashed);
+    const trashedFiles = files.filter((f) => f.trashed);
+    const starredFiles = activeFiles.filter((f) => f.starred);
+    const dupFiles = activeFiles.filter((f) => Boolean(f.duplicate_of));
+    const weekAgo = Date.now() / 1000 - 7 * 86400;
+    const recentFiles = activeFiles.filter((f) => (f.created_at || 0) >= weekAgo);
+
+    if (vCountAll) vCountAll.textContent = String(activeFiles.length);
+    if (vCountStarred) vCountStarred.textContent = String(starredFiles.length);
+    if (vCountRecent) vCountRecent.textContent = String(recentFiles.length);
+    if (vCountDup) vCountDup.textContent = String(dupFiles.length);
+    if (vCountTrash) vCountTrash.textContent = String(trashedFiles.length);
+
+    vaultNavBtns.forEach((btn) => {
+      btn.classList.toggle("active", activeView.kind === btn.dataset.vview);
+    });
+
+    if (!vaultFolderList) return;
+    vaultFolderList.replaceChildren();
+    folders.forEach((folder) => {
+      const count = activeFiles.filter((f) => f.folder_id === folder.id).length;
+      const li = document.createElement("li");
+      li.className = "vault-folder-row";
+
+      const navBtn = document.createElement("button");
+      navBtn.type = "button";
+      navBtn.className = `vault-nav-btn vault-folder-btn${activeView.kind === "folder" && activeView.folderId === folder.id ? " active" : ""}`;
+
+      const left = document.createElement("span");
+      left.className = "vault-folder-label";
+      const dot = document.createElement("span");
+      dot.className = "vault-color-dot";
+      dot.style.background = COLOR_MAP[folder.color] || COLOR_MAP.sage;
+      const nm = document.createElement("span");
+      nm.className = "vault-folder-name";
+      nm.textContent = folder.name;
+      left.appendChild(dot);
+      left.appendChild(nm);
+      if (folder.created_by_ai) {
+        const aiBadge = document.createElement("span");
+        aiBadge.className = "vault-ai-badge";
+        aiBadge.textContent = "AI";
+        left.appendChild(aiBadge);
+      }
+
+      const cnt = document.createElement("span");
+      cnt.className = "vault-count";
+      cnt.textContent = String(count);
+
+      navBtn.appendChild(left);
+      navBtn.appendChild(cnt);
+      navBtn.addEventListener("click", () => {
+        activeView = { kind: "folder", folderId: folder.id };
+        renderSidebar();
+        renderFiles();
+      });
+
+      const actions = document.createElement("div");
+      actions.className = "vault-folder-actions";
+
+      const renBtn = document.createElement("button");
+      renBtn.type = "button";
+      renBtn.className = "vault-mini-btn";
+      renBtn.title = "Rename folder";
+      renBtn.textContent = "✎";
+      renBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const next = window.prompt("Rename folder:", folder.name);
+        if (!next || !next.trim() || next.trim() === folder.name) return;
+        const { res, data } = await api(`/api/vault/folders/${encodeURIComponent(folder.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ name: next.trim() }),
+        });
+        if (!res.ok) setError(data.error || "Rename failed.");
+        else {
+          setNotice(`Renamed folder to "${data.folder.name}".`);
+          refresh();
+        }
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "vault-mini-btn danger";
+      delBtn.title = "Delete folder (files stay unfiled)";
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!window.confirm(`Delete folder "${folder.name}"? Its files will remain safely in All files.`)) return;
+        const { res, data } = await api(`/api/vault/folders/${encodeURIComponent(folder.id)}`, { method: "DELETE" });
+        if (!res.ok) setError(data.error || "Could not delete folder.");
+        else {
+          if (activeView.kind === "folder" && activeView.folderId === folder.id) {
+            activeView = { kind: "all", folderId: null };
+          }
+          setNotice(`Deleted folder "${folder.name}". Files kept in All files.`);
+          refresh();
+        }
+      });
+
+      actions.appendChild(renBtn);
+      actions.appendChild(delBtn);
+      li.appendChild(navBtn);
+      li.appendChild(actions);
+      vaultFolderList.appendChild(li);
+    });
+  }
+
+  function filteredFiles() {
+    let rows = files.slice();
+    if (activeView.kind === "trash") {
+      rows = rows.filter((f) => f.trashed);
+    } else {
+      rows = rows.filter((f) => !f.trashed);
+      if (activeView.kind === "starred") rows = rows.filter((f) => f.starred);
+      else if (activeView.kind === "duplicates") rows = rows.filter((f) => Boolean(f.duplicate_of));
+      else if (activeView.kind === "recent") {
+        const weekAgo = Date.now() / 1000 - 7 * 86400;
+        rows = rows.filter((f) => (f.created_at || 0) >= weekAgo);
+      } else if (activeView.kind === "folder") {
+        rows = rows.filter((f) => f.folder_id === activeView.folderId);
+      }
+    }
+    const q = searchQuery.trim().toLowerCase();
+    if (q) {
+      rows = rows.filter((f) => {
+        const hay = `${f.name} ${f.summary || ""} ${(f.tags || []).join(" ")} ${folderNameById(f.folder_id)}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    return rows;
+  }
+
+  function renderFiles() {
+    if (!vaultFilesContainer) return;
+    const rows = filteredFiles();
+    vaultTrashBanner.classList.toggle("hidden", activeView.kind !== "trash");
+    vaultFilesContainer.className = layout === "grid" ? "vault-files-grid" : "vault-files-list";
+    vaultFilesContainer.replaceChildren();
+    vaultEmptyState.classList.toggle("hidden", rows.length > 0);
+
+    rows.forEach((f) => {
+      const card = document.createElement("article");
+      card.className = `vault-file-card${selectedIds.has(f.id) ? " selected" : ""}`;
+
+      const top = document.createElement("div");
+      top.className = "vault-file-top";
+
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "vault-check";
+      check.checked = selectedIds.has(f.id);
+      check.ariaLabel = `Select ${f.name}`;
+      check.addEventListener("change", () => {
+        if (check.checked) selectedIds.add(f.id);
+        else selectedIds.delete(f.id);
+        card.classList.toggle("selected", check.checked);
+        renderSelectionBar();
+      });
+
+      const ext = extOf(f.name) || "file";
+      const badge = document.createElement("span");
+      badge.className = `ext-badge ${ext}`;
+      badge.textContent = ext.slice(0, 4);
+
+      const starBtn = document.createElement("button");
+      starBtn.type = "button";
+      starBtn.className = `vault-star-btn${f.starred ? " active" : ""}`;
+      starBtn.title = f.starred ? "Unstar" : "Star";
+      starBtn.textContent = f.starred ? "★" : "☆";
+      starBtn.addEventListener("click", async () => {
+        const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ starred: !f.starred }),
+        });
+        if (res.ok) refresh();
+      });
+
+      top.appendChild(check);
+      top.appendChild(badge);
+      top.appendChild(starBtn);
+
+      const titleBtn = document.createElement("button");
+      titleBtn.type = "button";
+      titleBtn.className = "vault-file-title";
+      titleBtn.textContent = f.name;
+      titleBtn.addEventListener("click", () => openPreview(f));
+
+      const meta = document.createElement("div");
+      meta.className = "vault-file-meta";
+      meta.textContent = `${folderNameById(f.folder_id)} · ${fmtBytes(f.size)}`;
+
+      const body = document.createElement("div");
+      body.className = "vault-file-body";
+      body.appendChild(titleBtn);
+      body.appendChild(meta);
+
+      if (f.summary) {
+        const sum = document.createElement("p");
+        sum.className = "vault-file-summary";
+        sum.textContent = f.summary;
+        body.appendChild(sum);
+      }
+
+      if ((f.tags || []).length > 0 && layout === "grid") {
+        const tagsWrap = document.createElement("div");
+        tagsWrap.className = "vp-tags";
+        f.tags.slice(0, 3).forEach((t) => {
+          const pill = document.createElement("span");
+          pill.className = "vault-tag";
+          pill.textContent = `#${t}`;
+          tagsWrap.appendChild(pill);
+        });
+        body.appendChild(tagsWrap);
+      }
+
+      const foot = document.createElement("div");
+      foot.className = "vault-file-foot";
+
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.className = "ghost-dark-btn";
+      prevBtn.textContent = "Open";
+      prevBtn.addEventListener("click", () => openPreview(f));
+      foot.appendChild(prevBtn);
+
+      if (f.trashed) {
+        const resBtn = document.createElement("button");
+        resBtn.type = "button";
+        resBtn.className = "ghost-dark-btn";
+        resBtn.textContent = "Restore";
+        resBtn.addEventListener("click", async () => {
+          const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ trashed: false }),
+          });
+          if (res.ok) {
+            setNotice(`Restored "${f.name}".`);
+            refresh();
+          }
+        });
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "del-small-btn";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", async () => {
+          if (!window.confirm(`Permanently delete "${f.name}"?`)) return;
+          const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, { method: "DELETE" });
+          if (res.ok) {
+            setNotice(`Permanently deleted "${f.name}".`);
+            refresh();
+          }
+        });
+        foot.appendChild(resBtn);
+        foot.appendChild(delBtn);
+      } else {
+        const trBtn = document.createElement("button");
+        trBtn.type = "button";
+        trBtn.className = "text-btn";
+        trBtn.textContent = "Trash";
+        trBtn.addEventListener("click", async () => {
+          const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ trashed: true }),
+          });
+          if (res.ok) {
+            selectedIds.delete(f.id);
+            setNotice(`Moved "${f.name}" to Trash.`);
+            refresh();
+          }
+        });
+        foot.appendChild(trBtn);
+      }
+
+      card.appendChild(top);
+      card.appendChild(body);
+      card.appendChild(foot);
+      vaultFilesContainer.appendChild(card);
+    });
+  }
+
+  function renderSelectionBar() {
+    if (!vaultSelectionBar) return;
+    const count = selectedIds.size;
+    vaultSelectionBar.classList.toggle("hidden", count === 0);
+    if (vaultSelCount) vaultSelCount.textContent = `${count} selected`;
+  }
+
+  async function uploadFilesToVault(fileListObj) {
+    const arr = Array.from(fileListObj || []);
+    if (!arr.length) return;
+    clearAlerts();
+    const autoSort = vaultAutoSortToggle ? vaultAutoSortToggle.checked : true;
+    const fd = new FormData();
+    arr.forEach((f) => fd.append("files", f));
+    fd.append("auto_sort", autoSort ? "true" : "false");
+    if (!autoSort && activeView.kind === "folder" && activeView.folderId) {
+      fd.append("folder_id", activeView.folderId);
+    }
+    setNotice(`Uploading & ${autoSort ? "sorting" : "saving"} ${arr.length} file${arr.length === 1 ? "" : "s"}…`);
+    const { res, data } = await api("/api/vault/files", { method: "POST", body: fd });
+    if (!res.ok) {
+      setError(data.error || "Upload failed.");
+      return;
+    }
+    const okCount = (data.results || []).length;
+    const errCount = (data.errors || []).length;
+    const createdFolders = (data.results || []).filter((r) => r.created_folder).length;
+    const dupCount = (data.results || []).filter((r) => r.is_duplicate).length;
+    let msg = `Saved ${okCount} file${okCount === 1 ? "" : "s"}`;
+    if (createdFolders > 0) msg += ` (created ${createdFolders} new folder${createdFolders === 1 ? "" : "s"})`;
+    if (dupCount > 0) msg += ` (${dupCount} moved to Duplicates)`;
+    if (errCount > 0) msg += ` · ${errCount} skipped: ${data.errors.map((e) => `${e.file}: ${e.error}`).join("; ")}`;
+    setNotice(msg);
+    refresh();
+  }
+
+  async function downloadBlobFromApi(url, bodyObj, fallbackName) {
+    const opts = bodyObj
+      ? { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "LocalFileStudio" }, body: JSON.stringify(bodyObj) }
+      : { method: "GET", headers: { "X-Requested-With": "LocalFileStudio" } };
+    const res = await fetch(url, { ...opts, cache: "no-store" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || `Download failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    const objUrl = URL.createObjectURL(blob);
+    a.href = objUrl;
+    a.download = fallbackName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+  }
+
+  function revokePreviewUrls() {
+    if (activePreviewObjectUrl) {
+      URL.revokeObjectURL(activePreviewObjectUrl);
+      activePreviewObjectUrl = null;
+    }
+    if (activeQrObjectUrl) {
+      URL.revokeObjectURL(activeQrObjectUrl);
+      activeQrObjectUrl = null;
+    }
+  }
+
+  async function openPreview(file) {
+    activePreviewFile = file;
+    revokePreviewUrls();
+    hideMsg(vpNoticeBox);
+    hideMsg(vpErrorBox);
+    if (vpQrPreview) {
+      vpQrPreview.replaceChildren();
+      vpQrPreview.classList.add("hidden");
+    }
+    if (vpPdfPwInput) vpPdfPwInput.value = "";
+    if (vpQrPwInput) vpQrPwInput.value = "";
+
+    vpTitle.textContent = file.name;
+    vpMeta.textContent = `${folderNameById(file.folder_id)} · ${fmtBytes(file.size)} · ${file.source || "upload"}`;
+    vpRenameInput.value = file.name;
+    populateFolderSelect(vpMoveSelect, true);
+    vpMoveSelect.value = file.folder_id || "__UNFILED__";
+
+    const isPdf = (file.mime_type || "").toLowerCase() === "application/pdf" || /\.pdf$/i.test(file.name);
+    if (vpSendToolsBlock) vpSendToolsBlock.classList.toggle("hidden", Boolean(file.trashed));
+    vpProtectPdfBlock.classList.toggle("hidden", !isPdf || file.trashed);
+    vpRestoreDupBtn.classList.toggle("hidden", !file.duplicate_of);
+    vpTrashBtn.textContent = file.trashed ? "Restore from Trash" : "Move to Trash";
+    vpDeleteForeverBtn.classList.toggle("hidden", !file.trashed);
+
+    renderPreviewSummary(file);
+
+    vpCanvas.replaceChildren();
+    const loadingEl = document.createElement("div");
+    loadingEl.className = "vp-placeholder";
+    loadingEl.textContent = "Decrypting preview…";
+    vpCanvas.appendChild(loadingEl);
+    vpDialog.showModal();
+
+    try {
+      const res = await fetch(`/api/vault/files/${encodeURIComponent(file.id)}?inline=1`, {
+        method: "GET",
+        headers: { "X-Requested-With": "LocalFileStudio" },
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error("Could not load preview.");
+      const blob = await res.blob();
+      const mime = (file.mime_type || blob.type || "").toLowerCase();
+      vpCanvas.replaceChildren();
+
+      if (mime.startsWith("image/")) {
+        activePreviewObjectUrl = URL.createObjectURL(blob);
+        const img = document.createElement("img");
+        img.src = activePreviewObjectUrl;
+        img.alt = file.name;
+        img.className = "vp-media-img";
+        vpCanvas.appendChild(img);
+      } else if (isPdf) {
+        activePreviewObjectUrl = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
+        const frame = document.createElement("iframe");
+        frame.src = activePreviewObjectUrl;
+        frame.title = file.name;
+        frame.className = "vp-media-pdf";
+        vpCanvas.appendChild(frame);
+      } else if (mime.startsWith("audio/")) {
+        activePreviewObjectUrl = URL.createObjectURL(blob);
+        const audio = document.createElement("audio");
+        audio.src = activePreviewObjectUrl;
+        audio.controls = true;
+        vpCanvas.appendChild(audio);
+      } else if (mime.startsWith("video/")) {
+        activePreviewObjectUrl = URL.createObjectURL(blob);
+        const video = document.createElement("video");
+        video.src = activePreviewObjectUrl;
+        video.controls = true;
+        video.className = "vp-media-img";
+        vpCanvas.appendChild(video);
+      } else if (mime.startsWith("text/") || TEXT_EXT_RE.test(file.name)) {
+        const txt = await blob.text();
+        const pre = document.createElement("pre");
+        pre.className = "vp-media-text";
+        pre.textContent = txt.slice(0, 40000);
+        vpCanvas.appendChild(pre);
+      } else {
+        const ph = document.createElement("div");
+        ph.className = "vp-placeholder";
+        ph.textContent = "Preview not available for this file type. Use Download or Open in tool.";
+        vpCanvas.appendChild(ph);
+      }
+    } catch (err) {
+      vpCanvas.replaceChildren();
+      const ph = document.createElement("div");
+      ph.className = "vp-placeholder";
+      ph.textContent = err?.message || "Preview failed.";
+      vpCanvas.appendChild(ph);
+    }
+  }
+
+  function renderPreviewSummary(file) {
+    vpSummaryText.textContent = file.summary || "No summary yet. Click Summarize to inspect this file.";
+    vpKeyPoints.replaceChildren();
+    (file.key_points || []).forEach((kp) => {
+      const li = document.createElement("li");
+      li.textContent = kp;
+      vpKeyPoints.appendChild(li);
+    });
+    vpTags.replaceChildren();
+    (file.tags || []).forEach((t) => {
+      const pill = document.createElement("span");
+      pill.className = "vault-tag";
+      pill.textContent = `#${t}`;
+      vpTags.appendChild(pill);
+    });
+  }
+
+  function openSaveDialog(retainedFileId, filename) {
+    pendingRetainedSave = { fileId: retainedFileId, filename };
+    vsFileName.textContent = filename;
+    vsNewFolderInput.value = "";
+    hideMsg(vsNoticeBox);
+    hideMsg(vsErrorBox);
+    refresh().then(() => populateFolderSelect(vsFolderSelect, true, "Pick a folder..."));
+    vsDialog.showModal();
+  }
+
+  async function saveRetainedToVault(opts) {
+    if (!pendingRetainedSave) return;
+    hideMsg(vsErrorBox);
+    hideMsg(vsNoticeBox);
+    vsAutoSortBtn.disabled = true;
+    vsSaveManualBtn.disabled = true;
+    try {
+      const { res, data } = await api("/api/vault/files/from-retained", {
+        method: "POST",
+        body: JSON.stringify({
+          retained_file_id: pendingRetainedSave.fileId,
+          ...opts,
+        }),
+      });
+      if (!res.ok) {
+        showMsg(vsErrorBox, data.error || "Could not save file to Vault.");
+        return;
+      }
+      showMsg(vsNoticeBox, `Saved to "${data.folder_name}"${data.created_folder ? " (new folder created)" : ""}. ${data.reason || ""}`);
+      await refresh();
+    } catch {
+      showMsg(vsErrorBox, "Network error while saving to Vault.");
+    } finally {
+      vsAutoSortBtn.disabled = false;
+      vsSaveManualBtn.disabled = false;
+    }
+  }
+
+  function renderActivityDialog() {
+    vaList.replaceChildren();
+    vaEmpty.classList.toggle("hidden", activity.length > 0);
+    activity.forEach((ev) => {
+      const li = document.createElement("li");
+      li.className = "vault-activity-item";
+      const left = document.createElement("div");
+      const title = document.createElement("strong");
+      title.textContent = `${ev.file_name} → ${ev.folder_name}`;
+      const sub = document.createElement("div");
+      sub.className = "subtitle-dark";
+      const pct = typeof ev.confidence === "number" ? ` · ${Math.round(ev.confidence * 100)}% match` : "";
+      const nf = ev.created_folder ? " · New folder" : "";
+      sub.textContent = `${ev.reason || "Sorted"}${pct}${nf}`;
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const right = document.createElement("div");
+      if (ev.undone) {
+        const span = document.createElement("span");
+        span.className = "ttl-badge expired";
+        span.textContent = "Undone";
+        right.appendChild(span);
+      } else {
+        const undoBtn = document.createElement("button");
+        undoBtn.type = "button";
+        undoBtn.className = "ghost-dark-btn";
+        undoBtn.textContent = "Undo";
+        undoBtn.addEventListener("click", async () => {
+          const { res, data } = await api(`/api/vault/sort-events/${encodeURIComponent(ev.id)}/undo`, { method: "POST" });
+          if (res.ok) {
+            await refresh();
+            renderActivityDialog();
+          } else {
+            alert(data.error || "Undo failed.");
+          }
+        });
+        right.appendChild(undoBtn);
+      }
+      li.appendChild(left);
+      li.appendChild(right);
+      vaList.appendChild(li);
+    });
+  }
+
+  function renderDeviceEntries() {
+    vdList.replaceChildren();
+    localEntries.forEach((en) => {
+      const li = document.createElement("li");
+      li.className = "vault-activity-item";
+      const left = document.createElement("div");
+      const st = document.createElement("strong");
+      st.textContent = en.name;
+      const sub = document.createElement("div");
+      sub.className = "subtitle-dark";
+      sub.textContent = en.folder ? `→ ${en.folder} (${en.reason || "sorted"})` : fmtBytes(en.size);
+      left.appendChild(st);
+      left.appendChild(sub);
+      const badge = document.createElement("span");
+      badge.className = en.status === "done" ? "saved-badge" : en.status === "error" ? "ttl-badge expired" : "ttl-badge";
+      badge.textContent = en.status;
+      li.appendChild(left);
+      li.appendChild(badge);
+      vdList.appendChild(li);
+    });
+  }
+
+  // ---- Event Listeners ----
+  vaultNavBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeView = { kind: btn.dataset.vview, folderId: null };
+      renderSidebar();
+      renderFiles();
+    });
+  });
+
+  if (vaultNewFolderToggle) {
+    vaultNewFolderToggle.addEventListener("click", () => {
+      vaultNewFolderBox.classList.toggle("hidden");
+      if (!vaultNewFolderBox.classList.contains("hidden")) vaultNewFolderInput.focus();
+    });
+  }
+  if (vaultCancelFolderBtn) {
+    vaultCancelFolderBtn.addEventListener("click", () => vaultNewFolderBox.classList.add("hidden"));
+  }
+  if (vaultCreateFolderBtn) {
+    vaultCreateFolderBtn.addEventListener("click", async () => {
+      const name = vaultNewFolderInput.value.trim();
+      if (!name) return;
+      const { res, data } = await api("/api/vault/folders", { method: "POST", body: JSON.stringify({ name }) });
+      if (!res.ok) setError(data.error || "Could not create folder.");
+      else {
+        vaultNewFolderInput.value = "";
+        vaultNewFolderBox.classList.add("hidden");
+        setNotice(`Folder "${data.folder.name}" ready.`);
+        refresh();
+      }
+    });
+  }
+
+  if (vaultSearchInput) {
+    vaultSearchInput.addEventListener("input", () => {
+      searchQuery = vaultSearchInput.value;
+      renderFiles();
+    });
+  }
+  if (vaultGridBtn) {
+    vaultGridBtn.addEventListener("click", () => {
+      layout = "grid";
+      vaultGridBtn.classList.add("active");
+      vaultListBtn.classList.remove("active");
+      renderFiles();
+    });
+  }
+  if (vaultListBtn) {
+    vaultListBtn.addEventListener("click", () => {
+      layout = "list";
+      vaultListBtn.classList.add("active");
+      vaultGridBtn.classList.remove("active");
+      renderFiles();
+    });
+  }
+
+  if (vaultUploadBtn) vaultUploadBtn.addEventListener("click", () => vaultFileInput.click());
+  if (vaultDropZone) {
+    vaultDropZone.addEventListener("click", () => vaultFileInput.click());
+    vaultDropZone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      vaultDropZone.classList.add("dragover");
+    });
+    vaultDropZone.addEventListener("dragleave", () => vaultDropZone.classList.remove("dragover"));
+    vaultDropZone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      vaultDropZone.classList.remove("dragover");
+      if (e.dataTransfer?.files?.length) uploadFilesToVault(e.dataTransfer.files);
+    });
+  }
+  if (vaultFileInput) {
+    vaultFileInput.addEventListener("change", () => {
+      if (vaultFileInput.files.length) uploadFilesToVault(vaultFileInput.files);
+      vaultFileInput.value = "";
+    });
+  }
+
+  if (vaultEmptyTrashBtn) {
+    vaultEmptyTrashBtn.addEventListener("click", async () => {
+      if (!window.confirm("Permanently delete everything in Trash?")) return;
+      const { res, data } = await api("/api/vault/trash/empty", { method: "POST" });
+      if (res.ok) {
+        setNotice(`Removed ${data.removed || 0} file(s) from Trash.`);
+        refresh();
+      }
+    });
+  }
+
+  if (vaultDuplicatesBtn) {
+    vaultDuplicatesBtn.addEventListener("click", async () => {
+      setNotice("Scanning Vault files for exact SHA-256 duplicates…");
+      const { res, data } = await api("/api/vault/duplicates/scan", { method: "POST" });
+      if (!res.ok) setError(data.error || "Duplicate scan failed.");
+      else {
+        setNotice(
+          data.moved > 0
+            ? `Moved ${data.moved} duplicate(s) to "${data.folder_name}".`
+            : `Checked ${data.checked} file(s) — no duplicates found.`
+        );
+        refresh();
+      }
+    });
+  }
+
+  if (vaultActivityBtn) {
+    vaultActivityBtn.addEventListener("click", () => {
+      renderActivityDialog();
+      vaDialog.showModal();
+    });
+  }
+  if (vaCloseBtn) vaCloseBtn.addEventListener("click", () => vaDialog.close());
+
+  if (vaultZipBtn) {
+    vaultZipBtn.addEventListener("click", async () => {
+      try {
+        const body = selectedIds.size > 0
+          ? { file_ids: Array.from(selectedIds), zip_name: "selected_vault_files" }
+          : activeView.kind === "folder" && activeView.folderId
+            ? { folder_id: activeView.folderId, zip_name: folderNameById(activeView.folderId) }
+            : { file_ids: filteredFiles().filter((f) => !f.trashed).map((f) => f.id), zip_name: "vault_files" };
+        await downloadBlobFromApi("/api/vault/zip", body, `${body.zip_name}.zip`);
+      } catch (err) {
+        setError(err?.message || "Could not create ZIP.");
+      }
+    });
+  }
+
+  if (vaultSelClearBtn) {
+    vaultSelClearBtn.addEventListener("click", () => {
+      selectedIds.clear();
+      renderFiles();
+      renderSelectionBar();
+    });
+  }
+
+  document.querySelectorAll(".vault-tool-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const picked = files.filter((f) => selectedIds.has(f.id) && !f.trashed);
+      if (!picked.length) return;
+      bridge()?.loadVaultFilesIntoTool?.(btn.dataset.tool, picked);
+    });
+  });
+
+  if (vaultBulkMoveSelect) {
+    vaultBulkMoveSelect.addEventListener("change", async () => {
+      const val = vaultBulkMoveSelect.value;
+      if (!val || selectedIds.size === 0) return;
+      const targetFid = val === "__UNFILED__" ? null : val;
+      for (const id of selectedIds) {
+        await api(`/api/vault/files/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ folder_id: targetFid }),
+        });
+      }
+      vaultBulkMoveSelect.value = "";
+      selectedIds.clear();
+      setNotice("Moved selected files.");
+      refresh();
+    });
+  }
+
+  if (vaultBulkZipBtn) {
+    vaultBulkZipBtn.addEventListener("click", async () => {
+      try {
+        await downloadBlobFromApi("/api/vault/zip", { file_ids: Array.from(selectedIds), zip_name: "selected_files" }, "selected_files.zip");
+      } catch (err) {
+        setError(err?.message || "Could not zip selected files.");
+      }
+    });
+  }
+
+  if (vaultBulkTrashBtn) {
+    vaultBulkTrashBtn.addEventListener("click", async () => {
+      for (const id of selectedIds) {
+        await api(`/api/vault/files/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ trashed: true }),
+        });
+      }
+      selectedIds.clear();
+      setNotice("Moved selected files to Trash.");
+      refresh();
+    });
+  }
+
+  // Preview dialog actions
+  if (vpCloseBtn) {
+    vpCloseBtn.addEventListener("click", () => {
+      revokePreviewUrls();
+      vpDialog.close();
+    });
+  }
+  if (vpDialog) {
+    vpDialog.addEventListener("close", revokePreviewUrls);
+  }
+  if (vpSummarizeBtn) {
+    vpSummarizeBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      vpSummarizeBtn.disabled = true;
+      vpSummarizeBtn.textContent = "Summarizing…";
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/summarize`, { method: "POST" });
+        if (!res.ok) showMsg(vpErrorBox, data.error || "Summary failed.");
+        else {
+          activePreviewFile = data.file;
+          renderPreviewSummary(activePreviewFile);
+          showMsg(vpNoticeBox, `Summary updated (${data.engine || "local-smart"}).`);
+          refresh();
+        }
+      } finally {
+        vpSummarizeBtn.disabled = false;
+        vpSummarizeBtn.textContent = "Summarize";
+      }
+    });
+  }
+  if (vpRenameBtn) {
+    vpRenameBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      const name = vpRenameInput.value.trim();
+      if (!name) return;
+      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ name }),
+      });
+      if (!res.ok) showMsg(vpErrorBox, data.error || "Rename failed.");
+      else {
+        activePreviewFile = data.file;
+        vpTitle.textContent = activePreviewFile.name;
+        showMsg(vpNoticeBox, "Renamed.");
+        refresh();
+      }
+    });
+  }
+  if (vpMoveSelect) {
+    vpMoveSelect.addEventListener("change", async () => {
+      if (!activePreviewFile) return;
+      const val = vpMoveSelect.value === "__UNFILED__" ? null : vpMoveSelect.value;
+      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ folder_id: val }),
+      });
+      if (!res.ok) showMsg(vpErrorBox, data.error || "Move failed.");
+      else {
+        activePreviewFile = data.file;
+        showMsg(vpNoticeBox, `Moved to "${folderNameById(activePreviewFile.folder_id)}".`);
+        refresh();
+      }
+    });
+  }
+  if (vpResortBtn) {
+    vpResortBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      vpResortBtn.disabled = true;
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/resort`, { method: "POST" });
+        if (!res.ok) showMsg(vpErrorBox, data.error || "Re-sort failed.");
+        else {
+          activePreviewFile = data.file;
+          renderPreviewSummary(activePreviewFile);
+          populateFolderSelect(vpMoveSelect, true);
+          vpMoveSelect.value = activePreviewFile.folder_id || "__UNFILED__";
+          showMsg(vpNoticeBox, `Moved to "${data.folder_name}". ${data.reason || ""}`);
+          refresh();
+        }
+      } finally {
+        vpResortBtn.disabled = false;
+      }
+    });
+  }
+  document.querySelectorAll(".vp-tool-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!activePreviewFile) return;
+      const item = activePreviewFile;
+      revokePreviewUrls();
+      vpDialog.close();
+      bridge()?.loadVaultFilesIntoTool?.(btn.dataset.tool, [item]);
+    });
+  });
+  if (vpProtectPdfBtn) {
+    vpProtectPdfBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      const pw = vpPdfPwInput.value;
+      if (pw.length < 4) {
+        showMsg(vpErrorBox, "Enter a PDF password of at least 4 characters.");
+        return;
+      }
+      vpProtectPdfBtn.disabled = true;
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/protect-pdf`, {
+          method: "POST",
+          body: JSON.stringify({ password: pw, save_to_vault: true }),
+        });
+        if (!res.ok) showMsg(vpErrorBox, data.error || "Could not lock PDF.");
+        else {
+          vpPdfPwInput.value = "";
+          showMsg(vpNoticeBox, `Saved locked copy "${data.filename}" to your Vault.`);
+          refresh();
+        }
+      } finally {
+        vpProtectPdfBtn.disabled = false;
+      }
+    });
+  }
+  if (vpQrModeSelect) {
+    vpQrModeSelect.addEventListener("change", () => {
+      vpQrPwInput.classList.toggle("hidden", vpQrModeSelect.value !== "encrypted");
+    });
+  }
+  if (vpQrBtn) {
+    vpQrBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      hideMsg(vpErrorBox);
+      const qMode = vpQrModeSelect.value;
+      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/qr`, {
+        method: "POST",
+        body: JSON.stringify({ mode: qMode, password: vpQrPwInput.value }),
+      });
+      if (!res.ok) {
+        showMsg(vpErrorBox, data.error || "QR generation failed.");
+        return;
+      }
+      if (activeQrObjectUrl) URL.revokeObjectURL(activeQrObjectUrl);
+      const svgBlob = new Blob([data.svg], { type: "image/svg+xml" });
+      activeQrObjectUrl = URL.createObjectURL(svgBlob);
+      vpQrPreview.replaceChildren();
+      const img = document.createElement("img");
+      img.src = activeQrObjectUrl;
+      img.alt = "QR code";
+      img.className = "vp-qr-img";
+      const dl = document.createElement("a");
+      dl.href = activeQrObjectUrl;
+      dl.download = `${activePreviewFile.name}_qr.svg`;
+      dl.className = "ghost-dark-btn";
+      dl.textContent = "Download QR (.svg)";
+      vpQrPreview.appendChild(img);
+      vpQrPreview.appendChild(dl);
+      vpQrPreview.classList.remove("hidden");
+    });
+  }
+  if (vpShareBtn) {
+    vpShareBtn.addEventListener("click", () => {
+      if (!activePreviewFile) return;
+      bridge()?.openShareDialog?.({
+        fileId: activePreviewFile.id,
+        filename: activePreviewFile.name,
+        outputBytes: activePreviewFile.size,
+        downloadUrl: `/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`,
+        isHistoryUrl: true,
+        isVaultFile: true,
+      });
+    });
+  }
+  if (vpDownloadBtn) {
+    vpDownloadBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      try {
+        await downloadBlobFromApi(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, null, activePreviewFile.name);
+      } catch (err) {
+        showMsg(vpErrorBox, err?.message || "Download failed.");
+      }
+    });
+  }
+  if (vpRestoreDupBtn) {
+    vpRestoreDupBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ restore_duplicate: true }),
+      });
+      if (res.ok) {
+        activePreviewFile = data.file;
+        vpRestoreDupBtn.classList.add("hidden");
+        showMsg(vpNoticeBox, "Restored out of Duplicates.");
+        refresh();
+      }
+    });
+  }
+  if (vpTrashBtn) {
+    vpTrashBtn.addEventListener("click", async () => {
+      if (!activePreviewFile) return;
+      const nextTrash = !activePreviewFile.trashed;
+      const { res } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ trashed: nextTrash }),
+      });
+      if (res.ok) {
+        revokePreviewUrls();
+        vpDialog.close();
+        setNotice(nextTrash ? `Moved "${activePreviewFile.name}" to Trash.` : `Restored "${activePreviewFile.name}".`);
+        refresh();
+      }
+    });
+  }
+  if (vpDeleteForeverBtn) {
+    vpDeleteForeverBtn.addEventListener("click", async () => {
+      if (!activePreviewFile || !window.confirm(`Permanently delete "${activePreviewFile.name}"?`)) return;
+      const { res } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, { method: "DELETE" });
+      if (res.ok) {
+        revokePreviewUrls();
+        vpDialog.close();
+        setNotice(`Permanently deleted "${activePreviewFile.name}".`);
+        refresh();
+      }
+    });
+  }
+
+  // Save-to-Vault dialog actions
+  if (vsCloseBtn) vsCloseBtn.addEventListener("click", () => vsDialog.close());
+  if (vsAutoSortBtn) vsAutoSortBtn.addEventListener("click", () => saveRetainedToVault({ auto_sort: true }));
+  if (vsSaveManualBtn) {
+    vsSaveManualBtn.addEventListener("click", () => {
+      const newName = vsNewFolderInput.value.trim();
+      const selVal = vsFolderSelect.value;
+      if (newName) saveRetainedToVault({ new_folder_name: newName, auto_sort: false });
+      else if (selVal === "__UNFILED__" || !selVal) saveRetainedToVault({ folder_id: null, auto_sort: false });
+      else saveRetainedToVault({ folder_id: selVal, auto_sort: false });
+    });
+  }
+
+  // Local PC folder sorter (Chrome / Edge File System Access API)
+  if (vaultDeviceBtn) {
+    vaultDeviceBtn.addEventListener("click", () => {
+      hideMsg(vdNoticeBox);
+      hideMsg(vdErrorBox);
+      localDirHandle = null;
+      localEntries = [];
+      vdRunBtn.disabled = true;
+      vdList.replaceChildren();
+      if (!("showDirectoryPicker" in window)) {
+        showMsg(vdErrorBox, "Your browser does not support direct local folder access. Use Chrome or Edge on desktop.");
+      }
+      vdDialog.showModal();
+    });
+  }
+  if (vdCloseBtn) vdCloseBtn.addEventListener("click", () => vdDialog.close());
+  if (vdPickBtn) {
+    vdPickBtn.addEventListener("click", async () => {
+      if (!("showDirectoryPicker" in window)) return;
+      try {
+        const handle = await window.showDirectoryPicker({ mode: "readwrite" });
+        localDirHandle = handle;
+        localEntries = [];
+        for await (const entry of handle.values()) {
+          if (entry.kind === "file") {
+            const f = await entry.getFile();
+            localEntries.push({ name: entry.name, size: f.size, status: "pending", handle: entry });
+          }
+        }
+        vdRunBtn.disabled = localEntries.length === 0;
+        renderDeviceEntries();
+        showMsg(vdNoticeBox, `Found ${localEntries.length} file(s) in "${handle.name}".`);
+      } catch {}
+    });
+  }
+  if (vdRunBtn) {
+    vdRunBtn.addEventListener("click", async () => {
+      if (!localDirHandle || !localEntries.length) return;
+      vdRunBtn.disabled = true;
+      let moved = 0;
+      const folderHints = [];
+      for (const en of localEntries) {
+        if (en.status === "done") continue;
+        try {
+          const f = await en.handle.getFile();
+          let excerpt = "";
+          if (TEXT_EXT_RE.test(f.name) || (f.type || "").startsWith("text/")) {
+            excerpt = (await f.slice(0, 60000).text()).slice(0, 6000);
+          }
+          const { res, data } = await api("/api/vault/classify-local", {
+            method: "POST",
+            body: JSON.stringify({
+              file_name: f.name,
+              mime_type: f.type || "application/octet-stream",
+              size: f.size,
+              excerpt,
+              folders: folderHints,
+            }),
+          });
+          if (!res.ok) throw new Error(data.error || "Classification failed");
+          const safeFolder = String(data.folder || "Unsorted").replace(/[\\/:*?"<>|]/g, "-").trim() || "Unsorted";
+          if (!folderHints.some((h) => h.name.toLowerCase() === safeFolder.toLowerCase())) {
+            folderHints.push({ name: safeFolder, description: data.folderDescription || "" });
+          }
+          const subDir = await localDirHandle.getDirectoryHandle(safeFolder, { create: true });
+          const destHandle = await subDir.getFileHandle(en.name, { create: true });
+          const writable = await destHandle.createWritable();
+          await writable.write(f);
+          await writable.close();
+          await localDirHandle.removeEntry(en.name);
+          en.status = "done";
+          en.folder = safeFolder;
+          en.reason = data.reason || "";
+          moved++;
+        } catch (err) {
+          en.status = "error";
+          en.reason = err?.message || "Failed";
+        }
+        renderDeviceEntries();
+      }
+      showMsg(vdNoticeBox, `Sorted ${moved} file(s) inside "${localDirHandle.name}".`);
+      vdRunBtn.disabled = false;
+    });
+  }
+
+  window.LFCVault = {
+    refresh,
+    openSaveDialog,
+    onAuthChange: (user) => {
+      if (user) refresh();
+      else {
+        folders = [];
+        files = [];
+        activity = [];
+        selectedIds.clear();
+        renderSidebar();
+        renderFiles();
+        renderSelectionBar();
+      }
+    },
+  };
+})();

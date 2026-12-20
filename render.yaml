@@ -29,3 +29,15 @@ services:
         value: '^https://file-lock-json(?:-[a-z0-9-]+)?\.vercel\.app$'
       - key: LFC_PUBLIC_BASE_URL
         value: "https://file-lock-json.vercel.app"
+      - key: AWS_ENDPOINT_URL_S3
+        sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: AWS_REGION
+        sync: false
+      - key: LFC_VAULT_BUCKET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

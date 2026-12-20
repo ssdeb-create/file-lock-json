@@ -20,6 +20,9 @@ COPY --chown=appuser:appgrp app.py /app/app.py
 COPY --chown=appuser:appgrp db.py /app/db.py
 COPY --chown=appuser:appgrp mailer.py /app/mailer.py
 COPY --chown=appuser:appgrp auth_service.py /app/auth_service.py
+COPY --chown=appuser:appgrp vault_storage.py /app/vault_storage.py
+COPY --chown=appuser:appgrp ai_sorter.py /app/ai_sorter.py
+COPY --chown=appuser:appgrp vault_service.py /app/vault_service.py
 COPY --chown=appuser:appgrp static /app/static
 
 RUN mkdir -p /app/jobs /app/data && chown -R appuser:appgrp /app/jobs /app/data
