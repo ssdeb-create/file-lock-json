@@ -143,6 +143,7 @@ class AuthRetentionService:
         self.db = db
         self.email_service = email_service
         self._master_secret_bytes = self._load_master_secret(master_secret)
+        self._upload_user_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         if self._master_secret_bytes:
             self._pw_key = _derive_subkey(self._master_secret_bytes, b"lfc-password-enc-v1")
             self._file_key = _derive_subkey(self._master_secret_bytes, b"lfc-retained-file-enc-v1")
@@ -479,18 +480,26 @@ class AuthRetentionService:
             exp = float(data.get("exp", 0))
             if not uid or time.time() >= exp:
                 return None
+            now_m = time.monotonic()
+            cached = self._upload_user_cache.get(uid)
+            if cached is not None and cached[0] > now_m:
+                return dict(cached[1])
             row = self.db.fetchone(
                 "SELECT id, email, is_verified, created_at FROM users WHERE id = ?",
                 (uid,),
             )
             if not row or not bool(row["is_verified"]):
                 return None
-            return {
+            user_obj = {
                 "id": row["id"],
                 "email": row["email"],
                 "is_verified": bool(row["is_verified"]),
                 "created_at": float(row["created_at"]),
             }
+            if len(self._upload_user_cache) > 512:
+                self._upload_user_cache.clear()
+            self._upload_user_cache[uid] = (now_m + 60.0, user_obj)
+            return dict(user_obj)
         except Exception:
             return None
 

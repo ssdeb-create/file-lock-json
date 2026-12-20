@@ -160,6 +160,56 @@
     return { res, data };
   }
 
+  async function directVaultPost(path, bodyObj) {
+    // Bypass Vercel proxy hop using cached X-Upload-Auth token for sub-2s response!
+    let targetUrl = path;
+    const headers = { "X-Requested-With": "LocalFileStudio" };
+    if (bodyObj !== undefined) headers["Content-Type"] = "application/json";
+    if (bridge()?.hasDirectBackend?.() && bridge()?.getUploadToken) {
+      const tok = await bridge().getUploadToken();
+      if (tok) {
+        targetUrl = bridge().directUrl(path);
+        headers["X-Upload-Auth"] = tok;
+      }
+    }
+    const res = await fetch(targetUrl, {
+      method: "POST",
+      headers,
+      body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
+      cache: "no-store",
+    });
+    if (res.status === 401 && targetUrl !== path) {
+      bridge()?.clearUploadToken?.();
+      return api(path, { method: "POST", body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined });
+    }
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  }
+
+  function applyLocalVaultUpdate(data) {
+    if (data.folder && !folders.some((f) => f.id === data.folder.id)) {
+      folders.push(data.folder);
+      folders.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    }
+    if (data.file) {
+      const idx = files.findIndex((x) => x.id === data.file.id);
+      if (idx >= 0) files[idx] = data.file;
+      else files.unshift(data.file);
+    }
+    if (data.event) {
+      activity.unshift(data.event);
+    }
+  }
+
+  function syncVaultUI() {
+    renderMeta();
+    renderSidebar();
+    renderFiles();
+    renderSelectionBar();
+    populateFolderSelect(vaultBulkMoveSelect, true, "Move to...");
+    populateFolderSelect(vsFolderSelect, true, "Select folder...");
+  }
+
   function folderNameById(fid) {
     if (!fid) return "Unfiled";
     const found = folders.find((f) => f.id === fid);
@@ -218,6 +268,10 @@
       renderSelectionBar();
       populateFolderSelect(vaultBulkMoveSelect, true, "Move to...");
       populateFolderSelect(vsFolderSelect, true, "Select folder...");
+      // Pre-warm direct upload token in background so the first click has zero token fetch lag
+      if (bridge()?.hasDirectBackend?.() && bridge()?.getUploadToken) {
+        bridge().getUploadToken().catch(() => {});
+      }
     } catch {
       setError("Network error while loading Vault.");
     }
@@ -497,12 +551,15 @@
         resortBtn.addEventListener("click", async () => {
           resortBtn.disabled = true;
           resortBtn.textContent = "Sorting…";
+          const t0 = performance.now();
           try {
-            const { res, data } = await api(`/api/vault/files/${encodeURIComponent(f.id)}/resort`, { method: "POST" });
+            const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(f.id)}/resort`);
             if (!res.ok) setError(data.error || "Re-sort failed.");
             else {
-              setNotice(`Re-sorted "${f.name}" → "${data.folder_name}". ${data.reason || ""}`);
-              await refresh();
+              applyLocalVaultUpdate(data);
+              syncVaultUI();
+              const sec = ((performance.now() - t0) / 1000).toFixed(1);
+              setNotice(`Re-sorted "${f.name}" → "${data.folder_name}" in ${sec}s. ${data.reason || ""}`);
             }
           } catch {
             setError("Network error while re-sorting file.");
@@ -991,29 +1048,34 @@
     if (!ids.length) return;
     if (btnEl) btnEl.disabled = true;
     clearAlerts();
+    const t0 = performance.now();
     setNotice(`${labelPrefix} ${ids.length} file${ids.length === 1 ? "" : "s"}…`);
     let ok = 0;
     let lastFolder = "";
     let failed = 0;
-    for (const id of ids) {
-      try {
-        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(id)}/resort`, { method: "POST" });
-        if (res.ok) {
-          ok++;
-          lastFolder = data.folder_name || lastFolder;
-        } else {
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(id)}/resort`);
+          if (res.ok) {
+            ok++;
+            lastFolder = data.folder_name || lastFolder;
+            applyLocalVaultUpdate(data);
+          } else {
+            failed++;
+          }
+        } catch {
           failed++;
         }
-      } catch {
-        failed++;
-      }
-    }
+      })
+    );
     if (btnEl) btnEl.disabled = false;
-    let msg = `Re-sorted ${ok} file${ok === 1 ? "" : "s"}`;
+    syncVaultUI();
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
+    let msg = `Re-sorted ${ok} file${ok === 1 ? "" : "s"} in ${sec}s`;
     if (ok === 1 && lastFolder) msg += ` → "${lastFolder}"`;
     if (failed > 0) msg += ` (${failed} failed)`;
     setNotice(msg);
-    await refresh();
   }
 
   if (vaultResortAllBtn) {
@@ -1147,14 +1209,17 @@
       if (!activePreviewFile) return;
       vpSummarizeBtn.disabled = true;
       vpSummarizeBtn.textContent = "Summarizing…";
+      const t0 = performance.now();
       try {
-        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/summarize`, { method: "POST" });
+        const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/summarize`);
         if (!res.ok) showMsg(vpErrorBox, data.error || "Summary failed.");
         else {
           activePreviewFile = data.file;
+          applyLocalVaultUpdate(data);
+          syncVaultUI();
           renderPreviewSummary(activePreviewFile);
-          showMsg(vpNoticeBox, `Summary updated (${data.engine || "local-smart"}).`);
-          refresh();
+          const sec = ((performance.now() - t0) / 1000).toFixed(1);
+          showMsg(vpNoticeBox, `Summary updated in ${sec}s (${data.engine || "local-smart"}).`);
         }
       } finally {
         vpSummarizeBtn.disabled = false;
@@ -1200,19 +1265,24 @@
     vpResortBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
       vpResortBtn.disabled = true;
+      vpResortBtn.textContent = "Sorting…";
+      const t0 = performance.now();
       try {
-        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/resort`, { method: "POST" });
+        const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/resort`);
         if (!res.ok) showMsg(vpErrorBox, data.error || "Re-sort failed.");
         else {
           activePreviewFile = data.file;
+          applyLocalVaultUpdate(data);
+          syncVaultUI();
           renderPreviewSummary(activePreviewFile);
           populateFolderSelect(vpMoveSelect, true);
           vpMoveSelect.value = activePreviewFile.folder_id || "__UNFILED__";
-          showMsg(vpNoticeBox, `Moved to "${data.folder_name}". ${data.reason || ""}`);
-          refresh();
+          const sec = ((performance.now() - t0) / 1000).toFixed(1);
+          showMsg(vpNoticeBox, `Moved to "${data.folder_name}" in ${sec}s. ${data.reason || ""}`);
         }
       } finally {
         vpResortBtn.disabled = false;
+        vpResortBtn.textContent = "Re-sort";
       }
     });
   }
@@ -1457,6 +1527,7 @@
     onAuthChange: (user) => {
       if (user) refresh();
       else {
+        bridge()?.clearUploadToken?.();
         folders = [];
         files = [];
         activity = [];

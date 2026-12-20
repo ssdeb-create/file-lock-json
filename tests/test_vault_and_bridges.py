@@ -531,6 +531,45 @@ class VaultAndBridgeTests(unittest.TestCase):
         finally:
             app_mod._ALLOWED_ORIGINS.discard("https://file-lock-json.vercel.app")
 
+    def test_resort_and_summarize_skip_s3_download_with_cached_excerpt(self) -> None:
+        class CountingStorage(VaultStorageAdapter):
+            def __init__(self):
+                super().__init__(s3_endpoint="", s3_access_key="", s3_secret_key="", db_backend="sqlite")
+                self.get_calls = 0
+
+            def get_encrypted(self, storage_backend, storage_key, db_blob):
+                self.get_calls += 1
+                return super().get_encrypted(storage_backend, storage_key, db_blob)
+
+        cs = CountingStorage()
+        cached_vault = VaultService(self.db, self.auth._master_secret_bytes, storage=cs)
+        uid = self._register_and_verify(self.client_a, "cache@example.com")["id"]
+
+        bio_pdf = make_pdf_bytes("Plant molecular pharming uses genetically engineered plants for recombinant vaccine proteins.")
+        ing = cached_vault.ingest_file(uid, "Plant Molecular Pharming_merged.pdf", bio_pdf, mime_type="application/pdf", auto_sort=True)
+        fid = ing["file"]["id"]
+        self.assertEqual(cs.get_calls, 0)
+
+        # Re-sort & Summarize must NOT read the encrypted file blob at all!
+        rs = cached_vault.resort_file(uid, fid)
+        self.assertTrue(rs["used_cache"])
+        self.assertEqual(rs["folder_name"], "Science & Biotech")
+        self.assertEqual(cs.get_calls, 0)
+
+        sm = cached_vault.summarize_vault_file(uid, fid)
+        self.assertTrue(sm["summary"])
+        self.assertEqual(cs.get_calls, 0)
+
+        # Simulate legacy row without cached_excerpt_enc -> backfills ONCE, then zero reads again!
+        self.db.execute("UPDATE vault_files SET cached_excerpt_enc = NULL WHERE id = ?", (fid,))
+        rs2 = cached_vault.resort_file(uid, fid)
+        self.assertFalse(rs2["used_cache"])
+        self.assertEqual(cs.get_calls, 1)
+
+        rs3 = cached_vault.resort_file(uid, fid)
+        self.assertTrue(rs3["used_cache"])
+        self.assertEqual(cs.get_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

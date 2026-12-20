@@ -4625,7 +4625,7 @@ async def api_vault_delete_file(request):
 
 
 async def api_vault_resort_file(request):
-    user = await run_in_threadpool(_vault_require_user, request)
+    user = await run_in_threadpool(_get_job_authenticated_user, request)
     if not user:
         return JSONResponse({"error": "Sign in required."}, status_code=401)
     file_id = request.path_params["file_id"]
@@ -4639,7 +4639,7 @@ async def api_vault_resort_file(request):
 
 
 async def api_vault_summarize_file(request):
-    user = await run_in_threadpool(_vault_require_user, request)
+    user = await run_in_threadpool(_get_job_authenticated_user, request)
     if not user:
         return JSONResponse({"error": "Sign in required."}, status_code=401)
     file_id = request.path_params["file_id"]

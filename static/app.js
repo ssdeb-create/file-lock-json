@@ -2408,6 +2408,9 @@
     }
   });
 
+  let cachedUploadToken = "";
+  let cachedUploadTokenExp = 0;
+
   window.LFCAppBridge = {
     getUser: () => currentUser,
     fmtBytes,
@@ -2415,6 +2418,10 @@
     hasDirectBackend: () => Boolean(DIRECT_BACKEND),
     getUploadToken: async () => {
       if (!DIRECT_BACKEND || !currentUser) return "";
+      const now = Date.now() / 1000;
+      if (cachedUploadToken && cachedUploadTokenExp - now > 90) {
+        return cachedUploadToken;
+      }
       try {
         const res = await fetch("/api/auth/upload-token", {
           method: "GET",
@@ -2423,10 +2430,18 @@
         });
         if (!res.ok) return "";
         const d = await res.json();
-        return d.upload_token || "";
+        if (d.upload_token) {
+          cachedUploadToken = d.upload_token;
+          cachedUploadTokenExp = Number(d.expires_at) || now + 540;
+        }
+        return cachedUploadToken;
       } catch {
         return "";
       }
+    },
+    clearUploadToken: () => {
+      cachedUploadToken = "";
+      cachedUploadTokenExp = 0;
     },
     openShareDialog,
     switchMode,

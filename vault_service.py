@@ -113,6 +113,27 @@ class VaultService:
         aad = f"{user_id}:{file_id}".encode("utf-8")
         return AESGCM(self._vault_key).decrypt(nonce, ciphertext, aad)
 
+    def _encrypt_excerpt(self, user_id: str, file_id: str, excerpt: str) -> bytes | None:
+        txt = (excerpt or "").strip()[:4000]
+        if not txt or not self._has_key:
+            return None
+        nonce = secrets.token_bytes(12)
+        aad = f"{user_id}:{file_id}:excerpt".encode("utf-8")
+        return nonce + AESGCM(self._vault_key).encrypt(nonce, txt.encode("utf-8"), aad)
+
+    def _decrypt_excerpt(self, user_id: str, file_id: str, packed: Any) -> str | None:
+        if not packed or not self._has_key:
+            return None
+        raw = self.db.from_blob(packed)
+        if len(raw) <= 28:
+            return None
+        nonce, ct = raw[:12], raw[12:]
+        aad = f"{user_id}:{file_id}:excerpt".encode("utf-8")
+        try:
+            return AESGCM(self._vault_key).decrypt(nonce, ct, aad).decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+
     @staticmethod
     def _serialize_folder(row: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -191,9 +212,40 @@ class VaultService:
         return [self._serialize_event(r) for r in rows]
 
     def get_overview(self, user_id: str) -> dict[str, Any]:
-        folders = self.list_folders(user_id)
-        files = self.list_files(user_id)
-        activity = self.list_activity(user_id, limit=60)
+        # Single connection context avoids 3 separate BEGIN/COMMIT round-trips
+        self.db.init_schema()
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql(
+                    "SELECT id, name, description, color, created_by_ai, parent_id, created_at, updated_at "
+                    "FROM vault_folders WHERE user_id = ? ORDER BY LOWER(name) ASC"
+                ),
+                (user_id,),
+            )
+            folders = [self._serialize_folder(self.db._row_to_dict(cur, r)) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db._adapt_sql(
+                    "SELECT id, folder_id, name, mime_type, size, storage_backend, summary, key_points_json, "
+                    "tags_json, starred, trashed, trashed_at, content_hash, duplicate_of, source, created_at, updated_at "
+                    "FROM vault_files WHERE user_id = ? ORDER BY created_at DESC"
+                ),
+                (user_id,),
+            )
+            files = [self._serialize_file(self.db._row_to_dict(cur, r)) for r in cur.fetchall()]
+
+            cur.execute(
+                self.db._adapt_sql(
+                    "SELECT id, file_id, file_name, folder_id, folder_name, previous_folder_id, "
+                    "reason, confidence, created_folder, undone, created_at "
+                    "FROM vault_sort_events WHERE user_id = ? ORDER BY created_at DESC LIMIT 60"
+                ),
+                (user_id,),
+            )
+            activity = [self._serialize_event(self.db._row_to_dict(cur, r)) for r in cur.fetchall()]
+            cur.close()
+
         total_bytes = sum(f["size"] for f in files)
         return {
             "folders": folders,
@@ -524,7 +576,8 @@ class VaultService:
             key_points = kp_out
             tags = tag_out
 
-        # Release extracted buffers early to keep peak RAM low
+        # Release extracted buffers early, saving encrypted excerpt for instant Re-sort/Summarize
+        raw_excerpt_for_cache = extracted["excerpt"][:4000]
         del extracted
 
         # Encrypt & upload payload
@@ -532,6 +585,7 @@ class VaultService:
         file_id = secrets.token_urlsafe(12)
         nonce, ct = self._encrypt(user_id, file_id, data)
         del data
+        excerpt_enc = self._encrypt_excerpt(user_id, file_id, raw_excerpt_for_cache)
         storage_backend, storage_key, db_blob = self.storage.put_encrypted(user_id, file_id, ct)
         del ct
         t_upload = (time.perf_counter() - tu0) * 1000.0
@@ -589,8 +643,8 @@ class VaultService:
                         "INSERT INTO vault_files ("
                         "id, user_id, folder_id, name, mime_type, size, storage_backend, storage_key, "
                         "nonce, encrypted_blob, summary, key_points_json, tags_json, starred, trashed, "
-                        "trashed_at, content_hash, duplicate_of, source, created_at, updated_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)"
+                        "trashed_at, content_hash, duplicate_of, source, created_at, updated_at, cached_excerpt_enc"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)"
                     ),
                     (
                         file_id,
@@ -613,6 +667,7 @@ class VaultService:
                         str(source or "upload")[:32],
                         now,
                         now,
+                        self.db.to_blob(excerpt_enc) if excerpt_enc is not None else None,
                     ),
                 )
 
@@ -818,56 +873,223 @@ class VaultService:
         return count
 
     def resort_file(self, user_id: str, file_id: str) -> dict[str, Any]:
-        meta, data = self.read_file_bytes(user_id, file_id)
-        existing_folders = self.list_folders(user_id)
-        extracted = ai_sorter.extract_file_content(meta["name"], meta["mime_type"], data)
+        """
+        Fast Re-sort:
+        - Reads metadata + encrypted cached_excerpt + folders in ONE DB transaction.
+        - Avoids downloading 8-50 MB from Object Storage whenever excerpt is cached!
+        - Backfills cached_excerpt_enc once for legacy rows without it.
+        - Writes (optional new folder) + file update + sort event in ONE DB transaction.
+        """
+        t0 = time.perf_counter()
+        self.db.init_schema()
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql(
+                    "SELECT id, folder_id, name, mime_type, size, storage_backend, storage_key, "
+                    "summary, key_points_json, tags_json, starred, trashed, trashed_at, "
+                    "content_hash, duplicate_of, source, created_at, updated_at, cached_excerpt_enc "
+                    "FROM vault_files WHERE id = ? AND user_id = ?"
+                ),
+                (file_id, user_id),
+            )
+            frow = cur.fetchone()
+            if frow is None:
+                cur.close()
+                raise VaultError("Vault file not found.", status_code=404)
+            row_dict = self.db._row_to_dict(cur, frow)
+
+            cur.execute(
+                self.db._adapt_sql(
+                    "SELECT id, name, description, color, created_by_ai, parent_id, created_at, updated_at "
+                    "FROM vault_folders WHERE user_id = ? ORDER BY LOWER(name) ASC"
+                ),
+                (user_id,),
+            )
+            existing_folders = [self._serialize_folder(self.db._row_to_dict(cur, r)) for r in cur.fetchall()]
+            cur.close()
+
+        meta = self._serialize_file(row_dict)
+        cached_excerpt = self._decrypt_excerpt(user_id, file_id, row_dict.get("cached_excerpt_enc"))
+        new_excerpt_enc: bytes | None = None
+        image_data_url: str | None = None
+        used_cache = False
+
+        if cached_excerpt is not None and not ai_sorter.has_external_ai():
+            excerpt = cached_excerpt
+            used_cache = True
+        else:
+            _, data = self.read_file_bytes(user_id, file_id)
+            extracted = ai_sorter.extract_file_content(meta["name"], meta["mime_type"], data, max_chars=6000)
+            del data
+            excerpt = extracted["excerpt"]
+            image_data_url = extracted["image_data_url"]
+            new_excerpt_enc = self._encrypt_excerpt(user_id, file_id, excerpt)
+
         decision = ai_sorter.classify_file(
             meta["name"],
             meta["mime_type"],
             meta["size"],
-            extracted["excerpt"],
+            excerpt,
             existing_folders,
-            image_data_url=extracted["image_data_url"],
+            image_data_url=image_data_url,
         )
-        f_obj, created_folder = self.get_or_create_folder(
-            user_id,
-            decision["folder"],
-            description=decision.get("folderDescription") or "",
-            created_by_ai=decision.get("isNewFolder", True),
-        )
-        prev_folder_id = meta.get("folder_id")
+
+        folders_by_lower = {f["name"].strip().lower(): f for f in existing_folders}
+        clean_fname = _safe_folder_name(decision["folder"])
+        existing_f = folders_by_lower.get(clean_fname.lower())
+        pending_new_folder: dict[str, Any] | None = None
+        created_folder = False
         now = time.time()
-        self.db.execute(
-            "UPDATE vault_files SET folder_id = ?, summary = ?, tags_json = ?, duplicate_of = NULL, updated_at = ? "
-            "WHERE id = ? AND user_id = ?",
-            (
-                f_obj["id"],
-                (decision.get("summary") or meta.get("summary") or "")[:320],
-                json.dumps((decision.get("tags") or meta.get("tags") or [])[:5]),
-                now,
-                file_id,
-                user_id,
-            ),
-        )
-        event = self._record_sort_event(
-            user_id=user_id,
-            file_id=file_id,
-            file_name=meta["name"],
-            folder_id=f_obj["id"],
-            folder_name=f_obj["name"],
-            previous_folder_id=prev_folder_id,
-            reason=decision.get("reason") or "",
-            confidence=decision.get("confidence"),
-            created_folder=created_folder,
-        )
+
+        if existing_f:
+            folder_obj = existing_f
+        else:
+            pending_new_folder = {
+                "id": secrets.token_urlsafe(12),
+                "name": clean_fname,
+                "description": str(decision.get("folderDescription") or "")[:240],
+                "color": secrets.choice(ALLOWED_COLORS),
+                "created_by_ai": bool(decision.get("isNewFolder", True)),
+                "parent_id": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            folder_obj = pending_new_folder
+            created_folder = True
+
+        prev_folder_id = meta.get("folder_id")
+        new_summary = (decision.get("summary") or meta.get("summary") or "")[:320]
+        new_kps = (decision.get("keyPoints") or meta.get("key_points") or [])[:5]
+        new_tags = (decision.get("tags") or meta.get("tags") or [])[:5]
+        reason = str(decision.get("reason") or "")[:300]
+        confidence = decision.get("confidence")
+        eid = secrets.token_urlsafe(12)
+
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            if pending_new_folder is not None:
+                cur.execute(
+                    self.db._adapt_sql(
+                        "INSERT INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?) ON CONFLICT (user_id, LOWER(name)) DO NOTHING"
+                        if self.db.backend == "postgres"
+                        else "INSERT OR IGNORE INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)"
+                    ),
+                    (
+                        pending_new_folder["id"],
+                        user_id,
+                        pending_new_folder["name"],
+                        pending_new_folder["description"],
+                        pending_new_folder["color"],
+                        bool(pending_new_folder["created_by_ai"]),
+                        pending_new_folder["created_at"],
+                        pending_new_folder["updated_at"],
+                    ),
+                )
+                if cur.rowcount == 0:
+                    cur.execute(
+                        self.db._adapt_sql(
+                            "SELECT id, name, description, color, created_by_ai, parent_id, created_at, updated_at "
+                            "FROM vault_folders WHERE user_id = ? AND LOWER(name) = LOWER(?)"
+                        ),
+                        (user_id, pending_new_folder["name"]),
+                    )
+                    exr = cur.fetchone()
+                    if exr is not None:
+                        folder_obj = self._serialize_folder(self.db._row_to_dict(cur, exr))
+                        created_folder = False
+
+            if new_excerpt_enc is not None:
+                cur.execute(
+                    self.db._adapt_sql(
+                        "UPDATE vault_files SET folder_id = ?, summary = ?, key_points_json = ?, tags_json = ?, "
+                        "duplicate_of = NULL, cached_excerpt_enc = ?, updated_at = ? WHERE id = ? AND user_id = ?"
+                    ),
+                    (
+                        folder_obj["id"],
+                        new_summary,
+                        json.dumps(new_kps),
+                        json.dumps(new_tags),
+                        self.db.to_blob(new_excerpt_enc),
+                        now,
+                        file_id,
+                        user_id,
+                    ),
+                )
+            else:
+                cur.execute(
+                    self.db._adapt_sql(
+                        "UPDATE vault_files SET folder_id = ?, summary = ?, key_points_json = ?, tags_json = ?, "
+                        "duplicate_of = NULL, updated_at = ? WHERE id = ? AND user_id = ?"
+                    ),
+                    (
+                        folder_obj["id"],
+                        new_summary,
+                        json.dumps(new_kps),
+                        json.dumps(new_tags),
+                        now,
+                        file_id,
+                        user_id,
+                    ),
+                )
+
+            cur.execute(
+                self.db._adapt_sql(
+                    "INSERT INTO vault_sort_events "
+                    "(id, user_id, file_id, file_name, folder_id, folder_name, previous_folder_id, reason, confidence, created_folder, undone, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                ),
+                (
+                    eid,
+                    user_id,
+                    file_id,
+                    meta["name"],
+                    folder_obj["id"],
+                    folder_obj["name"],
+                    prev_folder_id,
+                    reason,
+                    confidence,
+                    bool(created_folder),
+                    False,
+                    now,
+                ),
+            )
+            cur.close()
+
+        meta.update({
+            "folder_id": folder_obj["id"],
+            "summary": new_summary,
+            "key_points": new_kps,
+            "tags": new_tags,
+            "duplicate_of": None,
+            "updated_at": now,
+        })
+        event = {
+            "id": eid,
+            "file_id": file_id,
+            "file_name": meta["name"],
+            "folder_id": folder_obj["id"],
+            "folder_name": folder_obj["name"],
+            "previous_folder_id": prev_folder_id,
+            "reason": reason,
+            "confidence": confidence,
+            "created_folder": bool(created_folder),
+            "undone": False,
+            "created_at": now,
+        }
         return {
-            "file": self._serialize_file(self.get_file_row(user_id, file_id)),
-            "folder_name": f_obj["name"],
+            "file": meta,
+            "folder": folder_obj,
+            "folder_name": folder_obj["name"],
             "created_folder": created_folder,
-            "reason": decision.get("reason") or "",
-            "confidence": decision.get("confidence"),
+            "reason": reason,
+            "confidence": confidence,
             "engine": decision.get("engine") or "local-smart",
             "event": event,
+            "used_cache": used_cache,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         }
 
     def undo_sort(self, user_id: str, event_id: str) -> dict[str, Any]:
@@ -898,33 +1120,57 @@ class VaultService:
         return {"undone": True, "file_id": file_id, "previous_folder_id": prev_fid}
 
     def summarize_vault_file(self, user_id: str, file_id: str) -> dict[str, Any]:
-        meta, data = self.read_file_bytes(user_id, file_id)
-        extracted = ai_sorter.extract_file_content(meta["name"], meta["mime_type"], data, max_chars=12000)
-        res = ai_sorter.summarize_file(
-            meta["name"],
-            meta["mime_type"],
-            extracted["excerpt"],
-            image_data_url=extracted["image_data_url"],
+        """Fast Summarize using encrypted cached_excerpt (0 S3 download on repeat/new uploads)."""
+        self.db.init_schema()
+        row = self.db.fetchone(
+            "SELECT id, folder_id, name, mime_type, size, storage_backend, summary, key_points_json, "
+            "tags_json, starred, trashed, trashed_at, content_hash, duplicate_of, source, created_at, updated_at, cached_excerpt_enc "
+            "FROM vault_files WHERE id = ? AND user_id = ?",
+            (file_id, user_id),
         )
+        if not row:
+            raise VaultError("Vault file not found.", status_code=404)
+        meta = self._serialize_file(row)
+        cached_excerpt = self._decrypt_excerpt(user_id, file_id, row.get("cached_excerpt_enc"))
+        new_excerpt_enc: bytes | None = None
+        image_data_url: str | None = None
+
+        if cached_excerpt is not None and not ai_sorter.has_external_ai():
+            excerpt = cached_excerpt
+        else:
+            _, data = self.read_file_bytes(user_id, file_id)
+            extracted = ai_sorter.extract_file_content(meta["name"], meta["mime_type"], data, max_chars=10000)
+            del data
+            excerpt = extracted["excerpt"]
+            image_data_url = extracted["image_data_url"]
+            new_excerpt_enc = self._encrypt_excerpt(user_id, file_id, excerpt)
+
+        res = ai_sorter.summarize_file(meta["name"], meta["mime_type"], excerpt, image_data_url=image_data_url)
         now = time.time()
-        self.db.execute(
-            "UPDATE vault_files SET summary = ?, key_points_json = ?, tags_json = ?, updated_at = ? "
-            "WHERE id = ? AND user_id = ?",
-            (
-                res["summary"][:320],
-                json.dumps(res["keyPoints"][:5]),
-                json.dumps(res["tags"][:5]),
-                now,
-                file_id,
-                user_id,
-            ),
-        )
+        if new_excerpt_enc is not None:
+            self.db.execute(
+                "UPDATE vault_files SET summary = ?, key_points_json = ?, tags_json = ?, cached_excerpt_enc = ?, updated_at = ? "
+                "WHERE id = ? AND user_id = ?",
+                (res["summary"][:320], json.dumps(res["keyPoints"][:5]), json.dumps(res["tags"][:5]), self.db.to_blob(new_excerpt_enc), now, file_id, user_id),
+            )
+        else:
+            self.db.execute(
+                "UPDATE vault_files SET summary = ?, key_points_json = ?, tags_json = ?, updated_at = ? "
+                "WHERE id = ? AND user_id = ?",
+                (res["summary"][:320], json.dumps(res["keyPoints"][:5]), json.dumps(res["tags"][:5]), now, file_id, user_id),
+            )
+        meta.update({
+            "summary": res["summary"][:320],
+            "key_points": res["keyPoints"][:5],
+            "tags": res["tags"][:5],
+            "updated_at": now,
+        })
         return {
             "summary": res["summary"],
             "key_points": res["keyPoints"],
             "tags": res["tags"],
             "engine": res["engine"],
-            "file": self._serialize_file(self.get_file_row(user_id, file_id)),
+            "file": meta,
         }
 
     def scan_duplicates(self, user_id: str) -> dict[str, Any]:

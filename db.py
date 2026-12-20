@@ -369,6 +369,14 @@ class Database:
                 cur = conn.cursor()
                 for stmt in statements:
                     cur.execute(stmt)
+                # Safe additive migration for encrypted text excerpt cache (instant Re-sort & Summarize)
+                if self.backend == "postgres":
+                    cur.execute("ALTER TABLE vault_files ADD COLUMN IF NOT EXISTS cached_excerpt_enc BYTEA")
+                else:
+                    cur.execute("PRAGMA table_info(vault_files)")
+                    cols = {r[1] for r in cur.fetchall()}
+                    if "cached_excerpt_enc" not in cols:
+                        cur.execute("ALTER TABLE vault_files ADD COLUMN cached_excerpt_enc BLOB")
                 cur.close()
             self._initialized = True
 
