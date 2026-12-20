@@ -2640,6 +2640,27 @@ input[type="checkbox"] {
   padding: 11px 12px;
 }
 
+.vp-block .inline-action-row {
+  flex-wrap: nowrap;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.vp-block .inline-action-row .text-input,
+.vp-block .inline-action-row .select-input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
+.vp-block .inline-action-row button {
+  flex-shrink: 0;
+}
+
+.vault-file-foot {
+  flex-wrap: wrap;
+}
+
 .vp-block-head {
   display: flex;
   align-items: center;

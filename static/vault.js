@@ -28,12 +28,14 @@
   const vaultSelCount = document.getElementById("vaultSelCount");
   const vaultSelClearBtn = document.getElementById("vaultSelClearBtn");
   const vaultBulkMoveSelect = document.getElementById("vaultBulkMoveSelect");
+  const vaultBulkResortBtn = document.getElementById("vaultBulkResortBtn");
   const vaultBulkZipBtn = document.getElementById("vaultBulkZipBtn");
   const vaultBulkTrashBtn = document.getElementById("vaultBulkTrashBtn");
   const vaultEmptyState = document.getElementById("vaultEmptyState");
   const vaultFilesContainer = document.getElementById("vaultFilesContainer");
 
   const vaultDeviceBtn = document.getElementById("vaultDeviceBtn");
+  const vaultResortAllBtn = document.getElementById("vaultResortAllBtn");
   const vaultDuplicatesBtn = document.getElementById("vaultDuplicatesBtn");
   const vaultActivityBtn = document.getElementById("vaultActivityBtn");
   const vaultZipBtn = document.getElementById("vaultZipBtn");
@@ -487,6 +489,28 @@
         foot.appendChild(resBtn);
         foot.appendChild(delBtn);
       } else {
+        const resortBtn = document.createElement("button");
+        resortBtn.type = "button";
+        resortBtn.className = "ghost-dark-btn";
+        resortBtn.textContent = "Re-sort";
+        resortBtn.title = "Re-run smart sorter on this file";
+        resortBtn.addEventListener("click", async () => {
+          resortBtn.disabled = true;
+          resortBtn.textContent = "Sorting…";
+          try {
+            const { res, data } = await api(`/api/vault/files/${encodeURIComponent(f.id)}/resort`, { method: "POST" });
+            if (!res.ok) setError(data.error || "Re-sort failed.");
+            else {
+              setNotice(`Re-sorted "${f.name}" → "${data.folder_name}". ${data.reason || ""}`);
+              await refresh();
+            }
+          } catch {
+            setError("Network error while re-sorting file.");
+          } finally {
+            resortBtn.disabled = false;
+            resortBtn.textContent = "Re-sort";
+          }
+        });
         const trBtn = document.createElement("button");
         trBtn.type = "button";
         trBtn.className = "text-btn";
@@ -502,6 +526,7 @@
             refresh();
           }
         });
+        foot.appendChild(resortBtn);
         foot.appendChild(trBtn);
       }
 
@@ -962,6 +987,46 @@
     });
   }
 
+  async function resortFileIds(ids, btnEl, labelPrefix) {
+    if (!ids.length) return;
+    if (btnEl) btnEl.disabled = true;
+    clearAlerts();
+    setNotice(`${labelPrefix} ${ids.length} file${ids.length === 1 ? "" : "s"}…`);
+    let ok = 0;
+    let lastFolder = "";
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(id)}/resort`, { method: "POST" });
+        if (res.ok) {
+          ok++;
+          lastFolder = data.folder_name || lastFolder;
+        } else {
+          failed++;
+        }
+      } catch {
+        failed++;
+      }
+    }
+    if (btnEl) btnEl.disabled = false;
+    let msg = `Re-sorted ${ok} file${ok === 1 ? "" : "s"}`;
+    if (ok === 1 && lastFolder) msg += ` → "${lastFolder}"`;
+    if (failed > 0) msg += ` (${failed} failed)`;
+    setNotice(msg);
+    await refresh();
+  }
+
+  if (vaultResortAllBtn) {
+    vaultResortAllBtn.addEventListener("click", async () => {
+      const targetIds = files.filter((f) => !f.trashed).map((f) => f.id);
+      if (!targetIds.length) {
+        setNotice("No files to re-sort yet.");
+        return;
+      }
+      await resortFileIds(targetIds, vaultResortAllBtn, "Re-sorting");
+    });
+  }
+
   if (vaultDuplicatesBtn) {
     vaultDuplicatesBtn.addEventListener("click", async () => {
       setNotice("Scanning Vault files for exact SHA-256 duplicates…");
@@ -1032,6 +1097,14 @@
       selectedIds.clear();
       setNotice("Moved selected files.");
       refresh();
+    });
+  }
+
+  if (vaultBulkResortBtn) {
+    vaultBulkResortBtn.addEventListener("click", async () => {
+      const targetIds = Array.from(selectedIds);
+      if (!targetIds.length) return;
+      await resortFileIds(targetIds, vaultBulkResortBtn, "Re-sorting");
     });
   }
 
