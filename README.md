@@ -9,7 +9,7 @@ A **100% offline, database-less, zero-retention** local file converter, compress
 ## Local File System Layout
 
 ```text
-C:\LocalFileConverter-Local\
+C:\LocalFileConverter\local\
 ├── app.py                        # Starlette/Uvicorn offline backend (no DB, no auth)
 ├── requirements.txt              # Minimal local-only Python dependencies
 ├── static\
@@ -37,13 +37,13 @@ C:\LocalFileConverter-Local\
 ### Manual Launch
 
 ```powershell
-C:\Python315\python.exe C:\LocalFileConverter-Local\app.py --host 127.0.0.1 --open-browser
+C:\Python315\python.exe C:\LocalFileConverter\local\app.py --host 127.0.0.1 --open-browser
 ```
 
 ### Environment Check
 
 ```powershell
-C:\Python315\python.exe C:\LocalFileConverter-Local\scripts\check_env.py
+C:\Python315\python.exe C:\LocalFileConverter\local\scripts\check_env.py
 ```
 
 ## Git Version Control (All Versions Kept in One Repo)
@@ -52,8 +52,8 @@ Both editions are version-controlled in the private GitHub repository `https://g
 
 | Branch / Tag | Purpose | Folder on This PC |
 | --- | --- | --- |
-| `main` (`v2.0-web-auth-db`) | **Live Web Edition** (Render + Neon Postgres + Email Sign-In/Sign-Up + Retention) | `C:\LocalFileConverter` |
-| `local-offline` (`v1.1-local-standalone`) | **Local Standalone PC Edition** (No DB, No Auth, Local Launchers) | `C:\LocalFileConverter-Local` |
+| `main` (`v2.0-web-auth-db`) | **Live Web Edition** (Render + Neon Postgres + Email Sign-In/Sign-Up + Retention) | `C:\LocalFileConverter\web` |
+| `local-offline` (`v1.1-local-standalone`) | **Local Standalone PC Edition** (No DB, No Auth, Local Launchers) | `C:\LocalFileConverter\local` |
 | Tag `v1.0-zero-retention` | Original zero-retention baseline before DB/auth changes (`0f3a69c`) | — |
 
 Keeping `main` and `local-offline` in separate folders ensures local changes never accidentally affect the live web deployment on `main`.
@@ -67,7 +67,7 @@ git tag -l -n1
 git log --all --oneline --decorate
 
 # Pull updates for the local edition
-git -C C:\LocalFileConverter-Local pull origin local-offline
+git -C C:\LocalFileConverter\local pull origin local-offline
 
 # Check out any historical version safely into a separate folder
 git clone --branch v1.0-zero-retention https://github.com/ssdeb-create/file-lock-json.git C:\LFC-v1
