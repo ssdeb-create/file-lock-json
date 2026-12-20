@@ -106,6 +106,21 @@ if _fly_app:
 GOOGLE_SITE_VERIFICATION = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("LFC_GOOGLE_SITE_VERIFICATION", "").strip())
 TRUST_PROXY_IP = os.environ.get("LFC_TRUST_PROXY_IP", "false").strip().lower() in {"1", "true", "yes"}
 STRICT_IP_BINDING = os.environ.get("LFC_STRICT_IP_BINDING", "true").strip().lower() in {"1", "true", "yes"}
+PUBLIC_BASE_URL = os.environ.get("LFC_PUBLIC_BASE_URL", "").strip().rstrip("/")
+_ALLOWED_ORIGINS: set[str] = set()
+for _env_o in os.environ.get("LFC_ALLOWED_ORIGINS", "").split(","):
+    _cleaned_o = _env_o.strip().rstrip("/").lower()
+    if _cleaned_o:
+        _ALLOWED_ORIGINS.add(_cleaned_o)
+_ALLOWED_ORIGIN_PATTERNS: list[re.Pattern[str]] = []
+for _env_pat in os.environ.get("LFC_ALLOWED_ORIGIN_PATTERNS", "").split(","):
+    _cleaned_pat = _env_pat.strip()
+    if _cleaned_pat:
+        try:
+            _ALLOWED_ORIGIN_PATTERNS.append(re.compile(_cleaned_pat, re.IGNORECASE))
+        except re.error:
+            pass
+_DIRECT_CORS_PREFIXES = ("/api/session", "/api/convert", "/api/compress", "/api/expand", "/api/merge", "/api/download/")
 _REAPER_STOP = threading.Event()
 
 AUTH_COOKIE_NAME = "lfc_auth"
@@ -2802,7 +2817,7 @@ async def ws_ticket(websocket: WebSocket):
         return
 
     origin = websocket.headers.get("origin", "").strip()
-    if origin and urllib.parse.urlparse(origin).netloc.lower() != host_hdr.strip().lower():
+    if origin and not _is_same_or_allowed_origin(origin, host_hdr):
         await websocket.close(code=1008)
         return
 
@@ -2925,6 +2940,8 @@ def _is_https_request(request) -> bool:
 
 
 def _get_base_url(request) -> str:
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
     host_hdr = request.headers.get("host", "127.0.0.1:8765").strip()
     scheme = "https" if _is_https_request(request) else "http"
     return f"{scheme}://{host_hdr}"
@@ -2953,12 +2970,35 @@ def _clear_auth_cookie(response: Response, request) -> None:
 
 def _get_authenticated_user(request) -> dict[str, Any] | None:
     tok = request.cookies.get(AUTH_COOKIE_NAME, "").strip()
-    if not tok:
-        return None
+    if tok:
+        try:
+            user = AUTH_SERVICE.get_user_by_session(tok)
+            if user is not None:
+                return user
+        except Exception:
+            pass
+    return None
+
+
+def _get_job_authenticated_user(request) -> dict[str, Any] | None:
+    user = _get_authenticated_user(request)
+    if user is not None:
+        return user
+    upload_tok = request.headers.get("x-upload-auth", "").strip()
+    if upload_tok:
+        return AUTH_SERVICE.get_user_by_upload_token(upload_tok)
+    return None
+
+
+async def api_auth_upload_token(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
     try:
-        return AUTH_SERVICE.get_user_by_session(tok)
-    except Exception:
-        return None
+        token, exp = AUTH_SERVICE.issue_upload_token(user["id"], ttl_seconds=600)
+        return JSONResponse({"upload_token": token, "expires_at": exp})
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
 
 
 async def api_auth_status(request):
@@ -3243,7 +3283,7 @@ async def _run_protected_job(
     if not _check_rate_limit(client_ip, "process", 40, 60.0):
         raise ValueError("Rate limit exceeded. Please wait a moment before submitting more files.")
 
-    auth_user = await run_in_threadpool(_get_authenticated_user, request)
+    auth_user = await run_in_threadpool(_get_job_authenticated_user, request)
     exact_input_filenames = [
         re.sub(r"[\x00-\x1f\x7f]", "", Path(uf.filename or "file").name)[:255] or "file"
         for uf in uploads
@@ -3554,6 +3594,7 @@ routes = [
     Route("/sitemap.xml", sitemap_xml, methods=["GET"]),
     Route("/api/health", health, methods=["GET"]),
     Route("/api/auth/status", api_auth_status, methods=["GET"]),
+    Route("/api/auth/upload-token", api_auth_upload_token, methods=["GET"]),
     Route("/api/auth/register", api_auth_register, methods=["POST"]),
     Route("/api/auth/resend-verification", api_auth_resend_verification, methods=["POST"]),
     Route("/api/auth/verify", api_auth_verify, methods=["POST"]),
@@ -3589,6 +3630,47 @@ def _extract_hostname(host_header: str) -> str:
     return h.split(":", 1)[0]
 
 
+def _normalize_origin(origin: str) -> str:
+    parsed = urllib.parse.urlparse((origin or "").strip())
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _is_allowed_external_origin(origin: str) -> bool:
+    norm = _normalize_origin(origin)
+    if not norm:
+        return False
+    if norm in _ALLOWED_ORIGINS:
+        return True
+    return any(pat.match(norm) for pat in _ALLOWED_ORIGIN_PATTERNS)
+
+
+def _is_same_or_allowed_origin(origin: str, host_hdr: str) -> bool:
+    parsed = urllib.parse.urlparse((origin or "").strip())
+    if parsed.netloc.lower() and parsed.netloc.lower() == host_hdr.strip().lower():
+        return True
+    return _is_allowed_external_origin(origin)
+
+
+def _is_direct_cors_path(path: str) -> bool:
+    return any(path == p or path.startswith(p) for p in _DIRECT_CORS_PREFIXES)
+
+
+def _apply_cors_headers(response: Response, origin: str) -> None:
+    norm = _normalize_origin(origin)
+    if not norm:
+        return
+    response.headers["Access-Control-Allow-Origin"] = norm
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = (
+        "Content-Type, X-Requested-With, X-Session-Id, X-Session-Token, X-Upload-Auth"
+    )
+    response.headers["Access-Control-Max-Age"] = "600"
+    response.headers["Vary"] = "Origin"
+    response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+
+
 class _SecurityMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         path = request.url.path
@@ -3600,18 +3682,29 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         if hostname not in _ALLOWED_HOSTNAMES:
             return JSONResponse({"error": "Blocked untrusted Host header."}, status_code=403)
 
+        origin = request.headers.get("origin", "").strip()
+        is_direct_cors = _is_direct_cors_path(path)
+        allowed_ext_origin = bool(origin and _is_allowed_external_origin(origin))
+
+        if request.method == "OPTIONS" and is_direct_cors:
+            if not allowed_ext_origin:
+                return JSONResponse({"error": "Cross-origin preflight blocked."}, status_code=403)
+            preflight = Response(status_code=204)
+            _apply_cors_headers(preflight, origin)
+            return preflight
+
         if path.startswith("/api/"):
             sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
             if sec_fetch and sec_fetch != "same-origin":
-                return JSONResponse({"error": "Cross-site API request blocked."}, status_code=403)
+                if not (is_direct_cors and allowed_ext_origin):
+                    return JSONResponse({"error": "Cross-site API request blocked."}, status_code=403)
 
-            origin = request.headers.get("origin", "").strip()
             if origin:
-                if urllib.parse.urlparse(origin).netloc.lower() != host_hdr.strip().lower():
+                if not _is_same_or_allowed_origin(origin, host_hdr):
                     return JSONResponse({"error": "Cross-origin API request blocked."}, status_code=403)
             else:
                 referer = request.headers.get("referer", "").strip()
-                if referer and urllib.parse.urlparse(referer).netloc.lower() != host_hdr.strip().lower():
+                if referer and not _is_same_or_allowed_origin(referer, host_hdr):
                     return JSONResponse({"error": "Cross-site Referer blocked."}, status_code=403)
 
             if path != "/api/session/wipe":
@@ -3624,6 +3717,8 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        if is_direct_cors and allowed_ext_origin:
+            _apply_cors_headers(response, origin)
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         response.headers["Content-Security-Policy"] = (
             f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "

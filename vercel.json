@@ -1,0 +1,49 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "echo skip-npm-install",
+  "buildCommand": "node scripts/build_vercel_frontend.mjs",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/api/auth/:path*",
+      "destination": "https://file-lock-json.onrender.com/api/auth/:path*"
+    },
+    {
+      "source": "/api/history",
+      "destination": "https://file-lock-json.onrender.com/api/history"
+    },
+    {
+      "source": "/api/history/:path*",
+      "destination": "https://file-lock-json.onrender.com/api/history/:path*"
+    },
+    {
+      "source": "/api/health",
+      "destination": "https://file-lock-json.onrender.com/api/health"
+    },
+    {
+      "source": "/verify-email",
+      "destination": "https://file-lock-json.onrender.com/verify-email"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "X-Frame-Options", "value": "DENY" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Referrer-Policy", "value": "no-referrer" },
+        { "key": "Cross-Origin-Opener-Policy", "value": "same-origin" },
+        { "key": "Cross-Origin-Resource-Policy", "value": "same-origin" },
+        { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
+        { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" },
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' https://file-lock-json.onrender.com wss://file-lock-json.onrender.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+        },
+        { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate, max-age=0" },
+        { "key": "Pragma", "value": "no-cache" }
+      ]
+    }
+  ]
+}

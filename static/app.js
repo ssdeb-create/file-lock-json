@@ -1,5 +1,12 @@
 (() => {
   const IMAGE_EXTS = new Set(["jpg", "jpeg", "png"]);
+  const DIRECT_BACKEND = (document.querySelector('meta[name="lfc-backend-url"]')?.content || "").trim().replace(/\/+$/, "");
+  const directUrl = (path) => (DIRECT_BACKEND && path.startsWith("/") ? `${DIRECT_BACKEND}${path}` : path);
+  const wsBaseUrl = () => {
+    if (DIRECT_BACKEND) return DIRECT_BACKEND.replace(/^http/i, "ws");
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}`;
+  };
   let mode = "convert";
   let selectedFormat = "pdf";
   let selectedMergeFormat = "pdf";
@@ -547,8 +554,7 @@
     if (!tabSessionId || !tabSessionToken || window.location.protocol === "file:") return;
     if (ticketWs && (ticketWs.readyState === WebSocket.OPEN || ticketWs.readyState === WebSocket.CONNECTING)) return;
     try {
-      const proto = window.location.protocol === "https:" ? "wss://" : "ws://";
-      const ws = new WebSocket(`${proto}${window.location.host}/api/ws/ticket`);
+      const ws = new WebSocket(`${wsBaseUrl()}/api/ws/ticket`);
       ticketWs = ws;
       ws.addEventListener("open", () => {
         if (!tabSessionId || !tabSessionToken) {
@@ -593,7 +599,7 @@
     }
     if (sessionInitPromise) return sessionInitPromise;
     sessionInitPromise = (async () => {
-      const res = await fetch("/api/session", {
+      const res = await fetch(directUrl("/api/session"), {
         method: "POST",
         headers: { "X-Requested-With": "LocalFileStudio" },
         cache: "no-store",
@@ -618,7 +624,7 @@
   async function pingSession() {
     if (!tabSessionId || !tabSessionToken || window.location.protocol === "file:") return;
     try {
-      const res = await fetch("/api/session/ping", {
+      const res = await fetch(directUrl("/api/session/ping"), {
         method: "POST",
         headers: authHeaders(),
         cache: "no-store",
@@ -645,7 +651,7 @@
     closeTicketWebSocket();
     if (!sid || !tok || window.location.protocol === "file:") return;
     try {
-      fetch("/api/session/wipe", {
+      fetch(directUrl("/api/session/wipe"), {
         method: "POST",
         keepalive: true,
         headers: {
@@ -660,9 +666,9 @@
     try {
       if (navigator.sendBeacon) {
         const blob = new Blob([JSON.stringify({ session_id: sid, session_token: tok })], {
-          type: "application/json",
+          type: DIRECT_BACKEND ? "text/plain" : "application/json",
         });
-        navigator.sendBeacon("/api/session/wipe", blob);
+        navigator.sendBeacon(directUrl("/api/session/wipe"), blob);
       }
     } catch {}
   }
@@ -694,7 +700,7 @@
     renderQueue();
     if (sid && tok) {
       try {
-        await fetch("/api/session/wipe", {
+        await fetch(directUrl("/api/session/wipe"), {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -721,10 +727,11 @@
     }
     try {
       const isHistoryUrl = url.startsWith("/api/history/");
+      const targetUrl = isHistoryUrl ? url : directUrl(url);
       if (!isHistoryUrl && (!tabSessionId || !tabSessionToken)) {
         throw new Error("Session expired or wiped for privacy. Re-process files to download.");
       }
-      const res = await fetch(url, {
+      const res = await fetch(targetUrl, {
         method: "GET",
         headers: isHistoryUrl ? { "X-Requested-With": "LocalFileStudio" } : authHeaders(),
         cache: "no-store",
@@ -1200,9 +1207,26 @@
 
       await ensureSession();
 
-      const res = await fetch(endpoint, {
+      const extraHeaders = {};
+      if (DIRECT_BACKEND && currentUser) {
+        try {
+          const tokRes = await fetch("/api/auth/upload-token", {
+            method: "GET",
+            headers: { "X-Requested-With": "LocalFileStudio" },
+            cache: "no-store",
+          });
+          if (tokRes.ok) {
+            const tokData = await tokRes.json();
+            if (tokData.upload_token) {
+              extraHeaders["X-Upload-Auth"] = tokData.upload_token;
+            }
+          }
+        } catch {}
+      }
+
+      const res = await fetch(directUrl(endpoint), {
         method: "POST",
-        headers: authHeaders(),
+        headers: authHeaders(extraHeaders),
         body: fd,
         cache: "no-store",
       });

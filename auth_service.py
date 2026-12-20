@@ -146,10 +146,12 @@ class AuthRetentionService:
             self._pw_key = _derive_subkey(self._master_secret_bytes, b"lfc-password-enc-v1")
             self._file_key = _derive_subkey(self._master_secret_bytes, b"lfc-retained-file-enc-v1")
             self._hmac_key = _derive_subkey(self._master_secret_bytes, b"lfc-verification-hmac-v1")
+            self._upload_auth_key = _derive_subkey(self._master_secret_bytes, b"lfc-upload-auth-v1")
         else:
             self._pw_key = b""
             self._file_key = b""
             self._hmac_key = b""
+            self._upload_auth_key = b""
 
     def _load_master_secret(self, explicit: str | None) -> bytes:
         raw = (explicit if explicit is not None else os.environ.get("LFC_AUTH_MASTER_KEY", "")).strip()
@@ -451,6 +453,45 @@ class AuthRetentionService:
         if not raw_token:
             return
         self.db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (self._hash_token(raw_token),))
+
+    def issue_upload_token(self, user_id: str, ttl_seconds: int = 600) -> tuple[str, float]:
+        self._require_ready()
+        exp = time.time() + max(60, min(1800, int(ttl_seconds)))
+        payload = json.dumps({"uid": str(user_id), "exp": exp}, separators=(",", ":")).encode("utf-8")
+        p_b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        sig = hmac.new(self._upload_auth_key, p_b64.encode("ascii"), hashlib.sha256).digest()
+        s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+        return f"{p_b64}.{s_b64}", exp
+
+    def get_user_by_upload_token(self, raw_token: str) -> dict[str, Any] | None:
+        if not raw_token or not self.is_ready():
+            return None
+        try:
+            p_b64, s_b64 = raw_token.strip().split(".", 1)
+            expected_sig = hmac.new(self._upload_auth_key, p_b64.encode("ascii"), hashlib.sha256).digest()
+            expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+            if not hmac.compare_digest(s_b64, expected_b64):
+                return None
+            padded = p_b64 + "=" * (-len(p_b64) % 4)
+            data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+            uid = str(data.get("uid", "")).strip()
+            exp = float(data.get("exp", 0))
+            if not uid or time.time() >= exp:
+                return None
+            row = self.db.fetchone(
+                "SELECT id, email, is_verified, created_at FROM users WHERE id = ?",
+                (uid,),
+            )
+            if not row or not bool(row["is_verified"]):
+                return None
+            return {
+                "id": row["id"],
+                "email": row["email"],
+                "is_verified": bool(row["is_verified"]),
+                "created_at": float(row["created_at"]),
+            }
+        except Exception:
+            return None
 
     def send_forgot_password(self, raw_email: str, base_url: str) -> dict[str, Any]:
         self._require_ready()
