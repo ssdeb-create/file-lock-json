@@ -3,564 +3,623 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Zero-retention guest mode or verified sign-in file converter, compressor, exact-size expander, and lossless merger for JPG, JPEG, PNG, PDF, DOC, and DOCX." />
+  <meta name="description" content="Convert, compress, resize, and merge JPG, PNG, PDF, DOC, and DOCX files privately in a calm, clean workspace." />
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
-  <title>Local File Studio — Converter, Compressor, Expander &amp; Merger</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261220-auth3" />
+  <title>File Studio — Convert, Optimize &amp; Organize Documents</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261221-calm1" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-            <polyline points="14 2 14 8 20 8"/>
-            <path d="M9 15l2 2 4-4"/>
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/>
+            <polyline points="14 2 14 7 19 7"/>
+            <line x1="9" y1="13" x2="15" y2="13"/>
+            <line x1="9" y1="17" x2="13" y2="17"/>
           </svg>
         </div>
-        <div>
-          <h1>Local File Studio</h1>
-          <p class="subtitle">Converter, Compressor, Expander &amp; Lossless Merger</p>
+        <div class="brand-copy">
+          <h1>File Studio</h1>
+          <p class="subtitle">Document workspace</p>
         </div>
       </div>
 
       <div class="topbar-right">
-        <span id="offlineBadge" class="status-pill">
-          <span class="dot"></span> Zero-Retention Encrypted
+        <span id="offlineBadge" class="status-pill" aria-live="polite">
+          <span class="dot"></span> Private session
         </span>
-        <span id="accountBadge" class="account-pill">Guest Mode</span>
+        <span id="accountBadge" class="account-pill">Guest</span>
         <button id="openAuthBtn" class="ghost-btn hidden" type="button">Sign In / Sign Up</button>
-        <button id="jumpHistoryBtn" class="ghost-btn hidden" type="button">History (7d)</button>
-        <button id="openChangePwBtn" class="ghost-btn hidden" type="button">Change Password</button>
-        <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign Out</button>
-        <button id="infoBtn" class="ghost-btn" type="button">Privacy &amp; Hosting Info</button>
+        <button id="jumpHistoryBtn" class="ghost-btn hidden" type="button">Activity</button>
+        <button id="openChangePwBtn" class="ghost-btn hidden" type="button">Password</button>
+        <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign out</button>
+        <button id="infoBtn" class="ghost-btn" type="button">Privacy</button>
       </div>
     </div>
   </header>
 
   <main class="container">
-    <!-- SIGN IN / SIGN UP / CONTINUE AS GUEST GATE -->
-    <section id="authGateCard" class="workspace-card auth-gate-card">
-      <div class="auth-gate-head">
-        <div>
-          <h2>Sign In / Sign Up — or Continue as Guest</h2>
-          <p class="subtitle-dark">
-            Returning users can <strong>Sign In</strong> and 1st-time users can <strong>Sign Up</strong> with a verified email to keep <strong>7-day task history</strong> &amp; <strong>1-day download retention</strong> for created files
-            (uploaded files are <strong>never</strong> stored). Or continue as Guest for instant tab-close wipe.
-          </p>
+    <!-- SIGN IN / SIGN UP / GUEST WELCOME -->
+    <section id="authGateCard" class="auth-shell">
+      <div class="auth-intro">
+        <span class="eyebrow">Calm &amp; Private</span>
+        <h2>Sign In / Sign Up</h2>
+        <p class="auth-lead">
+          Manage your PDFs, Word documents, and images in one quiet workspace. Original uploads are always removed right after processing.
+        </p>
+        <ul class="trust-list">
+          <li>
+            <span class="trust-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            </span>
+            <span><strong>Originals never kept</strong> — deleted immediately once your output is ready.</span>
+          </li>
+          <li>
+            <span class="trust-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+            </span>
+            <span><strong>With an account</strong> — keep a 7-day activity log and re-download finished files for 24 hours.</span>
+          </li>
+          <li>
+            <span class="trust-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg>
+            </span>
+            <span><strong>As a guest</strong> — everything clears automatically the moment you close the tab.</span>
+          </li>
+        </ul>
+
+        <div class="guest-row">
+          <button id="continueGuestBtn" type="button" class="guest-btn">
+            Continue as Guest
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="13 6 19 12 13 18"/></svg>
+          </button>
+          <span class="guest-caption">No account required · Auto-clears on close</span>
         </div>
       </div>
 
-      <div id="authNoticeBox" class="alert-success hidden" role="status"></div>
-      <div id="authErrorBox" class="alert-error hidden" role="alert"></div>
+      <div class="auth-forms-wrap">
+        <div id="authNoticeBox" class="alert-success hidden" role="status"></div>
+        <div id="authErrorBox" class="alert-error hidden" role="alert"></div>
 
-      <div class="auth-dual-grid">
-        <!-- SIGN IN VIEW (2 data entry boxes + Forgot Password) -->
-        <div id="authLoginView" class="auth-panel auth-col-card">
-          <div class="auth-col-head">
-            <h3>Sign In</h3>
-            <span class="auth-col-badge">Returning Users</span>
-          </div>
-          <form id="loginForm" class="auth-form" novalidate>
-            <div class="opt-field">
-              <label for="loginEmailInput">Email ID (User ID)</label>
-              <input id="loginEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
+        <div class="auth-dual-grid">
+          <div id="authLoginView" class="auth-col-card">
+            <div class="auth-col-head">
+              <h3>Sign in</h3>
+              <span class="auth-col-badge">Returning</span>
             </div>
-            <div class="opt-field">
-              <label for="loginPasswordInput">Password</label>
-              <div class="pw-input-wrap">
-                <input id="loginPasswordInput" class="text-input" type="password" autocomplete="current-password" placeholder="16+ chars password" required />
-                <button id="loginPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+            <form id="loginForm" class="auth-form" novalidate>
+              <div class="opt-field">
+                <label for="loginEmailInput">Email address</label>
+                <input id="loginEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
+              </div>
+              <div class="opt-field">
+                <label for="loginPasswordInput">Password</label>
+                <div class="pw-input-wrap">
+                  <input id="loginPasswordInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter your password" required />
+                  <button id="loginPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+                </div>
+              </div>
+              <div class="auth-actions-row">
+                <button id="loginSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign in</button>
+                <button id="forgotPwToggleBtn" type="button" class="text-btn">Forgot password?</button>
+              </div>
+            </form>
+
+            <div id="forgotPwBox" class="sub-auth-box hidden">
+              <div class="sub-auth-head">
+                <strong>Recover password</strong>
+                <button id="forgotPwCancelBtn" type="button" class="text-btn">Close</button>
+              </div>
+              <p class="helper-note mt-0">Enter your verified email and we'll send your password to your inbox.</p>
+              <div class="inline-action-row">
+                <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
+                <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send email</button>
               </div>
             </div>
-            <div class="auth-actions-row">
-              <button id="loginSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign In</button>
-              <button id="forgotPwToggleBtn" type="button" class="text-btn">Forgot Password?</button>
-            </div>
-          </form>
-
-          <div id="forgotPwBox" class="sub-auth-box hidden">
-            <div class="sub-auth-head">
-              <strong>Forgot Password</strong>
-              <button id="forgotPwCancelBtn" type="button" class="text-btn">Close</button>
-            </div>
-            <p class="helper-note mt-0">Enter your verified Email ID and we will send your password from our no-reply mailer.</p>
-            <div class="inline-action-row">
-              <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
-              <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send Password to Mail</button>
-            </div>
           </div>
-        </div>
 
-        <!-- SIGN UP VIEW (1st-Time Users) -->
-        <div id="authRegisterView" class="auth-panel auth-col-card">
-          <div class="auth-col-head">
-            <h3>Sign Up</h3>
-            <span class="auth-col-badge new-user">1st-Time Users</span>
-          </div>
-          <form id="registerForm" class="auth-form" novalidate>
-            <div class="opt-field">
-              <label for="regEmailInput">Email ID (Verified via no-reply mail)</label>
-              <input id="regEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
+          <div id="authRegisterView" class="auth-col-card">
+            <div class="auth-col-head">
+              <h3>Create account</h3>
+              <span class="auth-col-badge new-user">New</span>
             </div>
-            <div class="opt-field">
-              <label for="regPasswordInput">Password (16+ characters)</label>
-              <div class="pw-input-wrap">
-                <input id="regPasswordInput" class="text-input" type="password" autocomplete="new-password" placeholder="At least 16 chars (Aa1!)" required />
-                <button id="regPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+            <form id="registerForm" class="auth-form" novalidate>
+              <div class="opt-field">
+                <label for="regEmailInput">Email address</label>
+                <input id="regEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
               </div>
+              <div class="opt-field">
+                <label for="regPasswordInput">Password</label>
+                <div class="pw-input-wrap">
+                  <input id="regPasswordInput" class="text-input" type="password" autocomplete="new-password" placeholder="16+ characters" required />
+                  <button id="regPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+                </div>
+              </div>
+              <div class="opt-field">
+                <label for="regConfirmInput">Confirm password</label>
+                <input id="regConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
+              </div>
+
+              <ul id="pwRulesList" class="pw-rules">
+                <li id="ruleLen">16+ characters</li>
+                <li id="ruleUpper">Uppercase</li>
+                <li id="ruleLower">Lowercase</li>
+                <li id="ruleDigit">Number</li>
+                <li id="ruleSpecial">Symbol</li>
+              </ul>
+
+              <div class="auth-actions-row">
+                <button id="regSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Create account</button>
+                <button id="showVerifyBtn" type="button" class="text-btn">Have a code?</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div id="verifyEmailBox" class="sub-auth-box hidden">
+          <div class="sub-auth-head">
+            <strong>Verify your email</strong>
+            <button id="hideVerifyBtn" type="button" class="text-btn">Close</button>
+          </div>
+          <p class="helper-note mt-0">Enter the 6-digit code sent to your inbox, or open the link in that email.</p>
+          <div class="auth-fields-grid mt-12">
+            <div class="opt-field">
+              <label for="verifyEmailInput">Email address</label>
+              <input id="verifyEmailInput" class="text-input" type="email" placeholder="you@example.com" />
             </div>
             <div class="opt-field">
-              <label for="regConfirmInput">Confirm Password</label>
-              <input id="regConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
+              <label for="verifyCodeInput">Verification code</label>
+              <input id="verifyCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
             </div>
-
-            <ul id="pwRulesList" class="pw-rules">
-              <li id="ruleLen">16+ chars</li>
-              <li id="ruleUpper">Uppercase (A-Z)</li>
-              <li id="ruleLower">Lowercase (a-z)</li>
-              <li id="ruleDigit">Digit (0-9)</li>
-              <li id="ruleSpecial">Special (!@#...)</li>
-            </ul>
-
-            <div class="auth-actions-row">
-              <button id="regSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign Up &amp; Send Verification Mail</button>
-              <button id="showVerifyBtn" type="button" class="text-btn">Have a code?</button>
-            </div>
-          </form>
-        </div>
-      </div>
-
-      <!-- EMAIL VERIFICATION CODE BOX -->
-      <div id="verifyEmailBox" class="sub-auth-box hidden">
-        <div class="sub-auth-head">
-          <strong>Verify Your Email ID</strong>
-          <button id="hideVerifyBtn" type="button" class="text-btn">Close</button>
-        </div>
-        <p class="helper-note mt-0">Enter the 6-digit verification code sent from our no-reply email (or click the verification link in your inbox).</p>
-        <div class="auth-fields-grid mt-12">
-          <div class="opt-field">
-            <label for="verifyEmailInput">Email ID</label>
-            <input id="verifyEmailInput" class="text-input" type="email" placeholder="you@example.com" />
           </div>
-          <div class="opt-field">
-            <label for="verifyCodeInput">6-Digit Verification Code</label>
-            <input id="verifyCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+          <div class="auth-actions-row mt-12">
+            <button id="verifyCodeBtn" type="button" class="primary-btn compact-btn">Verify &amp; sign in</button>
+            <button id="resendVerifyBtn" type="button" class="ghost-dark-btn">Resend code</button>
           </div>
         </div>
-        <div class="auth-actions-row">
-          <button id="verifyCodeBtn" type="button" class="primary-btn compact-btn">Verify Email &amp; Sign In</button>
-          <button id="resendVerifyBtn" type="button" class="ghost-dark-btn">Resend Verification Mail</button>
-        </div>
-      </div>
-
-      <div class="guest-divider"><span>or</span></div>
-
-      <div class="guest-row">
-        <button id="continueGuestBtn" type="button" class="guest-btn">
-          Continue as Guest (Zero-Retention • Delete on Tab Close)
-        </button>
       </div>
     </section>
 
-    <div id="workspaceSection" class="hidden">
-    <nav class="mode-tabs mode-tabs-4" role="tablist" aria-label="Tool Mode">
-      <button class="tab-btn active" data-mode="convert" type="button" role="tab" aria-selected="true">
-        <span class="tab-title">Convert Files</span>
-        <span class="tab-sub">JPG · JPEG · PNG · DOC · DOCX · PDF</span>
-      </button>
-      <button class="tab-btn" data-mode="compress" type="button" role="tab" aria-selected="false">
-        <span class="tab-title">Compress Files</span>
-        <span class="tab-sub">Presets or exact KB / MB limit</span>
-      </button>
-      <button class="tab-btn" data-mode="expand" type="button" role="tab" aria-selected="false">
-        <span class="tab-title">Expand Files</span>
-        <span class="tab-sub">Exact size required or upscale</span>
-      </button>
-      <button class="tab-btn" data-mode="merge" type="button" role="tab" aria-selected="false">
-        <span class="tab-title">Merge Files</span>
-        <span class="tab-sub">Combine JPG, JPEG, PNG, PDF, DOC</span>
-      </button>
-    </nav>
-
-    <section class="workspace-card">
-      <div class="job-title-bar">
-        <label for="jobTitleInput">Job Title <span class="label-hint">(saved to 7-day history when signed in; auto-named if blank)</span></label>
-        <input id="jobTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g., Passport Scan PDF Conversion (optional)" />
-      </div>
-
-      <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop files here or click to select">
-        <input id="fileInput" type="file" multiple accept=".jpg,.jpeg,.png,.doc,.docx,.pdf" hidden />
-        <div class="drop-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="17 8 12 3 7 8"/>
-            <line x1="12" y1="3" x2="12" y2="15"/>
-          </svg>
-        </div>
-        <h2>Drop files here, or <span class="browse-link">browse from PC</span></h2>
-        <p class="drop-hint">Supports <strong>JPG, JPEG, PNG, DOC, DOCX, PDF</strong> — single or multiple files</p>
-      </div>
-
-      <div id="fileQueueWrap" class="queue-wrap hidden">
-        <div class="queue-header">
-          <span id="queueCount" class="queue-count">0 files selected</span>
-          <button id="clearFilesBtn" class="text-btn" type="button">Clear all</button>
-        </div>
-        <ul id="fileList" class="file-list"></ul>
-      </div>
-
-      <!-- CONVERT PANEL -->
-      <div id="convertPanel" class="options-panel">
-        <div class="section-label">Convert To</div>
-        <div class="format-grid" role="radiogroup" aria-label="Convert target format">
-          <button type="button" class="fmt-pill active" data-fmt="pdf">PDF</button>
-          <button type="button" class="fmt-pill" data-fmt="jpg">JPG</button>
-          <button type="button" class="fmt-pill" data-fmt="jpeg">JPEG</button>
-          <button type="button" class="fmt-pill" data-fmt="png">PNG</button>
-          <button type="button" class="fmt-pill" data-fmt="doc">DOC</button>
-          <button type="button" class="fmt-pill" data-fmt="docx">DOCX</button>
-        </div>
-
-        <div class="sub-options">
-          <label id="mergeWrap" class="checkbox-card hidden">
-            <input id="mergeToggle" type="checkbox" checked />
-            <span>Combine multiple images into a single <strong id="mergeTargetLabel">PDF</strong></span>
-          </label>
-
-          <div id="pageSizeWrap" class="opt-field">
-            <label for="pageSizeSelect">PDF Page Layout</label>
-            <select id="pageSizeSelect">
-              <option value="fit" selected>Fit Page to Image</option>
-              <option value="a4">Standard A4</option>
-            </select>
-          </div>
-
-          <div id="dpiWrap" class="opt-field hidden">
-            <label for="dpiSelect">Render Resolution</label>
-            <select id="dpiSelect">
-              <option value="150">150 DPI (Fast, compact)</option>
-              <option value="200" selected>200 DPI (Sharp, balanced)</option>
-              <option value="300">300 DPI (Print quality)</option>
-            </select>
-          </div>
-
-          <div id="convQualityWrap" class="opt-field hidden">
-            <label for="convQualitySelect">JPG Output Quality</label>
-            <select id="convQualitySelect">
-              <option value="92" selected>High (92%)</option>
-              <option value="82">Balanced (82%)</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <!-- COMPRESS PANEL -->
-      <div id="compressPanel" class="options-panel hidden">
-        <div class="section-label">Compression Method</div>
-        <div class="sub-tabs" role="tablist" aria-label="Compression method">
-          <button type="button" class="sub-tab-btn active" data-cmode="preset">Quality Presets</button>
-          <button type="button" class="sub-tab-btn" data-cmode="target_size">Exact Target Size (KB / MB)</button>
-        </div>
-
-        <div id="presetCompBox">
-          <div class="preset-grid" role="radiogroup" aria-label="Compression preset">
-            <button type="button" class="preset-card" data-preset="light">
-              <strong>Light</strong>
-              <span>High fidelity, minimal visual change</span>
+    <!-- MAIN DASHBOARD SHELL -->
+    <div id="workspaceSection" class="dashboard-shell hidden">
+      <aside class="sidebar" aria-label="Workspace navigation">
+        <div class="sidebar-group">
+          <div class="sidebar-label">Tools</div>
+          <nav class="mode-tabs" role="tablist" aria-label="Document tools">
+            <button class="tab-btn active" data-mode="convert" type="button" role="tab" aria-selected="true">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Convert</span>
+                <span class="tab-sub">Change file format</span>
+              </span>
             </button>
-            <button type="button" class="preset-card active" data-preset="balanced">
-              <strong>Balanced <em>Recommended</em></strong>
-              <span>Big size savings with sharp visuals</span>
+            <button class="tab-btn" data-mode="compress" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Compress</span>
+                <span class="tab-sub">Reduce file size</span>
+              </span>
             </button>
-            <button type="button" class="preset-card" data-preset="maximum">
-              <strong>Maximum</strong>
-              <span>Smallest file size for easy sharing</span>
+            <button class="tab-btn" data-mode="expand" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Expand</span>
+                <span class="tab-sub">Match exact KB / MB</span>
+              </span>
             </button>
+            <button class="tab-btn" data-mode="merge" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="8" y="13" width="8" height="8" rx="1.5"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Merge</span>
+                <span class="tab-sub">Combine into one file</span>
+              </span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="sidebar-privacy">
+          <div class="sidebar-privacy-head">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Built for privacy</span>
+          </div>
+          <p>Original uploads are deleted immediately after processing finishes. Nothing is shared.</p>
+        </div>
+      </aside>
+
+      <div class="workspace-main">
+        <div class="workspace-head">
+          <div>
+            <h2 id="toolHeading">Convert files</h2>
+            <p id="toolSubheading" class="workspace-sub">Turn images, PDFs, and Word documents into another format cleanly.</p>
+          </div>
+          <div class="format-chips-inline" aria-label="Supported formats">
+            <span>JPG</span><span>PNG</span><span>PDF</span><span>DOC</span><span>DOCX</span>
+          </div>
+        </div>
+
+        <section class="workspace-card">
+          <div class="job-title-bar">
+            <label for="jobTitleInput">Title <span class="label-hint">Optional — helps label your recent activity</span></label>
+            <input id="jobTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g., Passport PDF" />
           </div>
 
-          <details class="advanced-box">
-            <summary>Custom quality &amp; resolution options</summary>
-            <div class="sub-options mt-12">
-              <label class="checkbox-card">
-                <input id="customModeToggle" type="checkbox" />
-                <span>Use custom settings instead of preset</span>
+          <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop files here or click to select">
+            <input id="fileInput" type="file" multiple accept=".jpg,.jpeg,.png,.doc,.docx,.pdf" hidden />
+            <div class="drop-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <h3>Drop files here, or <span class="browse-link">browse your device</span></h3>
+            <p class="drop-hint">JPG, JPEG, PNG, DOC, DOCX, or PDF · single or multiple files</p>
+          </div>
+
+          <div id="fileQueueWrap" class="queue-wrap hidden">
+            <div class="queue-header">
+              <span id="queueCount" class="queue-count">0 files selected</span>
+              <button id="clearFilesBtn" class="text-btn" type="button">Clear all</button>
+            </div>
+            <ul id="fileList" class="file-list"></ul>
+          </div>
+
+          <!-- CONVERT PANEL -->
+          <div id="convertPanel" class="options-panel">
+            <div class="section-label">Output format</div>
+            <div class="format-grid" role="radiogroup" aria-label="Convert target format">
+              <button type="button" class="fmt-pill active" data-fmt="pdf">PDF</button>
+              <button type="button" class="fmt-pill" data-fmt="jpg">JPG</button>
+              <button type="button" class="fmt-pill" data-fmt="jpeg">JPEG</button>
+              <button type="button" class="fmt-pill" data-fmt="png">PNG</button>
+              <button type="button" class="fmt-pill" data-fmt="doc">DOC</button>
+              <button type="button" class="fmt-pill" data-fmt="docx">DOCX</button>
+            </div>
+
+            <div class="sub-options">
+              <label id="mergeWrap" class="checkbox-card hidden">
+                <input id="mergeToggle" type="checkbox" checked />
+                <span>Combine images into a single <strong id="mergeTargetLabel">PDF</strong></span>
               </label>
-              <div class="opt-field">
-                <label for="customQualityRange">Quality: <strong id="customQualityVal">68%</strong></label>
-                <input id="customQualityRange" type="range" min="15" max="95" value="68" />
+
+              <div id="pageSizeWrap" class="opt-field">
+                <label for="pageSizeSelect">PDF page size</label>
+                <select id="pageSizeSelect" class="select-input">
+                  <option value="fit" selected>Match image size</option>
+                  <option value="a4">A4 standard</option>
+                </select>
               </div>
-              <div class="opt-field">
-                <label for="maxDimSelect">Max Image Dimension</label>
-                <select id="maxDimSelect">
-                  <option value="0">Keep original dimensions</option>
-                  <option value="2560">2560 px (QHD)</option>
-                  <option value="1920" selected>1920 px (Full HD)</option>
-                  <option value="1280">1280 px (Compact)</option>
+
+              <div id="dpiWrap" class="opt-field hidden">
+                <label for="dpiSelect">Image clarity</label>
+                <select id="dpiSelect" class="select-input">
+                  <option value="150">Standard (150 DPI)</option>
+                  <option value="200" selected>Balanced (200 DPI)</option>
+                  <option value="300">Print ready (300 DPI)</option>
+                </select>
+              </div>
+
+              <div id="convQualityWrap" class="opt-field hidden">
+                <label for="convQualitySelect">JPG quality</label>
+                <select id="convQualitySelect" class="select-input">
+                  <option value="92" selected>High (92%)</option>
+                  <option value="82">Balanced (82%)</option>
                 </select>
               </div>
             </div>
-          </details>
-        </div>
-
-        <div id="targetSizeBox" class="target-size-box hidden">
-          <div class="target-input-row">
-            <div class="opt-field min-w-150">
-              <label for="targetSizeInput">Compress Each File Under</label>
-              <input id="targetSizeInput" class="num-input" type="number" min="1" step="any" value="100" />
-            </div>
-            <div class="opt-field min-w-100">
-              <label for="targetUnitSelect">Unit</label>
-              <select id="targetUnitSelect">
-                <option value="kb" selected>KB</option>
-                <option value="mb">MB</option>
-              </select>
-            </div>
-          </div>
-          <div class="quick-chips">
-            <span class="quick-label">Quick targets:</span>
-            <button type="button" class="chip-btn" data-val="50" data-unit="kb">50 KB</button>
-            <button type="button" class="chip-btn" data-val="100" data-unit="kb">100 KB</button>
-            <button type="button" class="chip-btn" data-val="200" data-unit="kb">200 KB</button>
-            <button type="button" class="chip-btn" data-val="500" data-unit="kb">500 KB</button>
-            <button type="button" class="chip-btn" data-val="1" data-unit="mb">1 MB</button>
-          </div>
-          <p class="helper-note">Automatically finds the highest quality &amp; resolution that fits under your target size (e.g., 1 MB → 100 KB or 50 KB).</p>
-        </div>
-      </div>
-
-      <!-- EXPAND PANEL -->
-      <div id="expandPanel" class="options-panel hidden">
-        <div class="section-label">Expansion Method</div>
-        <div class="sub-tabs" role="tablist" aria-label="Expansion method">
-          <button type="button" class="expand-sub-tab-btn active" data-emode="exact_size">Exact Size Required (KB / MB)</button>
-          <button type="button" class="expand-sub-tab-btn" data-emode="preset">Scale &amp; Quality Presets</button>
-        </div>
-
-        <div id="expandExactBox" class="target-size-box">
-          <div class="target-input-row">
-            <div class="opt-field min-w-165">
-              <label for="expandTargetSizeInput">Exact Size Required</label>
-              <input id="expandTargetSizeInput" class="num-input" type="number" min="1" step="any" value="500" />
-            </div>
-            <div class="opt-field min-w-100">
-              <label for="expandTargetUnitSelect">Unit</label>
-              <select id="expandTargetUnitSelect">
-                <option value="kb" selected>KB</option>
-                <option value="mb">MB</option>
-              </select>
-            </div>
-            <div class="opt-field min-w-205">
-              <label for="expandMatchModeSelect">Match Behavior</label>
-              <select id="expandMatchModeSelect">
-                <option value="exact" selected>Exact Size (= Target)</option>
-                <option value="at_least">Minimum Size (&#8805; Target)</option>
-              </select>
-            </div>
           </div>
 
-          <div class="quick-chips">
-            <span class="quick-label">Quick sizes:</span>
-            <button type="button" class="expand-chip-btn" data-val="50" data-unit="kb">50 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="100" data-unit="kb">100 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="200" data-unit="kb">200 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="500" data-unit="kb">500 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="1" data-unit="mb">1 MB</button>
-            <button type="button" class="expand-chip-btn" data-val="2" data-unit="mb">2 MB</button>
-            <button type="button" class="expand-chip-btn" data-val="5" data-unit="mb">5 MB</button>
-          </div>
-
-          <div class="sub-options">
-            <div class="opt-field min-w-270">
-              <label for="expandContentModeSelect">Content &amp; Resolution Handling</label>
-              <select id="expandContentModeSelect">
-                <option value="upscale" selected>Smart Upscale + Exact Fit (Higher Res)</option>
-                <option value="preserve">Preserve Original Dimensions / Layout</option>
-              </select>
+          <!-- COMPRESS PANEL -->
+          <div id="compressPanel" class="options-panel hidden">
+            <div class="section-label">Method</div>
+            <div class="sub-tabs" role="tablist" aria-label="Compression method">
+              <button type="button" class="sub-tab-btn active" data-cmode="preset">Quality presets</button>
+              <button type="button" class="sub-tab-btn" data-cmode="target_size">Target file size</button>
             </div>
-            <label class="checkbox-card mt-18">
-              <input id="expandShrinkToggle" type="checkbox" />
-              <span>Fit exact size even if original is already larger</span>
-            </label>
-          </div>
 
-          <p class="helper-note">Expands <strong>JPG, JPEG, PNG, PDF, DOC, and DOCX</strong> to your exact required file size while keeping every output 100% valid and openable.</p>
-        </div>
-
-        <div id="expandPresetBox" class="hidden">
-          <div class="preset-grid" role="radiogroup" aria-label="Expansion preset">
-            <button type="button" class="expand-preset-card" data-epreset="moderate">
-              <strong>Moderate (1.5&#215;)</strong>
-              <span>1.5&#215; resolution &amp; high quality (95%)</span>
-            </button>
-            <button type="button" class="expand-preset-card active" data-epreset="high">
-              <strong>High (2&#215;) <em>Recommended</em></strong>
-              <span>2&#215; resolution &amp; lossless-grade output</span>
-            </button>
-            <button type="button" class="expand-preset-card" data-epreset="maximum">
-              <strong>Maximum (3&#215;)</strong>
-              <span>3&#215; resolution &amp; uncompressed streams</span>
-            </button>
-          </div>
-
-          <details class="advanced-box">
-            <summary>Custom scale &amp; quality options</summary>
-            <div class="sub-options mt-12">
-              <label class="checkbox-card">
-                <input id="expandCustomToggle" type="checkbox" />
-                <span>Use custom settings instead of preset</span>
-              </label>
-              <div class="opt-field">
-                <label for="expandScaleRange">Scale Factor: <strong id="expandScaleVal">2.0&#215;</strong></label>
-                <input id="expandScaleRange" type="range" min="1" max="4" step="0.5" value="2" />
+            <div id="presetCompBox">
+              <div class="preset-grid" role="radiogroup" aria-label="Compression preset">
+                <button type="button" class="preset-card" data-preset="light">
+                  <strong>Light</strong>
+                  <span>High detail, gentle reduction</span>
+                </button>
+                <button type="button" class="preset-card active" data-preset="balanced">
+                  <strong>Balanced <em>Recommended</em></strong>
+                  <span>Noticeably smaller, stays crisp</span>
+                </button>
+                <button type="button" class="preset-card" data-preset="maximum">
+                  <strong>Compact</strong>
+                  <span>Smallest size for fast sharing</span>
+                </button>
               </div>
-              <div class="opt-field">
-                <label for="expandQualityRange">JPEG Quality: <strong id="expandQualityVal">98%</strong></label>
-                <input id="expandQualityRange" type="range" min="80" max="100" value="98" />
+
+              <details class="advanced-box">
+                <summary>Fine-tune quality &amp; dimensions</summary>
+                <div class="sub-options mt-12">
+                  <label class="checkbox-card">
+                    <input id="customModeToggle" type="checkbox" />
+                    <span>Use custom values</span>
+                  </label>
+                  <div class="opt-field">
+                    <label for="customQualityRange">Quality: <strong id="customQualityVal">68%</strong></label>
+                    <input id="customQualityRange" type="range" min="15" max="95" value="68" />
+                  </div>
+                  <div class="opt-field">
+                    <label for="maxDimSelect">Maximum dimension</label>
+                    <select id="maxDimSelect" class="select-input">
+                      <option value="0">Keep original</option>
+                      <option value="2560">2560 px</option>
+                      <option value="1920" selected>1920 px</option>
+                      <option value="1280">1280 px</option>
+                    </select>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div id="targetSizeBox" class="target-size-box hidden">
+              <div class="target-input-row">
+                <div class="opt-field min-w-150">
+                  <label for="targetSizeInput">Maximum size per file</label>
+                  <input id="targetSizeInput" class="num-input" type="number" min="1" step="any" value="100" />
+                </div>
+                <div class="opt-field min-w-100">
+                  <label for="targetUnitSelect">Unit</label>
+                  <select id="targetUnitSelect" class="select-input">
+                    <option value="kb" selected>KB</option>
+                    <option value="mb">MB</option>
+                  </select>
+                </div>
               </div>
-              <label id="expandPdfRasterWrap" class="checkbox-card">
-                <input id="expandPdfRasterToggle" type="checkbox" />
-                <span>Render PDF pages at 300 DPI (visual upscale)</span>
+              <div class="quick-chips">
+                <span class="quick-label">Presets:</span>
+                <button type="button" class="chip-btn" data-val="50" data-unit="kb">50 KB</button>
+                <button type="button" class="chip-btn" data-val="100" data-unit="kb">100 KB</button>
+                <button type="button" class="chip-btn" data-val="200" data-unit="kb">200 KB</button>
+                <button type="button" class="chip-btn" data-val="500" data-unit="kb">500 KB</button>
+                <button type="button" class="chip-btn" data-val="1" data-unit="mb">1 MB</button>
+              </div>
+              <p class="helper-note">Automatically balances clarity and dimensions to stay under your target limit.</p>
+            </div>
+          </div>
+
+          <!-- EXPAND PANEL -->
+          <div id="expandPanel" class="options-panel hidden">
+            <div class="section-label">Method</div>
+            <div class="sub-tabs" role="tablist" aria-label="Expansion method">
+              <button type="button" class="expand-sub-tab-btn active" data-emode="exact_size">Exact file size</button>
+              <button type="button" class="expand-sub-tab-btn" data-emode="preset">Scale presets</button>
+            </div>
+
+            <div id="expandExactBox" class="target-size-box">
+              <div class="target-input-row">
+                <div class="opt-field min-w-165">
+                  <label for="expandTargetSizeInput">Required size</label>
+                  <input id="expandTargetSizeInput" class="num-input" type="number" min="1" step="any" value="500" />
+                </div>
+                <div class="opt-field min-w-100">
+                  <label for="expandTargetUnitSelect">Unit</label>
+                  <select id="expandTargetUnitSelect" class="select-input">
+                    <option value="kb" selected>KB</option>
+                    <option value="mb">MB</option>
+                  </select>
+                </div>
+                <div class="opt-field min-w-205">
+                  <label for="expandMatchModeSelect">Target matching</label>
+                  <select id="expandMatchModeSelect" class="select-input">
+                    <option value="exact" selected>Exact match (= target)</option>
+                    <option value="at_least">Minimum size (&#8805; target)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="quick-chips">
+                <span class="quick-label">Presets:</span>
+                <button type="button" class="expand-chip-btn" data-val="50" data-unit="kb">50 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="100" data-unit="kb">100 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="200" data-unit="kb">200 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="500" data-unit="kb">500 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="1" data-unit="mb">1 MB</button>
+                <button type="button" class="expand-chip-btn" data-val="2" data-unit="mb">2 MB</button>
+                <button type="button" class="expand-chip-btn" data-val="5" data-unit="mb">5 MB</button>
+              </div>
+
+              <div class="sub-options">
+                <div class="opt-field min-w-270">
+                  <label for="expandContentModeSelect">Image &amp; page handling</label>
+                  <select id="expandContentModeSelect" class="select-input">
+                    <option value="upscale" selected>Enhance resolution to match size</option>
+                    <option value="preserve">Keep original dimensions</option>
+                  </select>
+                </div>
+                <label class="checkbox-card mt-18">
+                  <input id="expandShrinkToggle" type="checkbox" />
+                  <span>Also shrink if already larger</span>
+                </label>
+              </div>
+
+              <p class="helper-note">Adjusts files to your required size while keeping every output valid and readable.</p>
+            </div>
+
+            <div id="expandPresetBox" class="hidden">
+              <div class="preset-grid" role="radiogroup" aria-label="Expansion preset">
+                <button type="button" class="expand-preset-card" data-epreset="moderate">
+                  <strong>Moderate (1.5&#215;)</strong>
+                  <span>1.5&#215; resolution, high clarity</span>
+                </button>
+                <button type="button" class="expand-preset-card active" data-epreset="high">
+                  <strong>High (2&#215;) <em>Recommended</em></strong>
+                  <span>2&#215; resolution, crisp output</span>
+                </button>
+                <button type="button" class="expand-preset-card" data-epreset="maximum">
+                  <strong>Maximum (3&#215;)</strong>
+                  <span>3&#215; resolution, full fidelity</span>
+                </button>
+              </div>
+
+              <details class="advanced-box">
+                <summary>Fine-tune scale &amp; quality</summary>
+                <div class="sub-options mt-12">
+                  <label class="checkbox-card">
+                    <input id="expandCustomToggle" type="checkbox" />
+                    <span>Use custom values</span>
+                  </label>
+                  <div class="opt-field">
+                    <label for="expandScaleRange">Scale factor: <strong id="expandScaleVal">2.0&#215;</strong></label>
+                    <input id="expandScaleRange" type="range" min="1" max="4" step="0.5" value="2" />
+                  </div>
+                  <div class="opt-field">
+                    <label for="expandQualityRange">JPG quality: <strong id="expandQualityVal">98%</strong></label>
+                    <input id="expandQualityRange" type="range" min="80" max="100" value="98" />
+                  </div>
+                  <label id="expandPdfRasterWrap" class="checkbox-card">
+                    <input id="expandPdfRasterToggle" type="checkbox" />
+                    <span>Render PDF pages at 300 DPI</span>
+                  </label>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- MERGE PANEL -->
+          <div id="mergePanel" class="options-panel hidden">
+            <div class="section-label">Output format</div>
+            <div class="format-grid" role="radiogroup" aria-label="Merge target format">
+              <button type="button" class="merge-fmt-pill active" data-mfmt="pdf">PDF</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="jpg">JPG</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="jpeg">JPEG</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="png">PNG</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="doc">DOC</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="docx">DOCX</button>
+            </div>
+
+            <div class="sub-options">
+              <div id="mergeImgOpts" class="sub-options hidden mt-0">
+                <div class="opt-field">
+                  <label for="mergeLayoutSelect">Layout</label>
+                  <select id="mergeLayoutSelect" class="select-input">
+                    <option value="vertical" selected>Vertical stack</option>
+                    <option value="horizontal">Side by side</option>
+                    <option value="grid">Two-column grid</option>
+                  </select>
+                </div>
+                <div class="opt-field">
+                  <label for="mergeScaleSelect">Sizing</label>
+                  <select id="mergeScaleSelect" class="select-input">
+                    <option value="original" selected>Keep original resolution</option>
+                    <option value="fit_width">Match width / height</option>
+                  </select>
+                </div>
+                <div class="opt-field min-w-140">
+                  <label for="mergeGapSelect">Spacing</label>
+                  <select id="mergeGapSelect" class="select-input">
+                    <option value="0" selected>None (0 px)</option>
+                    <option value="12">Clean gap (12 px)</option>
+                  </select>
+                </div>
+                <div id="mergeDpiWrap" class="opt-field hidden">
+                  <label for="mergeDpiSelect">Document clarity</label>
+                  <select id="mergeDpiSelect" class="select-input">
+                    <option value="200" selected>Balanced (200 DPI)</option>
+                    <option value="300">Print ready (300 DPI)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="mergePdfOpts" class="opt-field">
+                <label for="mergePageSizeSelect">Page size for images</label>
+                <select id="mergePageSizeSelect" class="select-input">
+                  <option value="fit" selected>Match original image</option>
+                  <option value="a4">A4 standard</option>
+                </select>
+              </div>
+
+              <label id="mergeDocOpts" class="checkbox-card hidden">
+                <input id="mergePageBreakToggle" type="checkbox" checked />
+                <span>Start each file on a new page</span>
               </label>
             </div>
-          </details>
-        </div>
-      </div>
-
-      <!-- MERGE PANEL -->
-      <div id="mergePanel" class="options-panel hidden">
-        <div class="section-label">Merge Into Single Output (Full Quality)</div>
-        <div class="format-grid" role="radiogroup" aria-label="Merge target format">
-          <button type="button" class="merge-fmt-pill active" data-mfmt="pdf">PDF</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="jpg">JPG</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="jpeg">JPEG</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="png">PNG</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="doc">DOC</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="docx">DOCX</button>
-        </div>
-
-        <div class="sub-options">
-          <div id="mergeImgOpts" class="sub-options hidden mt-0">
-            <div class="opt-field">
-              <label for="mergeLayoutSelect">Stitch Layout</label>
-              <select id="mergeLayoutSelect">
-                <option value="vertical" selected>Vertical Stack (Top to Bottom)</option>
-                <option value="horizontal">Horizontal Strip (Side by Side)</option>
-                <option value="grid">2-Column Grid</option>
-              </select>
-            </div>
-            <div class="opt-field">
-              <label for="mergeScaleSelect">Image Sizing</label>
-              <select id="mergeScaleSelect">
-                <option value="original" selected>Keep Original Resolution (No Resampling)</option>
-                <option value="fit_width">Align Uniform Width / Height</option>
-              </select>
-            </div>
-            <div class="opt-field min-w-140">
-              <label for="mergeGapSelect">Spacing</label>
-              <select id="mergeGapSelect">
-                <option value="0" selected>None (0 px)</option>
-                <option value="12">Clean Gap (12 px)</option>
-              </select>
-            </div>
-            <div id="mergeDpiWrap" class="opt-field hidden">
-              <label for="mergeDpiSelect">PDF/DOC Render DPI</label>
-              <select id="mergeDpiSelect">
-                <option value="200" selected>200 DPI (Sharp)</option>
-                <option value="300">300 DPI (Print Quality)</option>
-              </select>
-            </div>
+            <p id="mergeQualityNote" class="helper-note"></p>
           </div>
 
-          <div id="mergePdfOpts" class="opt-field">
-            <label for="mergePageSizeSelect">Image Page Size (if mixing images)</label>
-            <select id="mergePageSizeSelect">
-              <option value="fit" selected>Fit Page to Original Image</option>
-              <option value="a4">Standard A4</option>
-            </select>
+          <div class="action-bar">
+            <button id="runBtn" class="primary-btn" type="button" disabled>
+              Select files to start
+            </button>
           </div>
 
-          <label id="mergeDocOpts" class="checkbox-card hidden">
-            <input id="mergePageBreakToggle" type="checkbox" checked />
-            <span>Start each merged file on a new page</span>
-          </label>
-        </div>
-        <p id="mergeQualityNote" class="helper-note"></p>
-      </div>
+          <div id="errorBox" class="alert-error hidden" role="alert"></div>
+        </section>
 
-      <div class="action-bar">
-        <button id="runBtn" class="primary-btn" type="button" disabled>
-          Select files to start
-        </button>
-      </div>
+        <section id="resultsCard" class="workspace-card results-card hidden">
+          <div class="results-header">
+            <div>
+              <h3 id="resultsTitle">Ready to download</h3>
+              <p id="resultsSummary" class="subtitle-dark"></p>
+            </div>
+            <div class="results-actions">
+              <button id="wipeNowBtn" class="wipe-btn" type="button">Clear session</button>
+              <button id="bundleBtn" class="bundle-btn hidden" type="button">Download all (.zip)</button>
+            </div>
+          </div>
+          <div id="retentionBanner" class="retention-banner hidden"></div>
+          <ul id="resultsList" class="results-list"></ul>
+        </section>
 
-      <div id="errorBox" class="alert-error hidden" role="alert"></div>
-    </section>
-
-    <section id="resultsCard" class="workspace-card results-card hidden">
-      <div class="results-header">
-        <div>
-          <h3 id="resultsTitle">Completed</h3>
-          <p id="resultsSummary" class="subtitle-dark"></p>
-        </div>
-        <div class="results-actions">
-          <button id="wipeNowBtn" class="wipe-btn" type="button">Wipe Data Now</button>
-          <button id="bundleBtn" class="bundle-btn hidden" type="button">Download All (.zip)</button>
-        </div>
+        <!-- RECENT ACTIVITY (SIGNED-IN) -->
+        <section id="historyCard" class="workspace-card hidden">
+          <div class="results-header">
+            <div>
+              <h3>Recent activity</h3>
+              <p class="subtitle-dark">
+                Last 7 days of tasks. Finished files remain downloadable for 24 hours; original uploads are never saved.
+              </p>
+            </div>
+            <div class="results-actions">
+              <button id="refreshHistoryBtn" class="ghost-dark-btn" type="button">Refresh</button>
+            </div>
+          </div>
+          <div id="historyEmpty" class="history-empty hidden">No recent tasks yet.</div>
+          <ul id="historyList" class="history-list"></ul>
+        </section>
       </div>
-      <div id="retentionBanner" class="retention-banner hidden"></div>
-      <ul id="resultsList" class="results-list"></ul>
-    </section>
-
-    <!-- SIGNED-IN 7-DAY TASK HISTORY & 1-DAY RETAINED DOWNLOADS -->
-    <section id="historyCard" class="workspace-card hidden">
-      <div class="results-header">
-        <div>
-          <h3>Task History (Last 7 Days) &amp; 1-Day Retained Downloads</h3>
-          <p class="subtitle-dark">
-            Uploaded input files are <strong>never</strong> stored and are shredded immediately. Only newly created or modified files are encrypted and kept for <strong>24 hours</strong>.
-          </p>
-        </div>
-        <div class="results-actions">
-          <button id="refreshHistoryBtn" class="ghost-dark-btn" type="button">Refresh History</button>
-        </div>
-      </div>
-      <div id="historyEmpty" class="history-empty hidden">No tasks recorded in the last 7 days yet.</div>
-      <ul id="historyList" class="history-list"></ul>
-    </section>
     </div>
   </main>
 
   <dialog id="infoDialog" class="info-dialog">
     <div class="dialog-head">
-      <h3>Privacy, Account Retention &amp; Hosting Info</h3>
+      <h3>Privacy &amp; Security</h3>
       <button id="closeDialogBtn" class="text-btn" type="button">Close</button>
     </div>
     <div class="dialog-body">
-      <h4>Guest Mode vs Signed-In Mode</h4>
+      <h4>How your files are handled</h4>
       <ul>
-        <li><strong>Continue as Guest (Zero-Retention):</strong> Uploaded inputs and created outputs stay solely in volatile per-tab RAM encrypted with AES-256-GCM and are permanently wiped immediately on tab close or refresh.</li>
-        <li><strong>Signed-In Mode (Verified Email):</strong> Uploaded input files are <strong>still NEVER stored</strong> and are shredded immediately on disk right after processing. Only <strong>created or modified output files</strong> are encrypted with AES-256-GCM and retained for <strong>1 day (24 hours)</strong> so you can close the tab and download them within 24 hours.</li>
-        <li><strong>7-Day Task History:</strong> Records your Job Title, exact uploaded filenames (names only, zero bytes), and created filenames for up to 7 days, then auto-purges.</li>
+        <li><strong>Guest mode:</strong> Files stay only for your open tab and are cleared automatically when you close or refresh it.</li>
+        <li><strong>Signed-in accounts:</strong> Original uploads are still deleted right after processing. Only finished outputs are encrypted and kept for 24 hours so you can re-download them later.</li>
+        <li><strong>Activity log:</strong> Stores task titles and filenames only (never uploaded contents) for 7 days, then clears automatically.</li>
       </ul>
-      <h4>Security Defenses</h4>
+      <h4>Account protection</h4>
       <ul>
-        <li><strong>Email Verification &amp; Strong Passwords:</strong> User IDs are verified email addresses; passwords require 16+ characters with uppercase, lowercase, digit, and special characters.</li>
-        <li><strong>Anti-Bot, Anti-Phishing &amp; Anti-CSRF:</strong> Protected by strict Host, Origin, <code>Sec-Fetch-Site</code>, CSP (<code>frame-ancestors 'none'</code>), magic-byte file checks, and rate limiting.</li>
-      </ul>
-      <h4>Ways to Host &amp; Launch Locally</h4>
-      <ul>
-        <li><strong>On-Demand Launcher (Localhost Only):</strong> Double-click <code>C:\LocalFileConverter\Start-LocalFileConverter.bat</code> whenever needed.</li>
-        <li><strong>Home Wi-Fi / LAN Mode:</strong> Double-click <code>C:\LocalFileConverter\Start-LAN.bat</code> to access from your phone/tablet on the same Wi-Fi.</li>
+        <li>Verified email sign-in with strong 16+ character passwords.</li>
+        <li>Encrypted file handling and strict same-origin browser protections.</li>
       </ul>
     </div>
   </dialog>
 
   <dialog id="changePwDialog" class="info-dialog">
     <div class="dialog-head">
-      <h3>Change Password</h3>
+      <h3>Change password</h3>
       <button id="closeChangePwBtn" class="text-btn" type="button">Close</button>
     </div>
     <div class="dialog-body">
@@ -568,35 +627,35 @@
       <div id="changePwErrorBox" class="alert-error hidden" role="alert"></div>
       <form id="changePwForm" class="auth-form" novalidate>
         <div class="opt-field">
-          <label for="curPwInput">Current Password</label>
+          <label for="curPwInput">Current password</label>
           <div class="pw-input-wrap">
             <input id="curPwInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter current password" required />
             <button id="curPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
           </div>
         </div>
         <div class="opt-field">
-          <label for="newPwInput">New Password (16+ characters)</label>
+          <label for="newPwInput">New password</label>
           <div class="pw-input-wrap">
-            <input id="newPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="At least 16 chars (Aa1!)" required />
+            <input id="newPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="16+ characters" required />
             <button id="newPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
           </div>
         </div>
         <div class="opt-field">
-          <label for="confirmNewPwInput">Confirm New Password</label>
+          <label for="confirmNewPwInput">Confirm new password</label>
           <input id="confirmNewPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter new password" required />
         </div>
         <ul id="cpwRulesList" class="pw-rules">
-          <li id="cpwRuleLen">16+ chars</li>
-          <li id="cpwRuleUpper">Uppercase (A-Z)</li>
-          <li id="cpwRuleLower">Lowercase (a-z)</li>
-          <li id="cpwRuleDigit">Digit (0-9)</li>
-          <li id="cpwRuleSpecial">Special (!@#...)</li>
+          <li id="cpwRuleLen">16+ characters</li>
+          <li id="cpwRuleUpper">Uppercase</li>
+          <li id="cpwRuleLower">Lowercase</li>
+          <li id="cpwRuleDigit">Number</li>
+          <li id="cpwRuleSpecial">Symbol</li>
         </ul>
-        <button id="changePwSubmitBtn" type="submit" class="primary-btn">Update Password &amp; Send No-Reply Mail</button>
+        <button id="changePwSubmitBtn" type="submit" class="primary-btn">Update password</button>
       </form>
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261220-vercel1"></script>
+  <script src="/static/app.js?v=20261221-calm1"></script>
 </body>
 </html>

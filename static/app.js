@@ -177,8 +177,31 @@
   const closeDialogBtn = document.getElementById("closeDialogBtn");
   const offlineBadge = document.getElementById("offlineBadge");
 
-  const BACKEND_MISSING_MSG =
-    "Backend server is not running. Double-click C:\\LocalFileConverter\\Start-LocalFileConverter.bat (or Start-LAN.bat) and keep that window open while converting.";
+  const toolHeading = document.getElementById("toolHeading");
+  const toolSubheading = document.getElementById("toolSubheading");
+  const TOOL_META = {
+    convert: {
+      title: "Convert files",
+      sub: "Turn images, PDFs, and Word documents into another format cleanly.",
+    },
+    compress: {
+      title: "Compress files",
+      sub: "Shrink file sizes with balanced presets or an exact maximum limit.",
+    },
+    expand: {
+      title: "Expand files",
+      sub: "Upscale or match an exact required KB or MB size while staying readable.",
+    },
+    merge: {
+      title: "Merge files",
+      sub: "Combine multiple images, PDFs, or Word documents into one clean file.",
+    },
+  };
+
+  const IS_LOCAL_HOST = ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname);
+  const BACKEND_MISSING_MSG = IS_LOCAL_HOST
+    ? "The local processing service is not running. Start it with your launcher and keep the window open."
+    : "Unable to reach the processing service right now. Please wait a moment and try again.";
 
   function setOfflineBadge(isOffline, text) {
     offlineBadge.classList.toggle("offline", isOffline);
@@ -196,13 +219,11 @@
     return h;
   }
 
-  function ticketBadgeText(sid) {
-    const isLocal = ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname);
+  function ticketBadgeText() {
     if (currentUser) {
-      return sid ? `1-Day Output Retention • Ticket #${sid.slice(0, 8)} LIVE` : "1-Day Output Retention • Encrypted";
+      return "Encrypted · Saved 24h";
     }
-    const prefix = isLocal ? "100% Offline" : "Zero-Retention";
-    return sid ? `${prefix} • Ticket #${sid.slice(0, 8)} LIVE` : `${prefix} • Encrypted`;
+    return IS_LOCAL_HOST ? "Local · Clears on close" : "Private · Clears on close";
   }
 
   function showAuthError(msg) {
@@ -266,19 +287,19 @@
       sessionStorage.removeItem("lfc_guest");
       authGateCard.classList.add("hidden");
       workspaceSection.classList.remove("hidden");
-      accountBadge.textContent = `Signed In: ${currentUser.email}`;
+      accountBadge.textContent = currentUser.email;
       accountBadge.classList.add("signed-in");
       openAuthBtn.classList.add("hidden");
       jumpHistoryBtn.classList.remove("hidden");
       openChangePwBtn.classList.remove("hidden");
       logoutBtn.classList.remove("hidden");
       historyCard.classList.remove("hidden");
-      wipeNowBtn.textContent = "Clear View";
+      wipeNowBtn.textContent = "Clear results";
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
       fetchHistory();
     } else {
       const isGuestActive = sessionStorage.getItem("lfc_guest") === "1";
-      accountBadge.textContent = "Guest Mode";
+      accountBadge.textContent = "Guest";
       accountBadge.classList.remove("signed-in");
       openAuthBtn.classList.toggle("hidden", !isGuestActive);
       jumpHistoryBtn.classList.add("hidden");
@@ -286,7 +307,7 @@
       logoutBtn.classList.add("hidden");
       historyCard.classList.add("hidden");
       historyList.replaceChildren();
-      wipeNowBtn.textContent = "Wipe Data Now";
+      wipeNowBtn.textContent = "Clear session";
       authGateCard.classList.toggle("hidden", isGuestActive);
       workspaceSection.classList.toggle("hidden", !isGuestActive);
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
@@ -486,7 +507,7 @@
         if (rf) {
           const ttlBadge = document.createElement("span");
           ttlBadge.className = "ttl-badge";
-          ttlBadge.textContent = `1-Day Retention • ${fmtTimeRemaining(rf.seconds_remaining)}`;
+          ttlBadge.textContent = `Available · ${fmtTimeRemaining(rf.seconds_remaining)}`;
           fInfo.appendChild(ttlBadge);
 
           const sub = document.createElement("div");
@@ -723,7 +744,7 @@
     const origText = btnEl ? btnEl.textContent : "";
     if (btnEl) {
       btnEl.disabled = true;
-      btnEl.textContent = "Decrypting...";
+      btnEl.textContent = "Preparing...";
     }
     try {
       const isHistoryUrl = url.startsWith("/api/history/");
@@ -762,7 +783,7 @@
 
   async function checkBackendHealth() {
     if (window.location.protocol === "file:") {
-      setOfflineBadge(true, "Open via Start-LocalFileConverter.bat");
+      setOfflineBadge(true, IS_LOCAL_HOST ? "Service not running" : "Reconnecting...");
       showError(BACKEND_MISSING_MSG);
       return false;
     }
@@ -777,7 +798,7 @@
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
       return true;
     } catch {
-      setOfflineBadge(true, "Backend Stopped — Run .bat File");
+      setOfflineBadge(true, IS_LOCAL_HOST ? "Service stopped" : "Temporarily unavailable");
       return false;
     }
   }
@@ -926,10 +947,10 @@
   function updateRunButton() {
     if (isBusy) {
       runBtn.disabled = true;
-      if (mode === "convert") runBtn.textContent = "Converting locally...";
-      else if (mode === "compress") runBtn.textContent = "Compressing locally...";
-      else if (mode === "expand") runBtn.textContent = "Expanding locally...";
-      else runBtn.textContent = "Merging locally...";
+      if (mode === "convert") runBtn.textContent = "Converting...";
+      else if (mode === "compress") runBtn.textContent = "Compressing...";
+      else if (mode === "expand") runBtn.textContent = "Expanding...";
+      else runBtn.textContent = "Merging...";
       return;
     }
     if (filesQueue.length === 0) {
@@ -1030,6 +1051,10 @@
       compressPanel.classList.toggle("hidden", mode !== "compress");
       expandPanel.classList.toggle("hidden", mode !== "expand");
       mergePanel.classList.toggle("hidden", mode !== "merge");
+      if (TOOL_META[mode]) {
+        if (toolHeading) toolHeading.textContent = TOOL_META[mode].title;
+        if (toolSubheading) toolSubheading.textContent = TOOL_META[mode].sub;
+      }
       clearError();
       updateContextualOptions();
       updateRunButton();
@@ -1339,17 +1364,17 @@
 
     if (data.signed_in) {
       const warnList = data.retention_warnings || [];
-      let msg = `Saved to 7-day Task History ("${data.job_title || "Job"}") • Created outputs retained for 24 hours (uploaded inputs shredded immediately).`;
+      let msg = `Saved to recent activity ("${data.job_title || "Task"}"). Finished files stay available for 24 hours; originals are removed immediately.`;
       if (warnList.length > 0) {
         msg += ` Note: ${warnList.join(" ")}`;
       }
       retentionBanner.textContent = msg;
       retentionBanner.classList.remove("hidden");
-      wipeNowBtn.textContent = "Clear View";
+      wipeNowBtn.textContent = "Clear results";
       fetchHistory();
     } else {
       retentionBanner.classList.add("hidden");
-      wipeNowBtn.textContent = "Wipe Data Now";
+      wipeNowBtn.textContent = "Clear session";
     }
 
     resultsCard.classList.remove("hidden");
@@ -1421,7 +1446,7 @@
       changePwErrorBox.classList.remove("hidden");
     } finally {
       changePwSubmitBtn.disabled = false;
-      changePwSubmitBtn.textContent = "Update Password & Send No-Reply Mail";
+      changePwSubmitBtn.textContent = "Update password";
     }
   });
 
@@ -1477,7 +1502,7 @@
     applyAuthUI(null);
     authGateCard.classList.remove("hidden");
     switchAuthMode("login");
-    showAuthNotice("Signed out. Guest zero-retention mode or sign-in is ready.");
+    showAuthNotice("You're signed out. Sign back in anytime or continue as a guest.");
   });
 
   loginForm.addEventListener("submit", async (e) => {
