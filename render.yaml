@@ -23,3 +23,9 @@ services:
         sync: false
       - key: LFC_GMAIL_WEBHOOK_TOKEN
         sync: false
+      - key: LFC_ALLOWED_ORIGINS
+        sync: false
+      - key: LFC_ALLOWED_ORIGIN_PATTERNS
+        sync: false
+      - key: LFC_PUBLIC_BASE_URL
+        sync: false
