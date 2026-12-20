@@ -24,8 +24,8 @@ services:
       - key: LFC_GMAIL_WEBHOOK_TOKEN
         sync: false
       - key: LFC_ALLOWED_ORIGINS
-        sync: false
+        value: "https://file-lock-json.vercel.app"
       - key: LFC_ALLOWED_ORIGIN_PATTERNS
-        sync: false
+        value: '^https://file-lock-json(?:-[a-z0-9-]+)?\.vercel\.app$'
       - key: LFC_PUBLIC_BASE_URL
-        sync: false
+        value: "https://file-lock-json.vercel.app"
