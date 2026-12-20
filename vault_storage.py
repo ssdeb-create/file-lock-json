@@ -3,10 +3,10 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
+import http.client
 import os
-import urllib.error
+import threading
 import urllib.parse
-import urllib.request
 from typing import Any
 
 
@@ -32,7 +32,10 @@ def _encode_s3_path(bucket: str, key: str) -> str:
 
 
 class S3PathStyleClient:
-    """Zero-dependency path-style SigV4 client compatible with Neon Object Storage."""
+    """
+    Zero-dependency path-style SigV4 client compatible with Neon Object Storage.
+    Reuses persistent HTTP/TLS keep-alive connections to avoid repeated TLS handshakes.
+    """
 
     def __init__(
         self,
@@ -48,6 +51,8 @@ class S3PathStyleClient:
             raise VaultStorageError("Invalid S3 endpoint URL.")
         self.scheme = parsed.scheme
         self.netloc = parsed.netloc
+        self.host = parsed.hostname or parsed.netloc
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
         self.base_path = parsed.path.rstrip("/")
         self.endpoint_url = f"{self.scheme}://{self.netloc}{self.base_path}"
         self.access_key_id = access_key_id.strip()
@@ -55,6 +60,25 @@ class S3PathStyleClient:
         self.bucket = bucket.strip()
         self.region = (region or "us-east-1").strip()
         self.timeout = timeout
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+
+    def _get_conn(self) -> http.client.HTTPConnection:
+        if self._conn is not None:
+            return self._conn
+        if self.scheme == "https":
+            self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+        else:
+            self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        return self._conn
+
+    def _reset_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
 
     def _signed_request(
         self,
@@ -69,8 +93,6 @@ class S3PathStyleClient:
         payload_hash = hashlib.sha256(body).hexdigest()
 
         canonical_uri = self.base_path + _encode_s3_path(self.bucket, key)
-        url = f"{self.scheme}://{self.netloc}{canonical_uri}"
-
         headers_to_sign: dict[str, str] = {
             "host": self.netloc,
             "x-amz-content-sha256": payload_hash,
@@ -110,33 +132,42 @@ class S3PathStyleClient:
         )
 
         req_headers = {
+            "Host": self.netloc,
             "Authorization": auth_header,
             "x-amz-date": amz_date,
             "x-amz-content-sha256": payload_hash,
+            "Connection": "keep-alive",
         }
         if method == "PUT":
             req_headers["Content-Type"] = content_type
+            req_headers["Content-Length"] = str(len(body))
 
-        req = urllib.request.Request(
-            url,
-            data=body if method == "PUT" else None,
-            headers=req_headers,
-            method=method,
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:300]
-            except Exception:
-                pass
-            if method == "DELETE" and exc.code == 404:
-                return b""
-            raise VaultStorageError(f"Object storage {method} failed (HTTP {exc.code}): {detail or exc.reason}") from exc
-        except urllib.error.URLError as exc:
-            raise VaultStorageError(f"Object storage connection failed: {exc.reason}") from exc
+        with self._lock:
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    conn = self._get_conn()
+                    conn.request(method, canonical_uri, body=body if method == "PUT" else None, headers=req_headers)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    status = resp.status
+                    reason = resp.reason
+                    if resp.will_close:
+                        self._reset_conn()
+                    if 200 <= status < 300:
+                        return data
+                    if method == "DELETE" and status == 404:
+                        return b""
+                    detail = data.decode("utf-8", errors="replace")[:300]
+                    raise VaultStorageError(f"Object storage {method} failed (HTTP {status}): {detail or reason}")
+                except VaultStorageError:
+                    raise
+                except (http.client.HTTPException, OSError) as exc:
+                    last_err = exc
+                    self._reset_conn()
+                    if attempt == 0:
+                        continue
+            raise VaultStorageError(f"Object storage connection failed: {last_err}")
 
     def put_object(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
         self._signed_request("PUT", key, body=data, content_type=content_type)

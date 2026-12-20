@@ -377,18 +377,35 @@ class VaultService:
         new_folder_name: str | None = None,
         auto_sort: bool = True,
         check_duplicates: bool = True,
+        existing_folders: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        """
+        Optimized single-pass ingestion:
+        - Extracts content at most ONCE (no thumbnails when no external LLM key is set).
+        - Uploads encrypted payload using keep-alive S3 client.
+        - Batches folder creation, file insert, and sort-event insert into ONE DB transaction.
+        - Returns full folder/file/event objects + timing breakdown so UI needs zero extra refresh.
+        """
+        t_start = time.perf_counter()
         if not data:
             raise VaultError("File is empty.", status_code=400)
         if len(data) > MAX_VAULT_FILE_BYTES:
             raise VaultError(f"File exceeds {MAX_VAULT_FILE_BYTES // (1024 * 1024)} MB Vault upload limit.", status_code=400)
 
+        self._require_ready()
         clean_name = _safe_filename(file_name)
         mime = _guess_mime(clean_name, mime_type)
+        file_size = len(data)
         content_hash = hashlib.sha256(data).hexdigest()
 
-        folder_id: str | None = None
-        folder_name = "Unfiled"
+        folders_cache = list(existing_folders) if existing_folders is not None else self.list_folders(user_id)
+        folders_by_id = {f["id"]: f for f in folders_cache}
+        folders_by_lower = {f["name"].strip().lower(): f for f in folders_cache}
+
+        t_extract = 0.0
+        t_classify = 0.0
+        folder_obj: dict[str, Any] | None = None
+        pending_new_folder: dict[str, Any] | None = None
         created_folder = False
         duplicate_of: str | None = None
         summary = ""
@@ -400,22 +417,32 @@ class VaultService:
         is_duplicate = False
 
         if new_folder_name and str(new_folder_name).strip():
-            f_obj, created_folder = self.get_or_create_folder(user_id, new_folder_name, created_by_ai=False)
-            folder_id = f_obj["id"]
-            folder_name = f_obj["name"]
-            reason = f"Saved directly to '{folder_name}'."
+            clean_fname = _safe_folder_name(new_folder_name)
+            existing_f = folders_by_lower.get(clean_fname.lower())
+            if existing_f:
+                folder_obj = existing_f
+            else:
+                now_f = time.time()
+                pending_new_folder = {
+                    "id": secrets.token_urlsafe(12),
+                    "name": clean_fname,
+                    "description": "",
+                    "color": secrets.choice(ALLOWED_COLORS),
+                    "created_by_ai": False,
+                    "parent_id": None,
+                    "created_at": now_f,
+                    "updated_at": now_f,
+                }
+                folder_obj = pending_new_folder
+                created_folder = True
+            reason = f"Saved directly to '{folder_obj['name']}'."
         elif target_folder_id:
-            f_row = self.db.fetchone(
-                "SELECT id, name FROM vault_folders WHERE id = ? AND user_id = ?",
-                (target_folder_id, user_id),
-            )
-            if not f_row:
+            existing_f = folders_by_id.get(target_folder_id)
+            if not existing_f:
                 raise VaultError("Selected folder not found.", status_code=404)
-            folder_id = f_row["id"]
-            folder_name = f_row["name"]
-            reason = f"Saved directly to '{folder_name}'."
+            folder_obj = existing_f
+            reason = f"Saved directly to '{folder_obj['name']}'."
         else:
-            # Check for exact SHA-256 duplicate among non-trashed files
             dup_match = None
             if check_duplicates:
                 dup_match = self.db.fetchone(
@@ -423,122 +450,253 @@ class VaultService:
                     (user_id, content_hash, False),
                 )
             if dup_match:
-                dup_folder, created_folder = self.get_or_create_folder(
-                    user_id,
-                    DUPLICATES_FOLDER,
-                    description="Exact copies of files already in your Vault",
-                    color="amber",
-                    created_by_ai=False,
-                )
-                folder_id = dup_folder["id"]
-                folder_name = dup_folder["name"]
+                existing_dup = folders_by_lower.get(DUPLICATES_FOLDER.lower())
+                if existing_dup:
+                    folder_obj = existing_dup
+                else:
+                    now_f = time.time()
+                    pending_new_folder = {
+                        "id": secrets.token_urlsafe(12),
+                        "name": DUPLICATES_FOLDER,
+                        "description": "Exact copies of files already in your Vault",
+                        "color": "amber",
+                        "created_by_ai": False,
+                        "parent_id": None,
+                        "created_at": now_f,
+                        "updated_at": now_f,
+                    }
+                    folder_obj = pending_new_folder
+                    created_folder = True
                 duplicate_of = dup_match["id"]
                 is_duplicate = True
                 reason = f"Exact duplicate of '{dup_match['name']}' (matching SHA-256 hash)."
                 confidence = 1.0
                 engine = "sha256"
-            elif auto_sort:
-                existing_folders = self.list_folders(user_id)
-                extracted = ai_sorter.extract_file_content(clean_name, mime, data)
-                decision = ai_sorter.classify_file(
-                    clean_name,
-                    mime,
-                    len(data),
-                    extracted["excerpt"],
-                    existing_folders,
-                    image_data_url=extracted["image_data_url"],
-                )
-                f_obj, created_folder = self.get_or_create_folder(
-                    user_id,
-                    decision["folder"],
-                    description=decision.get("folderDescription") or "",
-                    created_by_ai=decision.get("isNewFolder", True),
-                )
-                folder_id = f_obj["id"]
-                folder_name = f_obj["name"]
-                summary = decision.get("summary") or ""
-                tags = decision.get("tags") or []
-                reason = decision.get("reason") or ""
-                confidence = decision.get("confidence")
-                engine = decision.get("engine") or "local-smart"
 
-        # Generate lightweight summary metadata even when filed manually if empty
-        if not summary:
-            extracted = ai_sorter.extract_file_content(clean_name, mime, data, max_chars=4000)
-            s_out, kp_out, tag_out = ai_sorter._extractive_summary(clean_name, mime, extracted["excerpt"], max_summary_len=200)
+        # Single extraction pass (never twice!)
+        te0 = time.perf_counter()
+        extracted = ai_sorter.extract_file_content(
+            clean_name,
+            mime,
+            data,
+            max_chars=6000 if (auto_sort and not folder_obj) else 2500,
+        )
+        t_extract = (time.perf_counter() - te0) * 1000.0
+
+        if not folder_obj and auto_sort:
+            tc0 = time.perf_counter()
+            decision = ai_sorter.classify_file(
+                clean_name,
+                mime,
+                file_size,
+                extracted["excerpt"],
+                folders_cache,
+                image_data_url=extracted["image_data_url"],
+            )
+            t_classify = (time.perf_counter() - tc0) * 1000.0
+            clean_fname = _safe_folder_name(decision["folder"])
+            existing_f = folders_by_lower.get(clean_fname.lower())
+            if existing_f:
+                folder_obj = existing_f
+            else:
+                now_f = time.time()
+                pending_new_folder = {
+                    "id": secrets.token_urlsafe(12),
+                    "name": clean_fname,
+                    "description": str(decision.get("folderDescription") or "")[:240],
+                    "color": secrets.choice(ALLOWED_COLORS),
+                    "created_by_ai": bool(decision.get("isNewFolder", True)),
+                    "parent_id": None,
+                    "created_at": now_f,
+                    "updated_at": now_f,
+                }
+                folder_obj = pending_new_folder
+                created_folder = True
+            summary = decision.get("summary") or ""
+            key_points = decision.get("keyPoints") or []
+            tags = decision.get("tags") or []
+            reason = decision.get("reason") or ""
+            confidence = decision.get("confidence")
+            engine = decision.get("engine") or "local-smart"
+        else:
+            s_out, kp_out, tag_out = ai_sorter._extractive_summary(clean_name, mime, extracted["excerpt"], max_summary_len=210)
             summary = s_out
             key_points = kp_out
             tags = tag_out
 
+        # Release extracted buffers early to keep peak RAM low
+        del extracted
+
+        # Encrypt & upload payload
+        tu0 = time.perf_counter()
         file_id = secrets.token_urlsafe(12)
         nonce, ct = self._encrypt(user_id, file_id, data)
+        del data
         storage_backend, storage_key, db_blob = self.storage.put_encrypted(user_id, file_id, ct)
-        now = time.time()
+        del ct
+        t_upload = (time.perf_counter() - tu0) * 1000.0
 
+        now = time.time()
+        folder_id = folder_obj["id"] if folder_obj else None
+        folder_name = folder_obj["name"] if folder_obj else "Unfiled"
+        event_obj: dict[str, Any] | None = None
+
+        # Single atomic DB transaction for folder + file + sort event!
+        td0 = time.perf_counter()
+        self.db.init_schema()
         try:
-            self.db.execute(
-                "INSERT INTO vault_files ("
-                "id, user_id, folder_id, name, mime_type, size, storage_backend, storage_key, "
-                "nonce, encrypted_blob, summary, key_points_json, tags_json, starred, trashed, "
-                "trashed_at, content_hash, duplicate_of, source, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
-                (
-                    file_id,
-                    user_id,
-                    folder_id,
-                    clean_name,
-                    mime,
-                    len(data),
-                    storage_backend,
-                    storage_key,
-                    self.db.to_blob(nonce),
-                    self.db.to_blob(db_blob),
-                    summary[:320],
-                    json.dumps(key_points[:5]),
-                    json.dumps(tags[:5]),
-                    False,
-                    False,
-                    content_hash,
-                    duplicate_of,
-                    str(source or "upload")[:32],
-                    now,
-                    now,
-                ),
-            )
+            with self.db.connection() as conn:
+                cur = conn.cursor()
+                if pending_new_folder is not None:
+                    cur.execute(
+                        self.db._adapt_sql(
+                            "INSERT INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?) ON CONFLICT (user_id, LOWER(name)) DO NOTHING"
+                            if self.db.backend == "postgres"
+                            else "INSERT OR IGNORE INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)"
+                        ),
+                        (
+                            pending_new_folder["id"],
+                            user_id,
+                            pending_new_folder["name"],
+                            pending_new_folder["description"],
+                            pending_new_folder["color"],
+                            bool(pending_new_folder["created_by_ai"]),
+                            pending_new_folder["created_at"],
+                            pending_new_folder["updated_at"],
+                        ),
+                    )
+                    if cur.rowcount == 0:
+                        # Concurrent creation won — reuse existing folder id
+                        cur.execute(
+                            self.db._adapt_sql(
+                                "SELECT id, name, description, color, created_by_ai, parent_id, created_at, updated_at "
+                                "FROM vault_folders WHERE user_id = ? AND LOWER(name) = LOWER(?)"
+                            ),
+                            (user_id, pending_new_folder["name"]),
+                        )
+                        existing_row = cur.fetchone()
+                        if existing_row is not None:
+                            folder_obj = self._serialize_folder(self.db._row_to_dict(cur, existing_row))
+                            folder_id = folder_obj["id"]
+                            folder_name = folder_obj["name"]
+                            created_folder = False
+                            pending_new_folder = None
+
+                cur.execute(
+                    self.db._adapt_sql(
+                        "INSERT INTO vault_files ("
+                        "id, user_id, folder_id, name, mime_type, size, storage_backend, storage_key, "
+                        "nonce, encrypted_blob, summary, key_points_json, tags_json, starred, trashed, "
+                        "trashed_at, content_hash, duplicate_of, source, created_at, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)"
+                    ),
+                    (
+                        file_id,
+                        user_id,
+                        folder_id,
+                        clean_name,
+                        mime,
+                        file_size,
+                        storage_backend,
+                        storage_key,
+                        self.db.to_blob(nonce),
+                        self.db.to_blob(db_blob),
+                        summary[:320],
+                        json.dumps(key_points[:5]),
+                        json.dumps(tags[:5]),
+                        False,
+                        False,
+                        content_hash,
+                        duplicate_of,
+                        str(source or "upload")[:32],
+                        now,
+                        now,
+                    ),
+                )
+
+                if folder_id and (auto_sort or is_duplicate):
+                    eid = secrets.token_urlsafe(12)
+                    cur.execute(
+                        self.db._adapt_sql(
+                            "INSERT INTO vault_sort_events "
+                            "(id, user_id, file_id, file_name, folder_id, folder_name, previous_folder_id, reason, confidence, created_folder, undone, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        ),
+                        (
+                            eid,
+                            user_id,
+                            file_id,
+                            clean_name,
+                            folder_id,
+                            folder_name,
+                            None,
+                            reason[:300],
+                            confidence,
+                            bool(created_folder),
+                            False,
+                            now,
+                        ),
+                    )
+                    event_obj = {
+                        "id": eid,
+                        "file_id": file_id,
+                        "file_name": clean_name,
+                        "folder_id": folder_id,
+                        "folder_name": folder_name,
+                        "previous_folder_id": None,
+                        "reason": reason[:300],
+                        "confidence": confidence,
+                        "created_folder": bool(created_folder),
+                        "undone": False,
+                        "created_at": now,
+                    }
+                cur.close()
         except Exception:
             self.storage.delete_object_if_s3(storage_backend, storage_key)
             raise
+        t_db = (time.perf_counter() - td0) * 1000.0
 
-        event = None
-        if folder_id and (auto_sort or is_duplicate):
-            event = self._record_sort_event(
-                user_id=user_id,
-                file_id=file_id,
-                file_name=clean_name,
-                folder_id=folder_id,
-                folder_name=folder_name,
-                previous_folder_id=None,
-                reason=reason,
-                confidence=confidence,
-                created_folder=created_folder,
-            )
+        file_obj = {
+            "id": file_id,
+            "folder_id": folder_id,
+            "name": clean_name,
+            "mime_type": mime,
+            "size": file_size,
+            "storage_backend": storage_backend,
+            "summary": summary[:320],
+            "key_points": key_points[:5],
+            "tags": tags[:5],
+            "starred": False,
+            "trashed": False,
+            "trashed_at": None,
+            "content_hash": content_hash,
+            "duplicate_of": duplicate_of,
+            "source": str(source or "upload")[:32],
+            "created_at": now,
+            "updated_at": now,
+        }
+        if created_folder and folder_obj and existing_folders is not None:
+            existing_folders.append(folder_obj)
 
-        saved_row = self.db.fetchone(
-            "SELECT id, folder_id, name, mime_type, size, storage_backend, summary, key_points_json, "
-            "tags_json, starred, trashed, trashed_at, content_hash, duplicate_of, source, created_at, updated_at "
-            "FROM vault_files WHERE id = ? AND user_id = ?",
-            (file_id, user_id),
-        )
-        assert saved_row is not None
         return {
-            "file": self._serialize_file(saved_row),
+            "file": file_obj,
+            "folder": folder_obj,
             "folder_name": folder_name,
             "created_folder": created_folder,
             "is_duplicate": is_duplicate,
             "reason": reason,
             "confidence": confidence,
             "engine": engine,
-            "event": event,
+            "event": event_obj,
+            "timing_ms": {
+                "extract": round(t_extract, 1),
+                "classify": round(t_classify, 1),
+                "upload": round(t_upload, 1),
+                "db": round(t_db, 1),
+                "total": round((time.perf_counter() - t_start) * 1000.0, 1),
+            },
         }
 
     def get_file_row(self, user_id: str, file_id: str, include_blob: bool = False) -> dict[str, Any]:

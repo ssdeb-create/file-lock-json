@@ -519,10 +519,40 @@
     if (vaultSelCount) vaultSelCount.textContent = `${count} selected`;
   }
 
+  function postFormWithProgress(url, fd, headers, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url, true);
+      xhr.timeout = 120000;
+      Object.entries(headers || {}).forEach(([k, v]) => {
+        if (v) xhr.setRequestHeader(k, v);
+      });
+      xhr.upload.addEventListener("progress", (ev) => {
+        if (ev.lengthComputable && typeof onProgress === "function") {
+          onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+        }
+      });
+      xhr.upload.addEventListener("load", () => {
+        if (typeof onProgress === "function") onProgress(100);
+      });
+      xhr.addEventListener("load", () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch {}
+        resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
+      });
+      xhr.addEventListener("error", () => reject(new Error("Network error during upload.")));
+      xhr.addEventListener("timeout", () => reject(new Error("Upload timed out.")));
+      xhr.send(fd);
+    });
+  }
+
   async function uploadFilesToVault(fileListObj) {
     const arr = Array.from(fileListObj || []);
     if (!arr.length) return;
     clearAlerts();
+    const t0 = performance.now();
     const autoSort = vaultAutoSortToggle ? vaultAutoSortToggle.checked : true;
     const fd = new FormData();
     arr.forEach((f) => fd.append("files", f));
@@ -530,22 +560,74 @@
     if (!autoSort && activeView.kind === "folder" && activeView.folderId) {
       fd.append("folder_id", activeView.folderId);
     }
-    setNotice(`Uploading & ${autoSort ? "sorting" : "saving"} ${arr.length} file${arr.length === 1 ? "" : "s"}…`);
-    const { res, data } = await api("/api/vault/files", { method: "POST", body: fd });
-    if (!res.ok) {
-      setError(data.error || "Upload failed.");
+
+    const label = `${arr.length} file${arr.length === 1 ? "" : "s"}`;
+    setNotice(`Preparing ${label}…`);
+
+    // Bypass Vercel proxy hop for direct Browser -> Render upload when configured
+    let targetUrl = "/api/vault/files";
+    const headers = { "X-Requested-With": "LocalFileStudio" };
+    if (bridge()?.hasDirectBackend?.() && bridge()?.getUploadToken) {
+      const tok = await bridge().getUploadToken();
+      if (tok) {
+        targetUrl = bridge().directUrl("/api/vault/files");
+        headers["X-Upload-Auth"] = tok;
+      }
+    }
+
+    let resp;
+    try {
+      resp = await postFormWithProgress(targetUrl, fd, headers, (pct) => {
+        if (pct < 100) {
+          setNotice(`Uploading ${label}… ${pct}%`);
+        } else {
+          setNotice(`${autoSort ? "Sorting & saving" : "Saving"} ${label}…`);
+        }
+      });
+    } catch (err) {
+      setError(err?.message || "Upload failed.");
       return;
     }
-    const okCount = (data.results || []).length;
-    const errCount = (data.errors || []).length;
-    const createdFolders = (data.results || []).filter((r) => r.created_folder).length;
-    const dupCount = (data.results || []).filter((r) => r.is_duplicate).length;
-    let msg = `Saved ${okCount} file${okCount === 1 ? "" : "s"}`;
-    if (createdFolders > 0) msg += ` (created ${createdFolders} new folder${createdFolders === 1 ? "" : "s"})`;
+
+    if (!resp.ok) {
+      setError(resp.data?.error || `Upload failed (${resp.status}).`);
+      return;
+    }
+
+    // Apply results straight into local state (zero extra /api/vault/overview round-trip!)
+    const results = resp.data.results || [];
+    const errors = resp.data.errors || [];
+    results.forEach((r) => {
+      if (r.folder && !folders.some((f) => f.id === r.folder.id)) {
+        folders.push(r.folder);
+      }
+      if (r.file) {
+        files.unshift(r.file);
+      }
+      if (r.event) {
+        activity.unshift(r.event);
+      }
+    });
+    folders.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    renderMeta();
+    renderSidebar();
+    renderFiles();
+    renderSelectionBar();
+    populateFolderSelect(vaultBulkMoveSelect, true, "Move to...");
+    populateFolderSelect(vsFolderSelect, true, "Select folder...");
+
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+    const createdFolders = results.filter((r) => r.created_folder).length;
+    const dupCount = results.filter((r) => r.is_duplicate).length;
+    let msg = `Saved ${results.length} file${results.length === 1 ? "" : "s"} in ${elapsedSec}s`;
+    if (results.length === 1 && results[0].folder_name) {
+      msg += ` → "${results[0].folder_name}"`;
+    } else if (createdFolders > 0) {
+      msg += ` (created ${createdFolders} new folder${createdFolders === 1 ? "" : "s"})`;
+    }
     if (dupCount > 0) msg += ` (${dupCount} moved to Duplicates)`;
-    if (errCount > 0) msg += ` · ${errCount} skipped: ${data.errors.map((e) => `${e.file}: ${e.error}`).join("; ")}`;
+    if (errors.length > 0) msg += ` · ${errors.length} skipped: ${errors.map((e) => `${e.file}: ${e.error}`).join("; ")}`;
     setNotice(msg);
-    refresh();
   }
 
   async function downloadBlobFromApi(url, bodyObj, fallbackName) {

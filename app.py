@@ -128,7 +128,7 @@ for _env_pat in os.environ.get("LFC_ALLOWED_ORIGIN_PATTERNS", "").split(","):
             _ALLOWED_ORIGIN_PATTERNS.append(re.compile(_cleaned_pat, re.IGNORECASE))
         except re.error:
             pass
-_DIRECT_CORS_PREFIXES = ("/api/session", "/api/convert", "/api/compress", "/api/expand", "/api/merge", "/api/scan-pdf", "/api/markdown", "/api/download/")
+_DIRECT_CORS_PREFIXES = ("/api/session", "/api/convert", "/api/compress", "/api/expand", "/api/merge", "/api/scan-pdf", "/api/markdown", "/api/download/", "/api/vault/files")
 _REAPER_STOP = threading.Event()
 
 AUTH_COOKIE_NAME = "lfc_auth"
@@ -4457,7 +4457,7 @@ async def api_vault_delete_folder(request):
 
 
 async def api_vault_upload_files(request):
-    user = await run_in_threadpool(_vault_require_user, request)
+    user = await run_in_threadpool(_get_job_authenticated_user, request)
     if not user:
         return JSONResponse({"error": "Sign in required."}, status_code=401)
     client_ip = _get_client_ip(request)
@@ -4475,12 +4475,15 @@ async def api_vault_upload_files(request):
         auto_sort = str(form.get("auto_sort", "true")).strip().lower() != "false"
         source = str(form.get("source", "upload") or "upload").strip()[:32]
 
+        # Fetch user's folder list ONCE for the entire upload batch (saves N-1 DB round-trips)
+        folders_cache = await run_in_threadpool(VAULT_SERVICE.list_folders, user["id"])
         results: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         for uf in uploads:
             content = await uf.read()
             fname = uf.filename or "file"
             if len(content) > MAX_VAULT_FILE_BYTES:
+                del content
                 errors.append({"file": fname, "error": f"Exceeds {MAX_VAULT_FILE_BYTES // (1024 * 1024)} MB Vault limit."})
                 continue
             try:
@@ -4494,6 +4497,7 @@ async def api_vault_upload_files(request):
                         target_folder_id=target_folder_id,
                         new_folder_name=new_folder_name,
                         auto_sort=auto_sort,
+                        existing_folders=folders_cache,
                     )
                 )
                 results.append(res)
@@ -4501,6 +4505,8 @@ async def api_vault_upload_files(request):
                 errors.append({"file": fname, "error": exc.message})
             except Exception as exc:
                 errors.append({"file": fname, "error": str(exc)})
+            finally:
+                del content
 
         status = 200 if results else 400
         return JSONResponse({"results": results, "errors": errors}, status_code=status)

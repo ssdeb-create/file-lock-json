@@ -92,7 +92,16 @@ class VaultAndBridgeTests(unittest.TestCase):
             self.mailer,
             master_secret="unit-test-vault-master-secret-32bytes!",
         )
-        self.vault = VaultService(self.db, self.auth._master_secret_bytes)
+        self.vault = VaultService(
+            self.db,
+            self.auth._master_secret_bytes,
+            storage=VaultStorageAdapter(
+                s3_endpoint="",
+                s3_access_key="",
+                s3_secret_key="",
+                db_backend="sqlite",
+            ),
+        )
 
         self._orig_db = app_mod.DB
         self._orig_email = app_mod.EMAIL_SERVICE
@@ -447,6 +456,80 @@ class VaultAndBridgeTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_fine_tuned_sorter_biotech_and_fast_image_and_direct_upload(self) -> None:
+        import ai_sorter
+
+        user = self._register_and_verify(self.client_a, "tuned@example.com")
+
+        # 1. Regression test for Plant Molecular Pharming_merged.pdf (must NOT land in Work & Projects!)
+        bio_pdf = make_pdf_bytes(
+            "Plant molecular pharming refers to the use of genetically engineered plants or plant cells "
+            "as biological factories for recombinant protein and vaccine production. "
+            "Our strategy covers biosafety and regulatory requirements."
+        )
+        r = self.client_a.post(
+            "/api/vault/files",
+            files={"files": ("Plant Molecular Pharming_merged.pdf", bio_pdf, "application/pdf")},
+            data={"auto_sort": "true"},
+            headers=self.hdr,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        res = r.json()["results"][0]
+        self.assertEqual(res["folder_name"], "Science & Biotech")
+        self.assertNotIn("work", res["file"]["tags"])
+        self.assertNotIn("strategy", res["file"]["tags"])
+        self.assertFalse(res["file"]["summary"].endswith("biologica…"))
+        self.assertTrue(res["file"]["key_points"])
+        self.assertIn("timing_ms", res)
+
+        # 2. Image extraction skips wasted base64 thumbnail when no external LLM key is set
+        orig_g = os.environ.pop("GEMINI_API_KEY", None)
+        orig_a = os.environ.pop("AI_API_KEY", None)
+        try:
+            ex = ai_sorter.extract_file_content("photo.jpg", "image/jpeg", make_png_bytes(size=(1200, 900)))
+            self.assertIsNone(ex["image_data_url"])
+        finally:
+            if orig_g is not None:
+                os.environ["GEMINI_API_KEY"] = orig_g
+            if orig_a is not None:
+                os.environ["AI_API_KEY"] = orig_a
+
+        # 3. Direct Browser -> Render upload with X-Upload-Auth token (no cookie!)
+        tok_r = self.client_a.get("/api/auth/upload-token", headers=self.hdr)
+        self.assertEqual(tok_r.status_code, 200, tok_r.text)
+        tok = tok_r.json()["upload_token"]
+
+        anon_client = TestClient(app_mod.app, base_url="http://127.0.0.1:8765")
+        app_mod._ALLOWED_ORIGINS.add("https://file-lock-json.vercel.app")
+        try:
+            pre = anon_client.options(
+                "/api/vault/files",
+                headers={
+                    "Origin": "https://file-lock-json.vercel.app",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "X-Requested-With, X-Upload-Auth",
+                },
+            )
+            self.assertEqual(pre.status_code, 204, pre.text)
+            self.assertEqual(pre.headers.get("access-control-allow-origin"), "https://file-lock-json.vercel.app")
+
+            direct_up = anon_client.post(
+                "/api/vault/files",
+                files={"files": ("direct_invoice.txt", b"Invoice #909 GST tax subtotal INR 25000 payment due", "text/plain")},
+                data={"auto_sort": "true"},
+                headers={
+                    **self.hdr,
+                    "Origin": "https://file-lock-json.vercel.app",
+                    "X-Upload-Auth": tok,
+                },
+            )
+            self.assertEqual(direct_up.status_code, 200, direct_up.text)
+            self.assertEqual(direct_up.json()["results"][0]["folder_name"], "Tax & Finance")
+            self.assertEqual(direct_up.json()["results"][0]["file"]["name"], "direct_invoice.txt")
+            self.assertIsNotNone(self.vault.get_file_row(user["id"], direct_up.json()["results"][0]["file"]["id"]))
+        finally:
+            app_mod._ALLOWED_ORIGINS.discard("https://file-lock-json.vercel.app")
 
 
 if __name__ == "__main__":

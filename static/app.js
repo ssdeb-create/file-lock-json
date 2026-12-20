@@ -2411,6 +2411,23 @@
   window.LFCAppBridge = {
     getUser: () => currentUser,
     fmtBytes,
+    directUrl,
+    hasDirectBackend: () => Boolean(DIRECT_BACKEND),
+    getUploadToken: async () => {
+      if (!DIRECT_BACKEND || !currentUser) return "";
+      try {
+        const res = await fetch("/api/auth/upload-token", {
+          method: "GET",
+          headers: { "X-Requested-With": "LocalFileStudio" },
+          cache: "no-store",
+        });
+        if (!res.ok) return "";
+        const d = await res.json();
+        return d.upload_token || "";
+      } catch {
+        return "";
+      }
+    },
     openShareDialog,
     switchMode,
     loadVaultFilesIntoTool: (targetMode, items) => {
