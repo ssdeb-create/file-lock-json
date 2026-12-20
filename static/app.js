@@ -18,6 +18,8 @@
   let scanPages = []; // { file, url, rotation }
   let scanStream = null;
   let scanLocationLabel = "";
+  let selectedMdPreset = "clean";
+  let lastMarkdownPreview = "";
   let filesQueue = [];
   let isBusy = false;
   let tabSessionId = null;
@@ -182,6 +184,20 @@
   const scanPageSizeSelect = document.getElementById("scanPageSizeSelect");
   const scanQualitySelect = document.getElementById("scanQualitySelect");
 
+  const markdownPanel = document.getElementById("markdownPanel");
+  const mdPresetCards = document.querySelectorAll(".md-preset-card");
+  const mdTokenizerSelect = document.getElementById("mdTokenizerSelect");
+  const mdCombineToggle = document.getElementById("mdCombineToggle");
+  const mdMetricsBox = document.getElementById("mdMetricsBox");
+  const mdTokenizerBadge = document.getElementById("mdTokenizerBadge");
+  const mdOrigTokens = document.getElementById("mdOrigTokens");
+  const mdOutTokens = document.getElementById("mdOutTokens");
+  const mdSavedTokens = document.getElementById("mdSavedTokens");
+  const mdReductionPct = document.getElementById("mdReductionPct");
+  const mdDetailLine = document.getElementById("mdDetailLine");
+  const mdPreviewCode = document.getElementById("mdPreviewCode");
+  const mdCopyBtn = document.getElementById("mdCopyBtn");
+
   const runBtn = document.getElementById("runBtn");
   const errorBox = document.getElementById("errorBox");
   const resultsCard = document.getElementById("resultsCard");
@@ -224,6 +240,10 @@
     scan: {
       title: "Scan to PDF",
       sub: "Capture pages with your camera, organize them, and save a clean PDF.",
+    },
+    markdown: {
+      title: "Prepare Markdown",
+      sub: "Convert PDF or Word documents into clean Markdown and see exact token savings.",
     },
   };
 
@@ -734,6 +754,8 @@
       resultsCard.classList.add("hidden");
       resultsList.replaceChildren();
       retentionBanner.classList.add("hidden");
+      if (mdMetricsBox) mdMetricsBox.classList.add("hidden");
+      lastMarkdownPreview = "";
       clearError();
       renderQueue();
       return;
@@ -1093,6 +1115,7 @@
       else if (mode === "compress") runBtn.textContent = "Compressing...";
       else if (mode === "expand") runBtn.textContent = "Expanding...";
       else if (mode === "scan") runBtn.textContent = "Creating PDF...";
+      else if (mode === "markdown") runBtn.textContent = "Preparing Markdown...";
       else runBtn.textContent = "Merging...";
       return;
     }
@@ -1130,6 +1153,8 @@
         expandMethod === "exact_size"
           ? `Expand ${countLabel} to ${expandTargetSizeInput.value || "?"} ${expandTargetUnitSelect.value.toUpperCase()}`
           : `Expand ${countLabel}`;
+    } else if (mode === "markdown") {
+      runBtn.textContent = `Prepare Markdown from ${countLabel}`;
     } else {
       runBtn.textContent = `Merge ${countLabel} into 1 ${selectedMergeFormat.toUpperCase()}`;
     }
@@ -1205,6 +1230,7 @@
       expandPanel.classList.toggle("hidden", mode !== "expand");
       mergePanel.classList.toggle("hidden", mode !== "merge");
       if (scanPanel) scanPanel.classList.toggle("hidden", mode !== "scan");
+      if (markdownPanel) markdownPanel.classList.toggle("hidden", mode !== "markdown");
       dropZone.classList.toggle("hidden", mode === "scan");
       fileQueueWrap.classList.toggle("hidden", mode === "scan" || filesQueue.length === 0);
       if (mode !== "scan") stopScanCamera();
@@ -1438,6 +1464,27 @@
     });
   }
 
+  mdPresetCards.forEach((card) => {
+    card.addEventListener("click", () => {
+      selectedMdPreset = card.dataset.mpreset;
+      mdPresetCards.forEach((c) => c.classList.toggle("active", c === card));
+    });
+  });
+
+  if (mdCopyBtn) {
+    mdCopyBtn.addEventListener("click", async () => {
+      if (!lastMarkdownPreview) return;
+      try {
+        await navigator.clipboard.writeText(lastMarkdownPreview);
+        const orig = mdCopyBtn.textContent;
+        mdCopyBtn.textContent = "Copied";
+        setTimeout(() => { mdCopyBtn.textContent = orig; }, 1600);
+      } catch {
+        showError("Could not copy automatically. Select the preview text to copy.");
+      }
+    });
+  }
+
   runBtn.addEventListener("click", async () => {
     if (mode === "scan" ? scanPages.length === 0 : filesQueue.length === 0) return;
     if (isBusy) return;
@@ -1467,6 +1514,11 @@
           fd.append("include_location", "true");
           fd.append("location_label", scanLocationLabel);
         }
+      } else if (mode === "markdown") {
+        endpoint = "/api/markdown";
+        fd.append("preset", selectedMdPreset);
+        fd.append("tokenizer", mdTokenizerSelect.value);
+        fd.append("combine", mdCombineToggle.checked ? "true" : "false");
       } else if (mode === "convert") {
         fd.append("target_format", selectedFormat);
         fd.append("merge", mergeToggle.checked ? "true" : "false");
@@ -1670,7 +1722,35 @@
       fetchHistory();
     } else {
       retentionBanner.classList.add("hidden");
+      if (mdMetricsBox) mdMetricsBox.classList.add("hidden");
+      lastMarkdownPreview = "";
       wipeNowBtn.textContent = "Clear session";
+    }
+
+    if (data.markdown_metrics && mdMetricsBox) {
+      const m = data.markdown_metrics;
+      mdTokenizerBadge.textContent = m.tokenizer_standard || "o200k_base";
+      mdOrigTokens.textContent = Number(m.original_tokens || 0).toLocaleString();
+      mdOutTokens.textContent = Number(m.markdown_tokens || 0).toLocaleString();
+      mdSavedTokens.textContent = Number(m.tokens_saved || 0).toLocaleString();
+      mdReductionPct.textContent = `${m.reduction_percent || 0}%`;
+      const parts = [
+        `${Number(m.original_words || 0).toLocaleString()} → ${Number(m.markdown_words || 0).toLocaleString()} words`,
+        `File size: ${fmtBytes(m.original_bytes || 0)} → ${fmtBytes(m.output_bytes || 0)} (${m.file_size_reduction_percent || 0}% smaller)`,
+      ];
+      if (!m.exact_tokenizer) {
+        parts.push("Approximate count used locally; exact tiktoken BPE runs on the web server.");
+      }
+      if (m.image_only_pages > 0) {
+        parts.push(`${m.image_only_pages} image-only page(s) had no selectable text.`);
+      }
+      mdDetailLine.textContent = parts.join(" · ");
+      lastMarkdownPreview = data.markdown_preview || "";
+      mdPreviewCode.textContent = lastMarkdownPreview || "(No selectable text found)";
+      mdMetricsBox.classList.remove("hidden");
+    } else if (mdMetricsBox) {
+      lastMarkdownPreview = "";
+      mdMetricsBox.classList.add("hidden");
     }
 
     resultsCard.classList.remove("hidden");

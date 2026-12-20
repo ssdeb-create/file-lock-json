@@ -7,7 +7,7 @@
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
   <title>File Studio — Convert, Optimize &amp; Organize Documents</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261221-scan1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261221-md1" />
 </head>
 <body>
   <header class="topbar">
@@ -232,6 +232,15 @@
               <span class="tab-copy">
                 <span class="tab-title">Scan to PDF</span>
                 <span class="tab-sub">Camera &amp; multi-page</span>
+              </span>
+            </button>
+            <button class="tab-btn" data-mode="markdown" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15v-4l2 2 2-2v4"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Markdown</span>
+                <span class="tab-sub">Reduce AI tokens</span>
               </span>
             </button>
           </nav>
@@ -647,6 +656,39 @@
             </div>
           </div>
 
+          <!-- MARKDOWN PANEL -->
+          <div id="markdownPanel" class="options-panel hidden">
+            <div class="section-label">Cleanup style</div>
+            <div class="preset-grid" role="radiogroup" aria-label="Markdown cleanup style">
+              <button type="button" class="md-preset-card" data-mpreset="compact">
+                <strong>Compact for AI</strong>
+                <span>Tight spacing &amp; minimal boilerplate for lowest token usage</span>
+              </button>
+              <button type="button" class="md-preset-card active" data-mpreset="clean">
+                <strong>Clean <em>Recommended</em></strong>
+                <span>Headings, lists &amp; tables kept; headers &amp; page numbers stripped</span>
+              </button>
+              <button type="button" class="md-preset-card" data-mpreset="preserve">
+                <strong>Preserve structure</strong>
+                <span>Keeps page markers, emphasis &amp; full original wording</span>
+              </button>
+            </div>
+            <div class="sub-options">
+              <div class="opt-field min-w-270">
+                <label for="mdTokenizerSelect">Token counter standard</label>
+                <select id="mdTokenizerSelect" class="select-input">
+                  <option value="o200k_base" selected>o200k_base (GPT-4o / modern standard)</option>
+                  <option value="cl100k_base">cl100k_base (GPT-4 / standard)</option>
+                </select>
+              </div>
+              <label class="checkbox-card mt-18">
+                <input id="mdCombineToggle" type="checkbox" />
+                <span>Combine multiple files into one .md</span>
+              </label>
+            </div>
+            <p class="helper-note">Works with <strong>PDF, DOC, and DOCX</strong>. Compares extracted copy-paste text tokens against the cleaned Markdown output honestly.</p>
+          </div>
+
           <div class="action-bar">
             <button id="runBtn" class="primary-btn" type="button" disabled>
               Select files to start
@@ -668,6 +710,26 @@
             </div>
           </div>
           <div id="retentionBanner" class="retention-banner hidden"></div>
+          <div id="mdMetricsBox" class="md-metrics-box hidden">
+            <div class="md-metrics-head">
+              <strong>Token savings summary</strong>
+              <span id="mdTokenizerBadge" class="md-std-badge">tiktoken · o200k_base</span>
+            </div>
+            <div class="md-kpi-grid">
+              <div class="md-kpi"><span class="md-kpi-label">Original tokens</span><strong id="mdOrigTokens">0</strong></div>
+              <div class="md-kpi"><span class="md-kpi-label">Markdown tokens</span><strong id="mdOutTokens">0</strong></div>
+              <div class="md-kpi"><span class="md-kpi-label">Tokens saved</span><strong id="mdSavedTokens" class="accent">0</strong></div>
+              <div class="md-kpi"><span class="md-kpi-label">Reduction</span><strong id="mdReductionPct" class="accent">0%</strong></div>
+            </div>
+            <p id="mdDetailLine" class="helper-note mt-12"></p>
+            <div class="md-preview-wrap">
+              <div class="md-preview-head">
+                <span>Preview</span>
+                <button id="mdCopyBtn" type="button" class="ghost-dark-btn">Copy Markdown</button>
+              </div>
+              <pre id="mdPreviewCode" class="md-preview-code"></pre>
+            </div>
+          </div>
           <ul id="resultsList" class="results-list"></ul>
         </section>
 
@@ -751,6 +813,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261221-scan1"></script>
+  <script src="/static/app.js?v=20261221-md1"></script>
 </body>
 </html>
