@@ -35,7 +35,7 @@ from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
+from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -86,14 +86,6 @@ for _env_h in os.environ.get("LFC_ALLOWED_HOSTS", "").split(","):
     _cleaned_h = _env_h.strip().lower()
     if _cleaned_h:
         _ALLOWED_HOSTNAMES.add(_cleaned_h)
-_render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
-if _render_host:
-    _ALLOWED_HOSTNAMES.add(_render_host)
-_fly_app = os.environ.get("FLY_APP_NAME", "").strip().lower()
-if _fly_app:
-    _ALLOWED_HOSTNAMES.add(f"{_fly_app}.fly.dev")
-GOOGLE_SITE_VERIFICATION = re.sub(r"[^A-Za-z0-9._-]", "", os.environ.get("LFC_GOOGLE_SITE_VERIFICATION", "").strip())
-TRUST_PROXY_IP = os.environ.get("LFC_TRUST_PROXY_IP", "false").strip().lower() in {"1", "true", "yes"}
 STRICT_IP_BINDING = os.environ.get("LFC_STRICT_IP_BINDING", "true").strip().lower() in {"1", "true", "yes"}
 _REAPER_STOP = threading.Event()
 
@@ -2605,13 +2597,6 @@ def _merge_sync(
 
 
 def _get_client_ip(request) -> str:
-    if TRUST_PROXY_IP:
-        xff = request.headers.get("x-forwarded-for", "").strip()
-        if xff:
-            return xff.split(",")[0].strip()
-        xri = request.headers.get("x-real-ip", "").strip()
-        if xri:
-            return xri
     return request.client.host if request.client and request.client.host else "unknown"
 
 
@@ -2836,11 +2821,6 @@ async def ws_ticket(websocket: WebSocket):
 
 
 async def home(request):
-    if GOOGLE_SITE_VERIFICATION:
-        html_txt = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        meta_tag = f'  <meta name="google-site-verification" content="{GOOGLE_SITE_VERIFICATION}" />\n</head>'
-        html_txt = html_txt.replace("</head>", meta_tag, 1)
-        return HTMLResponse(html_txt)
     return FileResponse(STATIC_DIR / "index.html")
 
 
@@ -2848,28 +2828,12 @@ async def healthz(request):
     return JSONResponse({"status": "ok"})
 
 
-async def robots_txt(request):
-    host_hdr = request.headers.get("host", "127.0.0.1:8765").strip()
-    scheme = "https" if (TRUST_PROXY_IP and request.headers.get("x-forwarded-proto", "").lower() == "https") or request.url.scheme == "https" else "http"
-    body = f"User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: {scheme}://{host_hdr}/sitemap.xml\n"
-    return PlainTextResponse(body)
-
-
-async def sitemap_xml(request):
-    host_hdr = request.headers.get("host", "127.0.0.1:8765").strip()
-    scheme = "https" if (TRUST_PROXY_IP and request.headers.get("x-forwarded-proto", "").lower() == "https") or request.url.scheme == "https" else "http"
-    xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-        f"  <url><loc>{scheme}://{host_hdr}/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>\n"
-        "</urlset>\n"
-    )
-    return Response(content=xml, media_type="application/xml")
-
-
 async def health(request):
     return JSONResponse({
         "status": "ok",
+        "mode": "local-standalone",
+        "database": False,
+        "auth_required": False,
         "offline": True,
         "internet_required": False,
         "zero_retention": True,
@@ -3135,8 +3099,6 @@ async def api_download(request):
 routes = [
     Route("/", home, methods=["GET"]),
     Route("/healthz", healthz, methods=["GET"]),
-    Route("/robots.txt", robots_txt, methods=["GET"]),
-    Route("/sitemap.xml", sitemap_xml, methods=["GET"]),
     Route("/api/health", health, methods=["GET"]),
     Route("/api/session", api_create_session, methods=["POST"]),
     Route("/api/session/ping", api_session_ping, methods=["POST"]),
@@ -3202,8 +3164,7 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
             f"connect-src 'self' ws://{host_hdr} wss://{host_hdr}; object-src 'none'; "
             "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         )
-        proto = request.headers.get("x-forwarded-proto", "").lower() if TRUST_PROXY_IP else request.url.scheme
-        if proto == "https":
+        if request.url.scheme == "https":
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"

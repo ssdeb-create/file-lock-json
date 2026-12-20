@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Zero-retention file converter, compressor, exact-size expander, and lossless merger for JPG, JPEG, PNG, PDF, DOC, and DOCX with instant tab-close data deletion." />
-  <meta name="robots" content="index, follow" />
-  <title>Local File Studio — Offline Converter, Compressor, Expander &amp; Merger</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261219-sec2" />
+  <meta name="description" content="Local database-less, zero-retention file converter, compressor, exact-size expander, and lossless merger for JPG, JPEG, PNG, PDF, DOC, and DOCX." />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>Local File Studio — Local Offline Edition (No DB, No Sign-In)</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261220-local1" />
 </head>
 <body>
   <header class="topbar">
@@ -385,6 +385,7 @@
     </div>
     <div class="dialog-body">
       <p><strong>Internet Required?</strong> <span class="badge-green">No — 0% Internet Needed</span></p>
+      <p><strong>Database / Account Required?</strong> <span class="badge-green">No — Database-less, No Sign-In</span></p>
       <p>All processing runs directly on your PC using local Python libraries and Microsoft Word. No files ever leave your computer.</p>
       <h4>Privacy &amp; Permanent Auto-Deletion</h4>
       <ul>
@@ -395,13 +396,14 @@
       </ul>
       <h4>Ways to Host &amp; Launch Locally</h4>
       <ul>
-        <li><strong>On-Demand Launcher (Localhost Only):</strong> Double-click <code>C:\LocalFileConverter\Start-LocalFileConverter.bat</code> whenever needed. Close its console window when finished to free 100% of RAM.</li>
-        <li><strong>Home Wi-Fi / LAN Mode:</strong> Double-click <code>C:\LocalFileConverter\Start-LAN.bat</code> to access from your phone/tablet on the same Private Wi-Fi (each tab session stays strictly isolated).</li>
-        <li><strong>Standalone Window Mode:</strong> Launch Edge or Chrome with <code>--app=http://127.0.0.1:8765</code> for a native app-style window.</li>
+        <li><strong>On-Demand Launcher (Localhost Only):</strong> Double-click <code>Start-LocalFileConverter.bat</code> inside this folder whenever needed. Close its console window (or run <code>Stop-LocalFileConverter.bat</code>) when finished to free 100% of RAM.</li>
+        <li><strong>Standalone App Window Mode:</strong> Double-click <code>Start-AppWindow.bat</code> to launch in a dedicated Edge or Chrome app window without browser tabs.</li>
+        <li><strong>Home Wi-Fi / LAN Mode:</strong> Double-click <code>Start-LAN.bat</code> to access from your phone/tablet on the same Private Wi-Fi (each tab session stays strictly isolated).</li>
+        <li><strong>Environment Check &amp; Setup:</strong> Run <code>Setup-Local.bat</code> to verify Python dependencies and Microsoft Word / LibreOffice availability.</li>
       </ul>
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261219-sec2"></script>
+  <script src="/static/app.js?v=20261220-local1"></script>
 </body>
 </html>

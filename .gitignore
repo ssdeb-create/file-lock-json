@@ -2,6 +2,13 @@ jobs/
 __pycache__/
 *.pyc
 *.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.venv/
+.pytest_cache/
 Phone-Link.txt
 Phone-Link.url
 .env
+.env.*

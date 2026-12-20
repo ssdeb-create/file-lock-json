@@ -1,41 +1,81 @@
-# Local File Studio (`C:\LocalFileConverter`)
+# Local File Studio — Local Standalone Edition (No DB, No Sign-In)
 
-100% offline local file converter, compressor, expander (with exact required size), and merger for **JPG, JPEG, PNG, DOC, DOCX, and PDF**.
+A **100% offline, database-less, zero-retention** local file converter, compressor, exact-size expander, and lossless merger for **JPG, JPEG, PNG, DOC, DOCX, and PDF**, packaged to run directly on your PC as `http://127.0.0.1:8765`.
 
-## Launch
-Double-click `C:\LocalFileConverter\Start-LocalFileConverter.bat`, or run:
-```powershell
-C:\Python315\python.exe C:\LocalFileConverter\app.py
+- **No database** (no Neon Postgres, no SQLite, no user tables).
+- **No sign-up / sign-in / email verification / password flows** — opens straight into the converter workstation.
+- **Zero retention** — uploaded files are shredded immediately after processing; outputs stay AES-256-GCM encrypted in volatile per-tab RAM and wipe instantly when the browser tab closes.
+
+## Local File System Layout
+
+```text
+C:\LocalFileConverter-Local\
+├── app.py                        # Starlette/Uvicorn offline backend (no DB, no auth)
+├── requirements.txt              # Minimal local-only Python dependencies
+├── static\
+│   ├── index.html                # Workstation UI (no auth gate)
+│   ├── app.js                    # Client logic & live WebSocket wipe ticket
+│   └── styles.css                # Styling
+├── scripts\
+│   ├── check_env.py              # Verifies Python deps, Word/LibreOffice, jobs\ permissions, port
+│   └── launch_app.py             # Starts localhost server & opens Edge/Chrome app window
+├── Start-LocalFileConverter.bat  # One-click localhost launcher (default browser)
+├── Start-AppWindow.bat           # One-click standalone Edge/Chrome app-window launcher
+├── Start-LAN.bat                 # Optional offline Home Wi-Fi / LAN mode
+├── Setup-Local.bat               # Install/verify dependencies (pass --venv for isolated venv)
+├── Stop-LocalFileConverter.bat   # Safely stops any instance running from this folder
+└── jobs\                         # Temporary encrypted workspace (auto-created, wiped on exit)
 ```
-Then open `http://127.0.0.1:8765` in your browser.
 
-## Internet Required?
-**No.** Everything runs locally using Pillow, PyMuPDF, Starlette/Uvicorn, and your locally installed Microsoft Word (`Office16`).
+## Quick Start
 
-## Security & Zero-Retention Privacy
-- **No Persistent User Data:** Uploaded input files and temporary working files are permanently shredded (random + zero overwrite, fsync, rename, unlink) immediately after processing finishes.
-- **Per-Tab Live Ticket & AES-256-GCM Encryption:** Each browser tab opens an isolated Ticket ID kept `LIVE` via WebSocket (with HTTP heartbeat fallback). Outputs awaiting download are encrypted with a volatile RAM-only per-tab key and bound to your ticket token.
-- **Instant Tab-Close Wipe:** Closing or refreshing the browser tab automatically triggers immediate permanent wipe of keys, ticket data, and outputs (`pagehide` / `beforeunload` + WebSocket disconnect 8s crash-grace reaper + startup/shutdown disk scrub).
-- **Anti-Bot / Anti-Phishing Defenses:** Enforces Host header checks (anti-DNS-rebinding), strict same-origin `Origin` / `Sec-Fetch-Site` / custom header validation, strict CSP (`frame-ancestors 'none'`), magic-byte content checks, and per-IP rate limiting.
+1. Double-click **`Start-LocalFileConverter.bat`** (opens `http://127.0.0.1:8765` in your default browser), **or** double-click **`Start-AppWindow.bat`** for a dedicated tabless app window.
+2. Close the console window (or run **`Stop-LocalFileConverter.bat`**) when done so it uses 0 RAM.
+3. Optional: run **`Setup-Local.bat`** once on a fresh PC (or `Setup-Local.bat --venv` to isolate packages in `.venv\`) to install dependencies and run environment diagnostics.
+4. Optional LAN sharing (still offline): double-click **`Start-LAN.bat`** and open the printed `http://<LAN-IP>:8765` link on a phone/tablet connected to the same Wi-Fi.
 
-## Live Web Deployment Notes
-If deploying to a public server / VPS:
-1. **Always terminate HTTPS (TLS) in front of Uvicorn** (e.g., Nginx, Caddy, or Cloudflare) with WebSocket proxy support (`Upgrade` / `Connection` headers).
-2. **Run a single worker process (`--workers 1`)** because all Ticket IDs, AES-256-GCM keys, and encrypted outputs stay in volatile RAM (no shared database).
-3. **Configure environment variables:**
-   - `LFC_ALLOWED_HOSTS=yourdomain.com,www.yourdomain.com`
-   - `LFC_TRUST_PROXY_IP=true` (when behind Nginx/Caddy/Cloudflare)
-   - `LFC_STRICT_IP_BINDING=false` (optional, if mobile visitors switch 5G/Wi-Fi while keeping a tab open)
-4. **Word `.doc` on Linux:** `JPG, JPEG, PNG, PDF, DOCX` work natively in Python on Linux; `.doc` conversion requires LibreOffice (`soffice`) on Linux or Microsoft Word on Windows.
+### Manual Launch
 
-## Local Backend Hosting Options
-1. **On-Demand (Default):** Run `Start-LocalFileConverter.bat` when needed; close its window when done so it uses 0 RAM in the background.
-2. **App-Window Mode (No Browser Tabs):**
-   ```powershell
-   msedge --app=http://127.0.0.1:8765
-   ```
-3. **Silent Background Startup (`pythonw.exe`):** Schedule `C:\Python315\pythonw.exe C:\LocalFileConverter\app.py` at logon via Task Scheduler.
-4. **Home Wi-Fi / LAN Sharing (Still Offline):**
-   ```powershell
-   C:\Python315\python.exe C:\LocalFileConverter\app.py --host 0.0.0.0 --port 8765
-   ```
+```powershell
+C:\Python315\python.exe C:\LocalFileConverter-Local\app.py --host 127.0.0.1 --open-browser
+```
+
+### Environment Check
+
+```powershell
+C:\Python315\python.exe C:\LocalFileConverter-Local\scripts\check_env.py
+```
+
+## Git Version Control (All Versions Kept in One Repo)
+
+Both editions are version-controlled in the private GitHub repository `https://github.com/ssdeb-create/file-lock-json.git`:
+
+| Branch / Tag | Purpose | Folder on This PC |
+| --- | --- | --- |
+| `main` (`v2.0-web-auth-db`) | **Live Web Edition** (Render + Neon Postgres + Email Sign-In/Sign-Up + Retention) | `C:\LocalFileConverter` |
+| `local-offline` (`v1.1-local-standalone`) | **Local Standalone PC Edition** (No DB, No Auth, Local Launchers) | `C:\LocalFileConverter-Local` |
+| Tag `v1.0-zero-retention` | Original zero-retention baseline before DB/auth changes (`0f3a69c`) | — |
+
+Keeping `main` and `local-offline` in separate folders ensures local changes never accidentally affect the live web deployment on `main`.
+
+### Common Git Commands
+
+```powershell
+# View all branches and version tags
+git branch -a
+git tag -l -n1
+git log --all --oneline --decorate
+
+# Pull updates for the local edition
+git -C C:\LocalFileConverter-Local pull origin local-offline
+
+# Check out any historical version safely into a separate folder
+git clone --branch v1.0-zero-retention https://github.com/ssdeb-create/file-lock-json.git C:\LFC-v1
+```
+
+## Privacy & Security
+
+- **No Persistent User Data:** Uploaded inputs and temp files are overwritten (random + zeros), `fsync`ed, renamed, and unlinked immediately after processing finishes.
+- **Per-Tab Live Ticket & AES-256-GCM Encryption:** Each tab holds an isolated RAM-only key bound to its session token and IP; outputs awaiting download are encrypted in memory and wiped on tab close (`pagehide`/`beforeunload` + WebSocket disconnect 8s reaper + 90s heartbeat backup).
+- **Local Hardening:** Enforces Host allowlist (anti-DNS-rebinding), same-origin `Origin` / `Sec-Fetch-Site` / custom client header checks, strict CSP (`frame-ancestors 'none'`), magic-byte content checks, and rate limiting.
+- **Office Support:** Images, PDF, and DOCX work natively in Python; `.doc` conversion uses locally installed Microsoft Word (`Office16`) on Windows (or LibreOffice on Linux/macOS).
