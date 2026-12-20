@@ -1005,7 +1005,7 @@ body {
   flex-wrap: wrap;
   gap: 14px;
   margin-top: 16px;
-  align-items: center;
+  align-items: flex-end;
 }
 
 .opt-field {
@@ -1582,7 +1582,14 @@ input[type="checkbox"] {
   color: var(--text);
 }
 
-.scan-perm-copy span {
+.scan-perm-copy strong .label-hint {
+  display: inline;
+  margin-left: 4px;
+  font-weight: 400;
+  font-size: 0.76rem;
+}
+
+.scan-perm-copy > span {
   display: block;
   font-size: 0.76rem;
   color: var(--subtle);
