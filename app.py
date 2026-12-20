@@ -30,7 +30,7 @@ import pymupdf
 import uvicorn
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from lxml import etree
-from PIL import Image, ImageOps
+from PIL import Image, ImageEnhance, ImageOps
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -46,6 +46,7 @@ from auth_service import (
     AuthRetentionService,
     FILE_RETENTION_SECONDS,
     HISTORY_RETENTION_SECONDS,
+    SCAN_RETENTION_SECONDS,
     normalize_email,
 )
 from db import Database, load_local_env_files
@@ -120,7 +121,7 @@ for _env_pat in os.environ.get("LFC_ALLOWED_ORIGIN_PATTERNS", "").split(","):
             _ALLOWED_ORIGIN_PATTERNS.append(re.compile(_cleaned_pat, re.IGNORECASE))
         except re.error:
             pass
-_DIRECT_CORS_PREFIXES = ("/api/session", "/api/convert", "/api/compress", "/api/expand", "/api/merge", "/api/download/")
+_DIRECT_CORS_PREFIXES = ("/api/session", "/api/convert", "/api/compress", "/api/expand", "/api/merge", "/api/scan-pdf", "/api/download/")
 _REAPER_STOP = threading.Event()
 
 AUTH_COOKIE_NAME = "lfc_auth"
@@ -3277,6 +3278,8 @@ async def _run_protected_job(
     mode: str,
     job_title: str,
     default_detail: str,
+    file_retention_seconds: int | None = None,
+    custom_summary: str | None = None,
 ):
     sess = _authenticate_session(request)
     client_ip = _get_client_ip(request)
@@ -3310,17 +3313,20 @@ async def _run_protected_job(
                     exact_input_filenames,
                     job_dir / "out",
                     result,
+                    file_retention_seconds,
+                    custom_summary,
                 )
                 result["signed_in"] = True
                 result["task_id"] = retention_info["task_id"]
                 result["job_title"] = retention_info["job_title"]
+                result["retention_seconds"] = retention_info["retention_seconds"]
                 result["retention_expires_at"] = retention_info["retention_expires_at"]
                 result["history_expires_at"] = retention_info["history_expires_at"]
                 result["retention_warnings"] = retention_info["warnings"]
             except Exception as exc:
                 result["signed_in"] = True
                 result["job_title"] = resolved_title
-                result["retention_warnings"] = [f"Could not persist 1-day retention / history: {exc}"]
+                result["retention_warnings"] = [f"Could not save task history / retained output: {exc}"]
         else:
             result["signed_in"] = False
         return result
@@ -3535,6 +3541,210 @@ async def api_merge(request):
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
+def _apply_scan_filter(im: Image.Image, filter_mode: str) -> Image.Image:
+    im = ImageOps.exif_transpose(im)
+    if im.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", im.size, (255, 255, 255))
+        rgba = im.convert("RGBA")
+        bg.paste(rgba, mask=rgba.split()[-1])
+        im = bg
+    elif im.mode != "RGB":
+        im = im.convert("RGB")
+
+    if filter_mode == "enhanced":
+        im = ImageOps.autocontrast(im, cutoff=1)
+        im = ImageEnhance.Brightness(im).enhance(1.06)
+        im = ImageEnhance.Contrast(im).enhance(1.22)
+        im = ImageEnhance.Sharpness(im).enhance(1.28)
+    elif filter_mode == "grayscale":
+        gray = ImageOps.grayscale(im)
+        gray = ImageOps.autocontrast(gray, cutoff=1)
+        im = gray.convert("RGB")
+    elif filter_mode == "bw":
+        gray = ImageOps.grayscale(im)
+        gray = ImageOps.autocontrast(gray, cutoff=2)
+        gray = ImageEnhance.Contrast(gray).enhance(2.1)
+        im = gray.point(lambda px: 255 if px > 155 else 0, mode="L").convert("RGB")
+    return im
+
+
+def _scan_pages_to_pdf_sync(
+    saved: list[tuple[Path, str]],
+    job_id: str,
+    job_dir: Path,
+    page_size: str,
+    filter_mode: str,
+    quality: int,
+    rotations: list[int],
+    output_stem: str,
+    location_label: str,
+) -> dict[str, Any]:
+    out_dir = job_dir / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = sanitize_filename(output_stem).rsplit(".", 1)[0].strip(" ._-") or "scanned_document"
+    out_name = f"{safe_stem}.pdf"
+    out_path = out_dir / out_name
+
+    pdf = pymupdf.open()
+    total_orig = 0
+    page_count = 0
+    stamp_text = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+
+    try:
+        for idx, src_path in enumerate(saved):
+            orig_name = src_path.name
+            ext = src_path.suffix.lower().lstrip(".")
+            if ext not in IMAGE_FORMATS:
+                raise ValueError(f"Unsupported scan page '{orig_name}'. Only JPG, JPEG, and PNG images are accepted.")
+            total_orig += src_path.stat().st_size
+            with Image.open(src_path) as raw_im:
+                im = _apply_scan_filter(raw_im, filter_mode)
+                deg = rotations[idx] % 360 if idx < len(rotations) else 0
+                if deg in (90, 180, 270):
+                    # PIL rotate is counter-clockwise; UI rotates clockwise
+                    im = im.rotate(-deg, expand=True)
+
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=quality, optimize=True)
+                img_bytes = buf.getvalue()
+                w_px, h_px = im.size
+
+            if page_size == "a4":
+                pw, ph = (595.28, 841.89) if h_px >= w_px else (841.89, 595.28)
+                margin = 20.0
+                footer_space = 16.0 if location_label else 0.0
+                avail_w = pw - margin * 2
+                avail_h = ph - margin * 2 - footer_space
+                scale = min(avail_w / max(1, w_px), avail_h / max(1, h_px))
+                rw, rh = w_px * scale, h_px * scale
+                x0 = (pw - rw) / 2.0
+                y0 = margin + (avail_h - rh) / 2.0
+                page = pdf.new_page(width=pw, height=ph)
+                page.insert_image(pymupdf.Rect(x0, y0, x0 + rw, y0 + rh), stream=img_bytes)
+            elif page_size == "letter":
+                pw, ph = (612.0, 792.0) if h_px >= w_px else (792.0, 612.0)
+                margin = 20.0
+                footer_space = 16.0 if location_label else 0.0
+                avail_w = pw - margin * 2
+                avail_h = ph - margin * 2 - footer_space
+                scale = min(avail_w / max(1, w_px), avail_h / max(1, h_px))
+                rw, rh = w_px * scale, h_px * scale
+                x0 = (pw - rw) / 2.0
+                y0 = margin + (avail_h - rh) / 2.0
+                page = pdf.new_page(width=pw, height=ph)
+                page.insert_image(pymupdf.Rect(x0, y0, x0 + rw, y0 + rh), stream=img_bytes)
+            else:
+                # Fit page to scanned image dimensions (72pt/in equivalent capped cleanly)
+                pw, ph = float(w_px) * 72.0 / 150.0, float(h_px) * 72.0 / 150.0
+                footer_space = 18.0 if location_label else 0.0
+                page = pdf.new_page(width=pw, height=ph + footer_space)
+                page.insert_image(pymupdf.Rect(0, 0, pw, ph), stream=img_bytes)
+
+            if location_label:
+                footer = f"Scanned {stamp_text}  ·  Location: {location_label}"
+                page.insert_text(
+                    pymupdf.Point(16, page.rect.height - 6),
+                    footer[:140],
+                    fontsize=7.2,
+                    color=(0.38, 0.43, 0.40),
+                )
+            page_count += 1
+
+        meta = {
+            "title": safe_stem.replace("_", " "),
+            "subject": f"Scanned PDF ({page_count} page{'s' if page_count != 1 else ''})",
+            "creator": "File Studio",
+        }
+        if location_label:
+            meta["keywords"] = f"scan, location:{location_label}"
+        pdf.set_metadata(meta)
+        pdf.save(str(out_path), deflate=True, garbage=3)
+    finally:
+        pdf.close()
+
+    out_sz = out_path.stat().st_size
+    note_parts = [f"{page_count} scanned page{'s' if page_count != 1 else ''}", filter_mode.upper() if filter_mode == "bw" else filter_mode.title()]
+    if location_label:
+        note_parts.append(f"Location: {location_label}")
+
+    return {
+        "job_id": job_id,
+        "items": [
+            {
+                "original_name": f"{page_count} scanned page{'s' if page_count != 1 else ''}",
+                "output_name": out_name,
+                "original_bytes": total_orig,
+                "output_bytes": out_sz,
+                "pages": page_count,
+                "download_url": f"/api/download/{job_id}/{out_name}",
+                "note": " · ".join(note_parts),
+                "location_label": location_label or None,
+            }
+        ],
+        "bundle_url": None,
+        "scan_location": location_label or None,
+        "retention_days": 7,
+    }
+
+
+async def api_scan_pdf(request):
+    try:
+        form = await request.form()
+        uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
+        if not uploads:
+            return JSONResponse({"error": "Capture or add at least one page image first."}, status_code=400)
+
+        page_size = str(form.get("page_size", "a4")).strip().lower()
+        if page_size not in {"fit", "a4", "letter"}:
+            page_size = "a4"
+
+        filter_mode = str(form.get("filter_mode", "enhanced")).strip().lower()
+        if filter_mode not in {"original", "enhanced", "grayscale", "bw"}:
+            filter_mode = "enhanced"
+
+        quality = max(55, min(95, int(form.get("quality", 86) or 86)))
+
+        rotations: list[int] = []
+        raw_rot = str(form.get("rotations", "")).strip()
+        if raw_rot:
+            try:
+                parsed = json.loads(raw_rot)
+                if isinstance(parsed, list):
+                    rotations = [int(x) % 360 for x in parsed[:MAX_UPLOAD_FILES]]
+            except Exception:
+                rotations = []
+
+        include_loc = str(form.get("include_location", "false")).strip().lower() == "true"
+        location_label = ""
+        if include_loc:
+            raw_loc = _XML_CTRL_RE.sub("", str(form.get("location_label", ""))).strip()
+            location_label = re.sub(r"[^A-Za-z0-9.,°\-+ /:]", "", raw_loc)[:100].strip()
+
+        job_title = str(form.get("job_title", "")).strip()
+        out_stem = _clean_job_title(job_title) or f"scan_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}"
+        summary_parts = [f"{len(uploads)} scanned page{'s' if len(uploads) != 1 else ''}"]
+        if location_label:
+            summary_parts.append(f"Location: {location_label}")
+
+        result = await _run_protected_job(
+            request,
+            uploads,
+            lambda saved, job_id, job_dir: _scan_pages_to_pdf_sync(
+                saved, job_id, job_dir, page_size, filter_mode, quality, rotations, out_stem, location_label
+            ),
+            mode="scan",
+            job_title=job_title or f"Scanned PDF ({len(uploads)} page{'s' if len(uploads) != 1 else ''})",
+            default_detail="to PDF",
+            file_retention_seconds=SCAN_RETENTION_SECONDS,
+            custom_summary=" · ".join(summary_parts),
+        )
+        return JSONResponse(result)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
 async def api_download(request):
     try:
         sess = _authenticate_session(request)
@@ -3615,6 +3825,7 @@ routes = [
     Route("/api/compress", api_compress, methods=["POST"]),
     Route("/api/expand", api_expand, methods=["POST"]),
     Route("/api/merge", api_merge, methods=["POST"]),
+    Route("/api/scan-pdf", api_scan_pdf, methods=["POST"]),
     Route("/api/download/{job_id}/{filename}", api_download, methods=["GET"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
@@ -3719,7 +3930,7 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         if is_direct_cors and allowed_ext_origin:
             _apply_cors_headers(response, origin)
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=(self)"
         response.headers["Content-Security-Policy"] = (
             f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "
             f"connect-src 'self' ws://{host_hdr} wss://{host_hdr}; object-src 'none'; "

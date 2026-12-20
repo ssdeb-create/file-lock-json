@@ -7,7 +7,7 @@
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
   <title>File Studio — Convert, Optimize &amp; Organize Documents</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261221-calm1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261221-scan1" />
 </head>
 <body>
   <header class="topbar">
@@ -223,6 +223,15 @@
               <span class="tab-copy">
                 <span class="tab-title">Merge</span>
                 <span class="tab-sub">Combine into one file</span>
+              </span>
+            </button>
+            <button class="tab-btn" data-mode="scan" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Scan to PDF</span>
+                <span class="tab-sub">Camera &amp; multi-page</span>
               </span>
             </button>
           </nav>
@@ -553,6 +562,91 @@
             <p id="mergeQualityNote" class="helper-note"></p>
           </div>
 
+          <!-- SCAN TO PDF PANEL -->
+          <div id="scanPanel" class="scan-panel hidden">
+            <div class="scan-perms-grid">
+              <div class="scan-perm-card">
+                <div class="scan-perm-copy">
+                  <strong>Camera access</strong>
+                  <span id="scanCamStatus">Off until you enable it</span>
+                </div>
+                <div class="scan-perm-actions">
+                  <button id="scanCamToggleBtn" type="button" class="primary-btn compact-btn">Enable camera</button>
+                  <button id="scanPickPhotoBtn" type="button" class="ghost-dark-btn">Add photo</button>
+                  <input id="scanFileInput" type="file" accept="image/jpeg,image/png" capture="environment" multiple hidden />
+                </div>
+              </div>
+
+              <div class="scan-perm-card">
+                <div class="scan-perm-copy">
+                  <strong>Location tag <span class="label-hint">Optional</span></strong>
+                  <span id="scanLocStatus">Not requested</span>
+                </div>
+                <div class="scan-perm-actions">
+                  <label class="checkbox-card">
+                    <input id="scanLocToggle" type="checkbox" />
+                    <span>Include location</span>
+                  </label>
+                  <button id="scanLocClearBtn" type="button" class="text-btn hidden">Clear</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="scanViewfinderWrap" class="scan-viewfinder-wrap hidden">
+              <div class="scan-viewfinder">
+                <video id="scanVideo" autoplay playsinline muted></video>
+                <div class="scan-frame-guide" aria-hidden="true">
+                  <span class="corner tl"></span>
+                  <span class="corner tr"></span>
+                  <span class="corner bl"></span>
+                  <span class="corner br"></span>
+                </div>
+                <div id="scanFlash" class="scan-flash" aria-hidden="true"></div>
+              </div>
+              <div class="scan-capture-bar">
+                <button id="scanCaptureBtn" type="button" class="primary-btn compact-btn">Capture page</button>
+                <button id="scanStopCamBtn" type="button" class="ghost-dark-btn">Close camera</button>
+              </div>
+            </div>
+
+            <div id="scanPagesWrap" class="scan-pages-wrap hidden">
+              <div class="queue-header">
+                <span id="scanPagesCount" class="queue-count">0 pages scanned</span>
+                <button id="scanClearPagesBtn" class="text-btn" type="button">Clear pages</button>
+              </div>
+              <ul id="scanPagesGrid" class="scan-pages-grid"></ul>
+            </div>
+
+            <div class="options-panel">
+              <div class="section-label">Scan style</div>
+              <div class="format-grid format-grid-4" role="radiogroup" aria-label="Scan filter">
+                <button type="button" class="scan-filter-pill" data-sfilter="original">Original</button>
+                <button type="button" class="scan-filter-pill active" data-sfilter="enhanced">Enhanced</button>
+                <button type="button" class="scan-filter-pill" data-sfilter="grayscale">Grayscale</button>
+                <button type="button" class="scan-filter-pill" data-sfilter="bw">B&amp;W crisp</button>
+              </div>
+              <div class="sub-options">
+                <div class="opt-field">
+                  <label for="scanPageSizeSelect">PDF page size</label>
+                  <select id="scanPageSizeSelect" class="select-input">
+                    <option value="a4" selected>A4 standard</option>
+                    <option value="letter">US Letter</option>
+                    <option value="fit">Match page image</option>
+                  </select>
+                </div>
+                <div class="opt-field">
+                  <label for="scanQualitySelect">Output quality</label>
+                  <select id="scanQualitySelect" class="select-input">
+                    <option value="90">High (90%)</option>
+                    <option value="84" selected>Balanced (84%)</option>
+                    <option value="72">Compact (72%)</option>
+                  </select>
+                </div>
+              </div>
+              <p class="helper-note">Signed-in scanned PDFs are saved in your activity for <strong>7 days</strong>. Guest scans clear when you close the tab.</p>
+            </div>
+          </div>
+
           <div class="action-bar">
             <button id="runBtn" class="primary-btn" type="button" disabled>
               Select files to start
@@ -606,7 +700,8 @@
       <h4>How your files are handled</h4>
       <ul>
         <li><strong>Guest mode:</strong> Files stay only for your open tab and are cleared automatically when you close or refresh it.</li>
-        <li><strong>Signed-in accounts:</strong> Original uploads are still deleted right after processing. Only finished outputs are encrypted and kept for 24 hours so you can re-download them later.</li>
+        <li><strong>Signed-in accounts:</strong> Original uploads are still deleted right after processing. Finished outputs are encrypted and kept for 24 hours — and <strong>scanned PDFs are kept for 7 days</strong> — so you can re-download them later.</li>
+        <li><strong>Camera &amp; location permissions:</strong> Requested only when you turn them on inside Scan to PDF. Location is completely optional.</li>
         <li><strong>Activity log:</strong> Stores task titles and filenames only (never uploaded contents) for 7 days, then clears automatically.</li>
       </ul>
       <h4>Account protection</h4>
@@ -656,6 +751,6 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261221-calm1"></script>
+  <script src="/static/app.js?v=20261221-scan1"></script>
 </body>
 </html>

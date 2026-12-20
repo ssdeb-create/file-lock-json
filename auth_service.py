@@ -22,6 +22,7 @@ from mailer import EmailService
 
 HISTORY_RETENTION_SECONDS = 7 * 86400
 FILE_RETENTION_SECONDS = 1 * 86400
+SCAN_RETENTION_SECONDS = 7 * 86400
 AUTH_SESSION_TTL_SECONDS = 7 * 86400
 VERIFICATION_TTL_SECONDS = 15 * 60
 MAX_VERIFICATION_ATTEMPTS = 5
@@ -580,17 +581,23 @@ class AuthRetentionService:
         input_filenames: list[str],
         out_dir: Path,
         result: dict[str, Any],
+        file_retention_seconds: int | None = None,
+        custom_summary: str | None = None,
     ) -> dict[str, Any]:
-        """Stores 7-day task history metadata and 1-day AES-256-GCM encrypted output files (NEVER uploaded files)."""
+        """Stores 7-day task history metadata and AES-256-GCM encrypted output files (7d for scans, 1d otherwise; NEVER uploaded originals)."""
         self._require_ready()
         self.purge_expired()
 
         now = time.time()
+        effective_retention = int(file_retention_seconds) if file_retention_seconds and file_retention_seconds > 0 else FILE_RETENTION_SECONDS
+        retention_label = f"{effective_retention // 86400}-day" if effective_retention % 86400 == 0 else f"{max(1, effective_retention // 3600)}h"
         task_id = secrets.token_urlsafe(18)
         clean_title = (job_title or "").strip()[:120] or f"{mode.title()} Job"
         items = result.get("items", [])
         output_filenames = [str(item.get("output_name", "")) for item in items if item.get("output_name")]
-        summary = f"{len(output_filenames)} created file{'s' if len(output_filenames) == 1 else 's'} from {len(input_filenames)} uploaded file{'s' if len(input_filenames) == 1 else ''}"
+        summary = (custom_summary or "").strip()[:240] or (
+            f"{len(output_filenames)} created file{'s' if len(output_filenames) == 1 else 's'} from {len(input_filenames)} uploaded file{'s' if len(input_filenames) == 1 else ''}"
+        )
 
         self.db.execute(
             """
@@ -639,20 +646,20 @@ class AuthRetentionService:
             raw_bytes = fpath.read_bytes()
             sz = len(raw_bytes)
             if sz > MAX_RETAINED_FILE_BYTES:
-                retained_warnings.append(f"'{fname}' exceeds the {MAX_RETAINED_FILE_BYTES // (1024 * 1024)} MB 1-day retention limit; download it now.")
+                retained_warnings.append(f"'{fname}' exceeds the {MAX_RETAINED_FILE_BYTES // (1024 * 1024)} MB {retention_label} retention limit; download it now.")
                 continue
             if (user_used + sz) > MAX_RETAINED_USER_BYTES:
-                retained_warnings.append(f"'{fname}' skipped from 1-day retention (user retention quota reached); download it now.")
+                retained_warnings.append(f"'{fname}' skipped from {retention_label} retention (user storage quota reached); download it now.")
                 continue
             if (global_used + sz) > MAX_RETAINED_GLOBAL_BYTES:
-                retained_warnings.append(f"'{fname}' skipped from 1-day retention (server storage cap reached); download it now.")
+                retained_warnings.append(f"'{fname}' skipped from {retention_label} retention (server storage cap reached); download it now.")
                 continue
 
             file_id = secrets.token_urlsafe(18)
             nonce = os.urandom(12)
             aad = f"rf:{user_id}:{task_id}:{file_id}:{fname}".encode("utf-8")
             ct = aesgcm.encrypt(nonce, raw_bytes, aad)
-            file_exp = now + FILE_RETENTION_SECONDS
+            file_exp = now + effective_retention
 
             self.db.execute(
                 """
@@ -687,7 +694,8 @@ class AuthRetentionService:
             "task_id": task_id,
             "job_title": clean_title,
             "retained_count": retained_count,
-            "retention_expires_at": now + FILE_RETENTION_SECONDS,
+            "retention_seconds": effective_retention,
+            "retention_expires_at": now + effective_retention,
             "history_expires_at": now + HISTORY_RETENTION_SECONDS,
             "warnings": retained_warnings,
         }

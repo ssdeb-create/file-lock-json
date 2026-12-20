@@ -14,6 +14,10 @@
   let selectedPreset = "balanced";
   let expandMethod = "exact_size";
   let selectedExpandPreset = "high";
+  let scanFilter = "enhanced";
+  let scanPages = []; // { file, url, rotation }
+  let scanStream = null;
+  let scanLocationLabel = "";
   let filesQueue = [];
   let isBusy = false;
   let tabSessionId = null;
@@ -157,6 +161,27 @@
   const mergePageBreakToggle = document.getElementById("mergePageBreakToggle");
   const mergeQualityNote = document.getElementById("mergeQualityNote");
 
+  const scanPanel = document.getElementById("scanPanel");
+  const scanCamStatus = document.getElementById("scanCamStatus");
+  const scanCamToggleBtn = document.getElementById("scanCamToggleBtn");
+  const scanPickPhotoBtn = document.getElementById("scanPickPhotoBtn");
+  const scanFileInput = document.getElementById("scanFileInput");
+  const scanLocToggle = document.getElementById("scanLocToggle");
+  const scanLocStatus = document.getElementById("scanLocStatus");
+  const scanLocClearBtn = document.getElementById("scanLocClearBtn");
+  const scanViewfinderWrap = document.getElementById("scanViewfinderWrap");
+  const scanVideo = document.getElementById("scanVideo");
+  const scanFlash = document.getElementById("scanFlash");
+  const scanCaptureBtn = document.getElementById("scanCaptureBtn");
+  const scanStopCamBtn = document.getElementById("scanStopCamBtn");
+  const scanPagesWrap = document.getElementById("scanPagesWrap");
+  const scanPagesCount = document.getElementById("scanPagesCount");
+  const scanPagesGrid = document.getElementById("scanPagesGrid");
+  const scanClearPagesBtn = document.getElementById("scanClearPagesBtn");
+  const scanFilterPills = document.querySelectorAll(".scan-filter-pill");
+  const scanPageSizeSelect = document.getElementById("scanPageSizeSelect");
+  const scanQualitySelect = document.getElementById("scanQualitySelect");
+
   const runBtn = document.getElementById("runBtn");
   const errorBox = document.getElementById("errorBox");
   const resultsCard = document.getElementById("resultsCard");
@@ -195,6 +220,10 @@
     merge: {
       title: "Merge files",
       sub: "Combine multiple images, PDFs, or Word documents into one clean file.",
+    },
+    scan: {
+      title: "Scan to PDF",
+      sub: "Capture pages with your camera, organize them, and save a clean PDF.",
     },
   };
 
@@ -325,8 +354,10 @@
   function fmtTimeRemaining(seconds) {
     const s = Math.max(0, Math.floor(seconds || 0));
     if (s <= 0) return "Expired";
-    const h = Math.floor(s / 3600);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
     const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h left`;
     if (h > 0) return `${h}h ${m}m left`;
     return `${Math.max(1, m)}m left`;
   }
@@ -663,6 +694,7 @@
   }
 
   function wipeSessionOnUnload() {
+    stopScanCamera();
     const sid = tabSessionId;
     const tok = tabSessionToken;
     tabSessionId = null;
@@ -944,13 +976,134 @@
     updateRunButton();
   }
 
+  function stopScanCamera() {
+    if (scanStream) {
+      try {
+        scanStream.getTracks().forEach((t) => t.stop());
+      } catch {}
+      scanStream = null;
+    }
+    if (scanVideo) scanVideo.srcObject = null;
+    if (scanViewfinderWrap) scanViewfinderWrap.classList.add("hidden");
+    if (scanCamToggleBtn) scanCamToggleBtn.textContent = "Enable camera";
+    if (scanCamStatus) scanCamStatus.textContent = "Off until you enable it";
+  }
+
+  function clearScanPages() {
+    scanPages.forEach((p) => {
+      try { URL.revokeObjectURL(p.url); } catch {}
+    });
+    scanPages = [];
+    renderScanPages();
+  }
+
+  function renderScanPages() {
+    if (!scanPagesGrid) return;
+    scanPagesGrid.replaceChildren();
+    if (scanPages.length === 0) {
+      scanPagesWrap.classList.add("hidden");
+      updateRunButton();
+      return;
+    }
+    scanPagesWrap.classList.remove("hidden");
+    scanPagesCount.textContent = `${scanPages.length} page${scanPages.length === 1 ? "" : "s"} scanned`;
+
+    scanPages.forEach((pg, idx) => {
+      const li = document.createElement("li");
+      li.className = "scan-page-card";
+
+      const thumb = document.createElement("div");
+      thumb.className = "scan-thumb-wrap";
+      const img = document.createElement("img");
+      img.src = pg.url;
+      img.alt = `Scanned page ${idx + 1}`;
+      img.style.transform = `rotate(${pg.rotation}deg)`;
+      const num = document.createElement("span");
+      num.className = "scan-page-num";
+      num.textContent = `Page ${idx + 1}`;
+      thumb.appendChild(img);
+      thumb.appendChild(num);
+
+      const ctrls = document.createElement("div");
+      ctrls.className = "scan-page-controls";
+
+      const leftGroup = document.createElement("div");
+      leftGroup.className = "file-right";
+
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "order-btn";
+      upBtn.title = "Move earlier";
+      upBtn.textContent = "←";
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener("click", () => {
+        [scanPages[idx - 1], scanPages[idx]] = [scanPages[idx], scanPages[idx - 1]];
+        renderScanPages();
+      });
+
+      const dnBtn = document.createElement("button");
+      dnBtn.type = "button";
+      dnBtn.className = "order-btn";
+      dnBtn.title = "Move later";
+      dnBtn.textContent = "→";
+      dnBtn.disabled = idx === scanPages.length - 1;
+      dnBtn.addEventListener("click", () => {
+        [scanPages[idx + 1], scanPages[idx]] = [scanPages[idx], scanPages[idx + 1]];
+        renderScanPages();
+      });
+
+      const rotBtn = document.createElement("button");
+      rotBtn.type = "button";
+      rotBtn.className = "order-btn";
+      rotBtn.title = "Rotate 90 degrees";
+      rotBtn.textContent = "↻";
+      rotBtn.addEventListener("click", () => {
+        pg.rotation = (pg.rotation + 90) % 360;
+        renderScanPages();
+      });
+
+      leftGroup.appendChild(upBtn);
+      leftGroup.appendChild(dnBtn);
+      leftGroup.appendChild(rotBtn);
+
+      const remBtn = document.createElement("button");
+      remBtn.type = "button";
+      remBtn.className = "remove-btn";
+      remBtn.title = "Remove page";
+      remBtn.textContent = "×";
+      remBtn.addEventListener("click", () => {
+        try { URL.revokeObjectURL(pg.url); } catch {}
+        scanPages.splice(idx, 1);
+        renderScanPages();
+      });
+
+      ctrls.appendChild(leftGroup);
+      ctrls.appendChild(remBtn);
+      li.appendChild(thumb);
+      li.appendChild(ctrls);
+      scanPagesGrid.appendChild(li);
+    });
+    updateRunButton();
+  }
+
   function updateRunButton() {
     if (isBusy) {
       runBtn.disabled = true;
       if (mode === "convert") runBtn.textContent = "Converting...";
       else if (mode === "compress") runBtn.textContent = "Compressing...";
       else if (mode === "expand") runBtn.textContent = "Expanding...";
+      else if (mode === "scan") runBtn.textContent = "Creating PDF...";
       else runBtn.textContent = "Merging...";
+      return;
+    }
+    if (mode === "scan") {
+      if (scanPages.length === 0) {
+        runBtn.disabled = true;
+        runBtn.textContent = "Capture or add a page to start";
+        return;
+      }
+      runBtn.disabled = false;
+      runBtn.textContent = `Create PDF from ${scanPages.length} page${scanPages.length === 1 ? "" : "s"}`;
       return;
     }
     if (filesQueue.length === 0) {
@@ -1051,6 +1204,10 @@
       compressPanel.classList.toggle("hidden", mode !== "compress");
       expandPanel.classList.toggle("hidden", mode !== "expand");
       mergePanel.classList.toggle("hidden", mode !== "merge");
+      if (scanPanel) scanPanel.classList.toggle("hidden", mode !== "scan");
+      dropZone.classList.toggle("hidden", mode === "scan");
+      fileQueueWrap.classList.toggle("hidden", mode === "scan" || filesQueue.length === 0);
+      if (mode !== "scan") stopScanCamera();
       if (TOOL_META[mode]) {
         if (toolHeading) toolHeading.textContent = TOOL_META[mode].title;
         if (toolSubheading) toolSubheading.textContent = TOOL_META[mode].sub;
@@ -1159,8 +1316,131 @@
   infoBtn.addEventListener("click", () => infoDialog.showModal());
   closeDialogBtn.addEventListener("click", () => infoDialog.close());
 
+  if (scanCamToggleBtn) {
+    scanCamToggleBtn.addEventListener("click", async () => {
+      clearError();
+      if (scanStream) {
+        stopScanCamera();
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        scanCamStatus.textContent = "Camera preview unavailable — use Add photo";
+        showError("Your browser does not support live camera capture here. Use Add photo instead.");
+        return;
+      }
+      scanCamStatus.textContent = "Waiting for camera permission...";
+      try {
+        scanStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+          audio: false,
+        });
+        scanVideo.srcObject = scanStream;
+        scanViewfinderWrap.classList.remove("hidden");
+        scanCamToggleBtn.textContent = "Stop camera";
+        scanCamStatus.textContent = "Camera active";
+      } catch (err) {
+        scanCamStatus.textContent = "Permission denied or camera unavailable";
+        showError("Camera access was denied or unavailable. You can still add photos with Add photo.");
+      }
+    });
+  }
+
+  if (scanStopCamBtn) {
+    scanStopCamBtn.addEventListener("click", () => stopScanCamera());
+  }
+
+  if (scanCaptureBtn) {
+    scanCaptureBtn.addEventListener("click", () => {
+      if (!scanStream || !scanVideo.videoWidth || !scanVideo.videoHeight) return;
+      const canvas = document.createElement("canvas");
+      canvas.width = scanVideo.videoWidth;
+      canvas.height = scanVideo.videoHeight;
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(scanVideo, 0, 0, canvas.width, canvas.height);
+      if (scanFlash) {
+        scanFlash.classList.add("active");
+        setTimeout(() => scanFlash.classList.remove("active"), 160);
+      }
+      canvas.toBlob((blob) => {
+        if (!blob) return;
+        const fname = `scan_page_${scanPages.length + 1}.jpg`;
+        const file = new File([blob], fname, { type: "image/jpeg" });
+        scanPages.push({ file, url: URL.createObjectURL(file), rotation: 0 });
+        renderScanPages();
+      }, "image/jpeg", 0.92);
+    });
+  }
+
+  if (scanPickPhotoBtn && scanFileInput) {
+    scanPickPhotoBtn.addEventListener("click", () => scanFileInput.click());
+    scanFileInput.addEventListener("change", () => {
+      clearError();
+      const allowed = new Set(["jpg", "jpeg", "png"]);
+      for (const f of Array.from(scanFileInput.files || [])) {
+        if (!allowed.has(getExt(f.name))) continue;
+        scanPages.push({ file: f, url: URL.createObjectURL(f), rotation: 0 });
+      }
+      scanFileInput.value = "";
+      renderScanPages();
+    });
+  }
+
+  if (scanClearPagesBtn) {
+    scanClearPagesBtn.addEventListener("click", () => clearScanPages());
+  }
+
+  scanFilterPills.forEach((pill) => {
+    pill.addEventListener("click", () => {
+      scanFilter = pill.dataset.sfilter;
+      scanFilterPills.forEach((p) => p.classList.toggle("active", p === pill));
+    });
+  });
+
+  if (scanLocToggle) {
+    scanLocToggle.addEventListener("change", () => {
+      if (!scanLocToggle.checked) {
+        scanLocationLabel = "";
+        scanLocStatus.textContent = "Not included";
+        scanLocClearBtn.classList.add("hidden");
+        return;
+      }
+      if (!navigator.geolocation) {
+        scanLocToggle.checked = false;
+        scanLocStatus.textContent = "Location unavailable on this device";
+        return;
+      }
+      scanLocStatus.textContent = "Waiting for location permission...";
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const lat = pos.coords.latitude.toFixed(4);
+          const lon = pos.coords.longitude.toFixed(4);
+          scanLocationLabel = `${lat}, ${lon}`;
+          scanLocStatus.textContent = `Tagged: ${scanLocationLabel}`;
+          scanLocClearBtn.classList.remove("hidden");
+        },
+        () => {
+          scanLocToggle.checked = false;
+          scanLocationLabel = "";
+          scanLocStatus.textContent = "Location permission declined";
+          scanLocClearBtn.classList.add("hidden");
+        },
+        { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+      );
+    });
+  }
+
+  if (scanLocClearBtn) {
+    scanLocClearBtn.addEventListener("click", () => {
+      scanLocationLabel = "";
+      scanLocToggle.checked = false;
+      scanLocStatus.textContent = "Not included";
+      scanLocClearBtn.classList.add("hidden");
+    });
+  }
+
   runBtn.addEventListener("click", async () => {
-    if (filesQueue.length === 0 || isBusy) return;
+    if (mode === "scan" ? scanPages.length === 0 : filesQueue.length === 0) return;
+    if (isBusy) return;
     clearError();
     resultsCard.classList.add("hidden");
     isBusy = true;
@@ -1168,12 +1448,26 @@
 
     try {
       const fd = new FormData();
-      filesQueue.forEach((f) => fd.append("files", f));
+      if (mode === "scan") {
+        scanPages.forEach((p) => fd.append("files", p.file));
+      } else {
+        filesQueue.forEach((f) => fd.append("files", f));
+      }
       const jt = jobTitleInput.value.trim();
       if (jt) fd.append("job_title", jt);
 
       let endpoint = "/api/convert";
-      if (mode === "convert") {
+      if (mode === "scan") {
+        endpoint = "/api/scan-pdf";
+        fd.append("page_size", scanPageSizeSelect.value);
+        fd.append("filter_mode", scanFilter);
+        fd.append("quality", scanQualitySelect.value);
+        fd.append("rotations", JSON.stringify(scanPages.map((p) => p.rotation)));
+        if (scanLocToggle && scanLocToggle.checked && scanLocationLabel) {
+          fd.append("include_location", "true");
+          fd.append("location_label", scanLocationLabel);
+        }
+      } else if (mode === "convert") {
         fd.append("target_format", selectedFormat);
         fd.append("merge", mergeToggle.checked ? "true" : "false");
         fd.append("page_size", pageSizeSelect.value);
@@ -1364,7 +1658,9 @@
 
     if (data.signed_in) {
       const warnList = data.retention_warnings || [];
-      let msg = `Saved to recent activity ("${data.job_title || "Task"}"). Finished files stay available for 24 hours; originals are removed immediately.`;
+      const retDays = data.retention_seconds && data.retention_seconds >= 7 * 86400 ? Math.round(data.retention_seconds / 86400) : 0;
+      const retWindow = retDays >= 2 ? `${retDays} days` : "24 hours";
+      let msg = `Saved to recent activity ("${data.job_title || "Task"}"). Finished files stay available for ${retWindow}; originals are removed immediately.`;
       if (warnList.length > 0) {
         msg += ` Note: ${warnList.join(" ")}`;
       }
