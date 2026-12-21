@@ -252,6 +252,13 @@
   async function detectHardwareBridge() {
     hwCheckedOnce = true;
     showHwAlert("");
+    if (bridge()?.isAndroidApp?.()) {
+      setPill(scanHwBadge, "Desktop only", "");
+      if (scanHwStatus) scanHwStatus.textContent = "Physical WIA/SANE scanners require the PC Helper. Use Camera Scan or Import / Photo on Android.";
+      if (scanHwSetupBox) scanHwSetupBox.classList.add("hidden");
+      if (scanHwControls) scanHwControls.classList.add("hidden");
+      return;
+    }
     setPill(scanHwBadge, "Checking...", "busy");
     if (scanHwStatus) scanHwStatus.textContent = "Looking for File Studio Scanner Helper...";
 
@@ -417,6 +424,10 @@
         throw new Error(d.error || "Download unavailable.");
       }
       const blob = await res.blob();
+      if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
+        await bridge().sendBlobToAndroid("save", blob, fallbackFilename, "");
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;

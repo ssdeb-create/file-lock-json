@@ -722,6 +722,10 @@
       throw new Error(err.error || `Download failed (${res.status})`);
     }
     const blob = await res.blob();
+    if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
+      await bridge().sendBlobToAndroid("save", blob, fallbackName, "");
+      return;
+    }
     const a = document.createElement("a");
     const objUrl = URL.createObjectURL(blob);
     a.href = objUrl;
@@ -794,12 +798,49 @@
         img.className = "vp-media-img";
         vpCanvas.appendChild(img);
       } else if (isPdf) {
-        activePreviewObjectUrl = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
-        const frame = document.createElement("iframe");
-        frame.src = activePreviewObjectUrl;
-        frame.title = file.name;
-        frame.className = "vp-media-pdf";
-        vpCanvas.appendChild(frame);
+        const pdfBlob = new Blob([blob], { type: "application/pdf" });
+        if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
+          const ph = document.createElement("div");
+          ph.className = "vp-placeholder";
+          const note = document.createElement("p");
+          note.textContent = "PDF preview opens in your phone's PDF viewer for crisp zoom and scrolling.";
+          const actions = document.createElement("div");
+          actions.style.cssText = "display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:12px;";
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "primary-btn compact-btn";
+          openBtn.textContent = "Open PDF";
+          openBtn.addEventListener("click", async () => {
+            try {
+              await bridge().sendBlobToAndroid("open_pdf", pdfBlob, file.name, "");
+            } catch (e) {
+              showMsg(vpErrorBox, e?.message || "Could not open PDF.");
+            }
+          });
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "button";
+          saveBtn.className = "ghost-dark-btn";
+          saveBtn.textContent = "Save to Downloads";
+          saveBtn.addEventListener("click", async () => {
+            try {
+              await bridge().sendBlobToAndroid("save", pdfBlob, file.name, "");
+            } catch (e) {
+              showMsg(vpErrorBox, e?.message || "Could not save PDF.");
+            }
+          });
+          actions.appendChild(openBtn);
+          actions.appendChild(saveBtn);
+          ph.appendChild(note);
+          ph.appendChild(actions);
+          vpCanvas.appendChild(ph);
+        } else {
+          activePreviewObjectUrl = URL.createObjectURL(pdfBlob);
+          const frame = document.createElement("iframe");
+          frame.src = activePreviewObjectUrl;
+          frame.title = file.name;
+          frame.className = "vp-media-pdf";
+          vpCanvas.appendChild(frame);
+        }
       } else if (mime.startsWith("audio/")) {
         activePreviewObjectUrl = URL.createObjectURL(blob);
         const audio = document.createElement("audio");
@@ -1347,10 +1388,21 @@
       img.alt = "QR code";
       img.className = "vp-qr-img";
       const dl = document.createElement("a");
+      const qrFilename = `${activePreviewFile.name}_qr.svg`;
       dl.href = activeQrObjectUrl;
-      dl.download = `${activePreviewFile.name}_qr.svg`;
+      dl.download = qrFilename;
       dl.className = "ghost-dark-btn";
       dl.textContent = "Download QR (.svg)";
+      if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
+        dl.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          try {
+            await bridge().sendBlobToAndroid("save", svgBlob, qrFilename, "");
+          } catch (e) {
+            showMsg(vpErrorBox, e?.message || "Could not save QR code.");
+          }
+        });
+      }
       vpQrPreview.appendChild(img);
       vpQrPreview.appendChild(dl);
       vpQrPreview.classList.remove("hidden");

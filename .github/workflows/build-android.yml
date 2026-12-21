@@ -1,0 +1,112 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "android/**"
+      - ".github/workflows/build-android.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-release-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 35 platform and build-tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Prepare release signing keystore
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_PATH="${{ github.workspace }}/android/release.keystore"
+          if [[ -n "$KS_B64" && -n "$KS_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            echo "Using persistent release keystore from repository secrets."
+            printf '%s' "$KS_B64" | base64 --decode > "$KS_PATH"
+            echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Repository signing secrets not set; generating a temporary release keystore for this APK build. To allow seamless in-place upgrades across future builds, store ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Secrets."
+            GEN_PASS="$(openssl rand -hex 24)"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -alias filelock \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$GEN_PASS" \
+              -keypass "$GEN_PASS" \
+              -dname "CN=file-lock, OU=Mobile, O=ssdeb, C=IN"
+            echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$GEN_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=filelock" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$GEN_PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build universal release APK
+        working-directory: android
+        env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
+        run: gradle --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Verify APK signature and metadata
+        run: |
+          set -euo pipefail
+          mkdir -p dist-android
+          SRC_APK="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$SRC_APK"
+          cp "$SRC_APK" dist-android/file-lock.apk
+          BUILD_TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
+          echo "--- APK Size ---"
+          ls -lh dist-android/file-lock.apk
+          echo "--- Signature Verification ---"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs dist-android/file-lock.apk
+          echo "--- Badging Metadata ---"
+          "${BUILD_TOOLS}/aapt2" dump badging dist-android/file-lock.apk | head -n 25
+          echo "--- Native Libs Check (should be empty for universal APK) ---"
+          unzip -l dist-android/file-lock.apk | grep 'lib/' || echo "Pure universal APK (no native ABI libraries)."
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: file-lock-android-apk
+          path: dist-android/file-lock.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${{ github.workspace }}/android/release.keystore"

@@ -848,6 +848,80 @@
     } catch {}
   }
 
+  function isAndroidApp() {
+    return Boolean(window.FileLockAndroid && typeof window.FileLockAndroid.beginTransfer === "function");
+  }
+
+  function arrayBufferToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    const step = 0x8000;
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += step) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    }
+    return btoa(bin);
+  }
+
+  function readBlobSliceAsArrayBuffer(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error("Could not read file chunk."));
+      reader.readAsArrayBuffer(blob);
+    });
+  }
+
+  async function sendBlobToAndroid(actionMode, blob, filename, extraText = "") {
+    if (!isAndroidApp()) return false;
+    const bridge = window.FileLockAndroid;
+    const transferId = bridge.beginTransfer(
+      actionMode || "save",
+      filename || "download",
+      blob?.type || "application/octet-stream",
+      extraText || ""
+    );
+    if (!transferId) {
+      throw new Error("Could not start Android file transfer.");
+    }
+    const chunkSize = 192 * 1024;
+    try {
+      for (let offset = 0; offset < blob.size; offset += chunkSize) {
+        const buf = await readBlobSliceAsArrayBuffer(blob.slice(offset, offset + chunkSize));
+        const ok = bridge.appendTransferChunk(transferId, arrayBufferToBase64(buf));
+        if (!ok) {
+          throw new Error("Android file transfer interrupted.");
+        }
+      }
+      if (!bridge.finishTransfer(transferId)) {
+        throw new Error("Android could not finalize the file.");
+      }
+      return true;
+    } catch (err) {
+      try {
+        bridge.cancelTransfer(transferId);
+      } catch {}
+      throw err;
+    }
+  }
+
+  if (isAndroidApp()) {
+    document.documentElement.classList.add("is-android-app");
+  }
+
+  window.FileLockAndroidHooks = {
+    handleBack: () => {
+      const openDialogs = Array.from(document.querySelectorAll("dialog[open]"));
+      if (openDialogs.length > 0) {
+        const top = openDialogs[openDialogs.length - 1];
+        try {
+          top.close();
+          return true;
+        } catch {}
+      }
+      return false;
+    },
+  };
+
   async function downloadProtectedFile(url, filename, btnEl) {
     if (!url) return;
     const origText = btnEl ? btnEl.textContent : "";
@@ -871,6 +945,10 @@
         throw new Error(errData.error || `Download blocked (${res.status}).`);
       }
       const blob = await res.blob();
+      if (isAndroidApp()) {
+        await sendBlobToAndroid("save", blob, filename, "");
+        return;
+      }
       const objUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = objUrl;
@@ -1752,6 +1830,23 @@
     shareBluetoothBtn.addEventListener("click", () =>
       tryNativeFileShare(async () => {
         if (!activeShareTarget) return;
+        if (isAndroidApp()) {
+          showShareNotice("Preparing file for Android share sheet…");
+          try {
+            const f = await fetchShareFileObject();
+            await sendBlobToAndroid(
+              "share",
+              f,
+              activeShareTarget.filename,
+              `Shared via file-lock: ${activeShareTarget.filename}`
+            );
+            showShareNotice("Opened Android share sheet (Bluetooth, Quick Share, WhatsApp, Gmail & more).");
+            return;
+          } catch (err) {
+            showShareError(err?.message || "Could not open Android share sheet.");
+            return;
+          }
+        }
         const canWebShare = Boolean(navigator.share && navigator.canShare);
         if (canWebShare) {
           showShareNotice("Preparing file for your device share sheet…");
@@ -2620,6 +2715,8 @@
     fmtBytes,
     directUrl,
     hasDirectBackend: () => Boolean(DIRECT_BACKEND),
+    isAndroidApp,
+    sendBlobToAndroid,
     getUploadToken: async () => {
       if (!DIRECT_BACKEND || !currentUser) return "";
       const now = Date.now() / 1000;
