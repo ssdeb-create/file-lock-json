@@ -30,7 +30,7 @@ import pymupdf
 import uvicorn
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from lxml import etree
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageOps, ImageSequence
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -52,6 +52,7 @@ from auth_service import (
 from db import Database, load_local_env_files
 from mailer import EmailConfigError, EmailDeliveryError, EmailService
 import ai_sorter
+import scanner_bridge
 from vault_service import MAX_VAULT_FILE_BYTES, VaultError, VaultService
 
 try:
@@ -75,6 +76,9 @@ JOBS_DIR.mkdir(parents=True, exist_ok=True)
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 SUPPORTED_INPUT_EXTS = {".jpg", ".jpeg", ".png", ".doc", ".docx", ".pdf"}
+SCAN_IMPORT_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp", ".pdf"}
+MAX_SCAN_PAGES = 100
+MAX_SCAN_PDF_RENDER_EDGE = 3200
 SUPPORTED_TARGET_FORMATS = {"jpg", "jpeg", "png", "doc", "docx", "pdf"}
 IMAGE_FORMATS = {"jpg", "jpeg", "png"}
 DOC_FORMATS = {"doc", "docx"}
@@ -2270,17 +2274,44 @@ def _validate_upload_content(filename: str, ext: str, content: bytes) -> None:
             raise ValueError(f"File '{filename}' is a corrupted .docx archive.")
 
 
-async def _save_uploads(files: list[UploadFile], in_dir: Path) -> list[Path]:
+def _validate_scan_upload_content(filename: str, ext: str, content: bytes) -> None:
+    """Validates magic bytes for Scan to PDF inputs (including TIFF, BMP, WebP, and PDF)."""
+    if ext in (".jpg", ".jpeg", ".png", ".pdf"):
+        _validate_upload_content(filename, ext, content)
+    elif ext == ".bmp":
+        if not content.startswith(b"BM"):
+            raise ValueError(f"File '{filename}' is not a valid BMP image.")
+    elif ext == ".webp":
+        if len(content) < 12 or not content.startswith(b"RIFF") or content[8:12] != b"WEBP":
+            raise ValueError(f"File '{filename}' is not a valid WebP image.")
+    elif ext in (".tif", ".tiff"):
+        if not content.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")):
+            raise ValueError(f"File '{filename}' is not a valid TIFF image.")
+    else:
+        raise ValueError(
+            f"Unsupported scan file type '{filename}'. Allowed: jpg, jpeg, png, tif, tiff, bmp, webp, pdf."
+        )
+
+
+async def _save_uploads(
+    files: list[UploadFile],
+    in_dir: Path,
+    allowed_exts: set[str] | None = None,
+    validator_fn=None,
+) -> list[Path]:
     if len(files) > MAX_UPLOAD_FILES:
         raise ValueError(f"Too many files in one batch (maximum {MAX_UPLOAD_FILES}).")
+    exts = allowed_exts if allowed_exts is not None else SUPPORTED_INPUT_EXTS
+    validate = validator_fn if validator_fn is not None else _validate_upload_content
     saved: list[Path] = []
     seen: set[str] = set()
     total_bytes = 0
     for uf in files:
         safe = sanitize_filename(uf.filename or "upload")
         ext = Path(safe).suffix.lower()
-        if ext not in SUPPORTED_INPUT_EXTS:
-            raise ValueError(f"Unsupported file type '{safe}'. Allowed: jpg, jpeg, png, doc, docx, pdf.")
+        if ext not in exts:
+            allowed_list = ", ".join(sorted(e.lstrip(".") for e in exts))
+            raise ValueError(f"Unsupported file type '{safe}'. Allowed: {allowed_list}.")
         candidate = safe
         idx = 2
         while candidate in seen:
@@ -2296,7 +2327,7 @@ async def _save_uploads(files: list[UploadFile], in_dir: Path) -> list[Path]:
         total_bytes += len(content)
         if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
             raise ValueError("Combined upload size exceeds 250 MB batch limit.")
-        _validate_upload_content(safe, ext, content)
+        validate(safe, ext, content)
         dest = in_dir / candidate
         dest.write_bytes(content)
         saved.append(dest)
@@ -3462,6 +3493,8 @@ async def _run_protected_job(
     file_retention_seconds: int | None = None,
     custom_summary: str | None = None,
     vault_file_ids: list[str] | None = None,
+    allowed_exts: set[str] | None = None,
+    validator_fn=None,
 ):
     sess = _authenticate_session(request)
     client_ip = _get_client_ip(request)
@@ -3487,7 +3520,11 @@ async def _run_protected_job(
 
     job_id, job_dir = create_job_dir()
     try:
-        saved = await _save_uploads(uploads, job_dir / "in") if uploads else []
+        saved = (
+            await _save_uploads(uploads, job_dir / "in", allowed_exts=allowed_exts, validator_fn=validator_fn)
+            if uploads
+            else []
+        )
         if v_ids and auth_user is not None:
             existing_names = {p.name for p in saved}
             current_bytes = sum(p.stat().st_size for p in saved)
@@ -3778,8 +3815,68 @@ def _apply_scan_filter(im: Image.Image, filter_mode: str) -> Image.Image:
     return im
 
 
+def _append_scan_image_page(
+    pdf: pymupdf.Document,
+    raw_im: Image.Image,
+    page_size: str,
+    filter_mode: str,
+    quality: int,
+    deg: int,
+    stamp_text: str,
+    location_label: str,
+) -> None:
+    im = _apply_scan_filter(raw_im, filter_mode)
+    if deg in (90, 180, 270):
+        # PIL rotate is counter-clockwise; UI rotates clockwise
+        im = im.rotate(-deg, expand=True)
+
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=quality, optimize=True)
+    img_bytes = buf.getvalue()
+    w_px, h_px = im.size
+
+    if page_size == "a4":
+        pw, ph = (595.28, 841.89) if h_px >= w_px else (841.89, 595.28)
+        margin = 20.0
+        footer_space = 16.0 if location_label else 0.0
+        avail_w = pw - margin * 2
+        avail_h = ph - margin * 2 - footer_space
+        scale = min(avail_w / max(1, w_px), avail_h / max(1, h_px))
+        rw, rh = w_px * scale, h_px * scale
+        x0 = (pw - rw) / 2.0
+        y0 = margin + (avail_h - rh) / 2.0
+        page = pdf.new_page(width=pw, height=ph)
+        page.insert_image(pymupdf.Rect(x0, y0, x0 + rw, y0 + rh), stream=img_bytes)
+    elif page_size == "letter":
+        pw, ph = (612.0, 792.0) if h_px >= w_px else (792.0, 612.0)
+        margin = 20.0
+        footer_space = 16.0 if location_label else 0.0
+        avail_w = pw - margin * 2
+        avail_h = ph - margin * 2 - footer_space
+        scale = min(avail_w / max(1, w_px), avail_h / max(1, h_px))
+        rw, rh = w_px * scale, h_px * scale
+        x0 = (pw - rw) / 2.0
+        y0 = margin + (avail_h - rh) / 2.0
+        page = pdf.new_page(width=pw, height=ph)
+        page.insert_image(pymupdf.Rect(x0, y0, x0 + rw, y0 + rh), stream=img_bytes)
+    else:
+        pw, ph = float(w_px) * 72.0 / 150.0, float(h_px) * 72.0 / 150.0
+        footer_space = 18.0 if location_label else 0.0
+        page = pdf.new_page(width=pw, height=ph + footer_space)
+        page.insert_image(pymupdf.Rect(0, 0, pw, ph), stream=img_bytes)
+
+    if location_label:
+        footer = f"Scanned {stamp_text}  ·  Location: {location_label}"
+        page.insert_text(
+            pymupdf.Point(16, page.rect.height - 6),
+            footer[:140],
+            fontsize=7.2,
+            color=(0.38, 0.43, 0.40),
+        )
+
+
 def _scan_pages_to_pdf_sync(
-    saved: list[tuple[Path, str]],
+    saved: list[Path],
     job_id: str,
     job_dir: Path,
     page_size: str,
@@ -3788,6 +3885,7 @@ def _scan_pages_to_pdf_sync(
     rotations: list[int],
     output_stem: str,
     location_label: str,
+    source_label: str = "",
 ) -> dict[str, Any]:
     out_dir = job_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3803,70 +3901,62 @@ def _scan_pages_to_pdf_sync(
     try:
         for idx, src_path in enumerate(saved):
             orig_name = src_path.name
-            ext = src_path.suffix.lower().lstrip(".")
-            if ext not in IMAGE_FORMATS:
-                raise ValueError(f"Unsupported scan page '{orig_name}'. Only JPG, JPEG, and PNG images are accepted.")
-            total_orig += src_path.stat().st_size
-            with Image.open(src_path) as raw_im:
-                im = _apply_scan_filter(raw_im, filter_mode)
-                deg = rotations[idx] % 360 if idx < len(rotations) else 0
-                if deg in (90, 180, 270):
-                    # PIL rotate is counter-clockwise; UI rotates clockwise
-                    im = im.rotate(-deg, expand=True)
-
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=quality, optimize=True)
-                img_bytes = buf.getvalue()
-                w_px, h_px = im.size
-
-            if page_size == "a4":
-                pw, ph = (595.28, 841.89) if h_px >= w_px else (841.89, 595.28)
-                margin = 20.0
-                footer_space = 16.0 if location_label else 0.0
-                avail_w = pw - margin * 2
-                avail_h = ph - margin * 2 - footer_space
-                scale = min(avail_w / max(1, w_px), avail_h / max(1, h_px))
-                rw, rh = w_px * scale, h_px * scale
-                x0 = (pw - rw) / 2.0
-                y0 = margin + (avail_h - rh) / 2.0
-                page = pdf.new_page(width=pw, height=ph)
-                page.insert_image(pymupdf.Rect(x0, y0, x0 + rw, y0 + rh), stream=img_bytes)
-            elif page_size == "letter":
-                pw, ph = (612.0, 792.0) if h_px >= w_px else (792.0, 612.0)
-                margin = 20.0
-                footer_space = 16.0 if location_label else 0.0
-                avail_w = pw - margin * 2
-                avail_h = ph - margin * 2 - footer_space
-                scale = min(avail_w / max(1, w_px), avail_h / max(1, h_px))
-                rw, rh = w_px * scale, h_px * scale
-                x0 = (pw - rw) / 2.0
-                y0 = margin + (avail_h - rh) / 2.0
-                page = pdf.new_page(width=pw, height=ph)
-                page.insert_image(pymupdf.Rect(x0, y0, x0 + rw, y0 + rh), stream=img_bytes)
-            else:
-                # Fit page to scanned image dimensions (72pt/in equivalent capped cleanly)
-                pw, ph = float(w_px) * 72.0 / 150.0, float(h_px) * 72.0 / 150.0
-                footer_space = 18.0 if location_label else 0.0
-                page = pdf.new_page(width=pw, height=ph + footer_space)
-                page.insert_image(pymupdf.Rect(0, 0, pw, ph), stream=img_bytes)
-
-            if location_label:
-                footer = f"Scanned {stamp_text}  ·  Location: {location_label}"
-                page.insert_text(
-                    pymupdf.Point(16, page.rect.height - 6),
-                    footer[:140],
-                    fontsize=7.2,
-                    color=(0.38, 0.43, 0.40),
+            ext = src_path.suffix.lower()
+            if ext not in SCAN_IMPORT_EXTS:
+                raise ValueError(
+                    f"Unsupported scan page '{orig_name}'. Allowed: jpg, jpeg, png, tif, tiff, bmp, webp, pdf."
                 )
-            page_count += 1
+            total_orig += src_path.stat().st_size
+            deg = rotations[idx] % 360 if idx < len(rotations) else 0
+
+            if ext == ".pdf":
+                src_pdf = pymupdf.open(str(src_path))
+                try:
+                    for pno in range(len(src_pdf)):
+                        if page_count >= MAX_SCAN_PAGES:
+                            raise ValueError(f"Too many scanned pages in one PDF (maximum {MAX_SCAN_PAGES}).")
+                        sp = src_pdf[pno]
+                        rect = sp.rect
+                        longest_pt = max(rect.width, rect.height, 1.0)
+                        scale = min(200.0 / 72.0, float(MAX_SCAN_PDF_RENDER_EDGE) / longest_pt)
+                        pix = sp.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                        raw_im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                        _append_scan_image_page(
+                            pdf, raw_im, page_size, filter_mode, quality, deg, stamp_text, location_label
+                        )
+                        page_count += 1
+                finally:
+                    src_pdf.close()
+            elif ext in (".tif", ".tiff"):
+                with Image.open(src_path) as raw_im:
+                    for frame in ImageSequence.Iterator(raw_im):
+                        if page_count >= MAX_SCAN_PAGES:
+                            raise ValueError(f"Too many scanned pages in one PDF (maximum {MAX_SCAN_PAGES}).")
+                        frame_copy = frame.copy()
+                        _append_scan_image_page(
+                            pdf, frame_copy, page_size, filter_mode, quality, deg, stamp_text, location_label
+                        )
+                        page_count += 1
+            else:
+                if page_count >= MAX_SCAN_PAGES:
+                    raise ValueError(f"Too many scanned pages in one PDF (maximum {MAX_SCAN_PAGES}).")
+                with Image.open(src_path) as raw_im:
+                    _append_scan_image_page(
+                        pdf, raw_im, page_size, filter_mode, quality, deg, stamp_text, location_label
+                    )
+                    page_count += 1
 
         meta = {
             "title": safe_stem.replace("_", " "),
             "subject": f"Scanned PDF ({page_count} page{'s' if page_count != 1 else ''})",
             "creator": "File Studio",
         }
+        kw_parts = ["scan"]
+        if source_label:
+            kw_parts.append(f"source:{source_label}")
         if location_label:
-            meta["keywords"] = f"scan, location:{location_label}"
+            kw_parts.append(f"location:{location_label}")
+        meta["keywords"] = ", ".join(kw_parts)
         pdf.set_metadata(meta)
         pdf.save(str(out_path), deflate=True, garbage=3)
     finally:
@@ -3874,6 +3964,8 @@ def _scan_pages_to_pdf_sync(
 
     out_sz = out_path.stat().st_size
     note_parts = [f"{page_count} scanned page{'s' if page_count != 1 else ''}", filter_mode.upper() if filter_mode == "bw" else filter_mode.title()]
+    if source_label:
+        note_parts.append(source_label)
     if location_label:
         note_parts.append(f"Location: {location_label}")
 
@@ -3889,6 +3981,7 @@ def _scan_pages_to_pdf_sync(
                 "download_url": f"/api/download/{job_id}/{out_name}",
                 "note": " · ".join(note_parts),
                 "location_label": location_label or None,
+                "source_label": source_label or None,
             }
         ],
         "bundle_url": None,
@@ -3902,7 +3995,7 @@ async def api_scan_pdf(request):
         form = await request.form()
         uploads = [v for k, v in form.multi_items() if k == "files" and isinstance(v, UploadFile)]
         if not uploads:
-            return JSONResponse({"error": "Capture or add at least one page image first."}, status_code=400)
+            return JSONResponse({"error": "Capture, scan, or add at least one page first."}, status_code=400)
 
         page_size = str(form.get("page_size", "a4")).strip().lower()
         if page_size not in {"fit", "a4", "letter"}:
@@ -3930,9 +4023,14 @@ async def api_scan_pdf(request):
             raw_loc = _XML_CTRL_RE.sub("", str(form.get("location_label", ""))).strip()
             location_label = re.sub(r"[^A-Za-z0-9.,°\-+ /:]", "", raw_loc)[:100].strip()
 
+        raw_src = _XML_CTRL_RE.sub("", str(form.get("source_label", ""))).strip()
+        source_label = re.sub(r"[^A-Za-z0-9,./+\- ]", "", raw_src)[:60].strip()
+
         job_title = str(form.get("job_title", "")).strip()
         out_stem = _clean_job_title(job_title) or f"scan_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}"
-        summary_parts = [f"{len(uploads)} scanned page{'s' if len(uploads) != 1 else ''}"]
+        summary_parts = [f"{len(uploads)} input item{'s' if len(uploads) != 1 else ''}"]
+        if source_label:
+            summary_parts.append(source_label)
         if location_label:
             summary_parts.append(f"Location: {location_label}")
 
@@ -3940,19 +4038,117 @@ async def api_scan_pdf(request):
             request,
             uploads,
             lambda saved, job_id, job_dir: _scan_pages_to_pdf_sync(
-                saved, job_id, job_dir, page_size, filter_mode, quality, rotations, out_stem, location_label
+                saved,
+                job_id,
+                job_dir,
+                page_size,
+                filter_mode,
+                quality,
+                rotations,
+                out_stem,
+                location_label,
+                source_label,
             ),
             mode="scan",
-            job_title=job_title or f"Scanned PDF ({len(uploads)} page{'s' if len(uploads) != 1 else ''})",
+            job_title=job_title or f"Scanned PDF ({len(uploads)} item{'s' if len(uploads) != 1 else ''})",
             default_detail="to PDF",
             file_retention_seconds=SCAN_RETENTION_SECONDS,
             custom_summary=" · ".join(summary_parts),
+            allowed_exts=SCAN_IMPORT_EXTS,
+            validator_fn=_validate_scan_upload_content,
         )
         return JSONResponse(result)
     except PermissionError as exc:
         return JSONResponse({"error": str(exc)}, status_code=401)
     except Exception as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+def _is_local_scanner_enabled(request) -> bool:
+    """Only allow direct OS hardware scanner endpoints on local loopback runs (never cloud)."""
+    if os.environ.get("RENDER") or os.environ.get("FLY_APP_NAME") or TRUST_PROXY_IP:
+        return False
+    client = request.client
+    if client is None or not client.host:
+        return False
+    return client.host in {"127.0.0.1", "::1"}
+
+
+async def api_scanner_bridge_script(request):
+    script_path = APP_DIR / "scanner_bridge.py"
+    if not script_path.exists():
+        return JSONResponse({"error": "Scanner helper script is unavailable."}, status_code=404)
+    return Response(
+        content=script_path.read_bytes(),
+        media_type="text/x-python; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="scanner_bridge.py"'},
+    )
+
+
+async def api_scanner_bridge_launcher(request):
+    bat_path = APP_DIR / "Start-ScannerBridge.bat"
+    if not bat_path.exists():
+        return JSONResponse({"error": "Scanner helper launcher is unavailable."}, status_code=404)
+    return Response(
+        content=bat_path.read_bytes(),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="Start-ScannerBridge.bat"'},
+    )
+
+
+async def api_local_scanner_status(request):
+    if not _is_local_scanner_enabled(request):
+        return JSONResponse(
+            {"ok": False, "error": "Direct hardware scanner access is only available on local PC runs. Use the Scanner Helper instead."},
+            status_code=404,
+        )
+    return JSONResponse(scanner_bridge.get_bridge_status())
+
+
+async def api_local_scanner_devices(request):
+    if not _is_local_scanner_enabled(request):
+        return JSONResponse({"error": "Direct hardware scanner access is unavailable here."}, status_code=404)
+    try:
+        devices, warnings = await run_in_threadpool(scanner_bridge.list_all_devices)
+        return JSONResponse({"devices": devices, "warnings": warnings})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+async def api_local_scanner_escl_probe(request):
+    if not _is_local_scanner_enabled(request):
+        return JSONResponse({"error": "Direct hardware scanner access is unavailable here."}, status_code=404)
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("JSON object expected.")
+        info = await run_in_threadpool(
+            scanner_bridge.probe_escl,
+            str(payload.get("url", "")),
+            bool(payload.get("allow_insecure_tls", False)),
+            bool(payload.get("register", True)),
+        )
+        return JSONResponse({"device": info})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def api_local_scanner_scan(request):
+    if not _is_local_scanner_enabled(request):
+        return JSONResponse({"error": "Direct hardware scanner access is unavailable here."}, status_code=404)
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("JSON object expected.")
+        pages = await run_in_threadpool(scanner_bridge.execute_scan, payload)
+        if not pages:
+            return JSONResponse(
+                {"error": "No pages were returned by the scanner. Place a page on the glass or feeder and try again."},
+                status_code=400,
+            )
+        return JSONResponse({"pages": pages})
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=500)
 
 
 def _count_tokens_standard(text: str, encoding_name: str = "o200k_base") -> tuple[int, str, bool]:
@@ -4972,6 +5168,12 @@ routes = [
     Route("/api/expand", api_expand, methods=["POST"]),
     Route("/api/merge", api_merge, methods=["POST"]),
     Route("/api/scan-pdf", api_scan_pdf, methods=["POST"]),
+    Route("/api/scanner-bridge/script", api_scanner_bridge_script, methods=["GET"]),
+    Route("/api/scanner-bridge/launcher", api_scanner_bridge_launcher, methods=["GET"]),
+    Route("/api/local-scanner/status", api_local_scanner_status, methods=["GET"]),
+    Route("/api/local-scanner/devices", api_local_scanner_devices, methods=["GET"]),
+    Route("/api/local-scanner/escl/probe", api_local_scanner_escl_probe, methods=["POST"]),
+    Route("/api/local-scanner/scan", api_local_scanner_scan, methods=["POST"]),
     Route("/api/markdown", api_markdown, methods=["POST"]),
     Route("/api/download/{job_id}/{filename}", api_download, methods=["GET"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
@@ -5079,11 +5281,11 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         if is_direct_cors and allowed_ext_origin:
             _apply_cors_headers(response, origin)
-        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=(self), web-share=(self), clipboard-write=(self)"
+        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=(self), web-share=(self), clipboard-write=(self), usb=(self), bluetooth=(self), serial=(self)"
         response.headers["Content-Security-Policy"] = (
             f"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
             f"media-src 'self' blob:; frame-src 'self' blob:; "
-            f"connect-src 'self' ws://{host_hdr} wss://{host_hdr}; object-src 'none'; "
+            f"connect-src 'self' ws://{host_hdr} wss://{host_hdr} http://127.0.0.1:8766 http://localhost:8766; object-src 'none'; "
             "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         )
         proto = request.headers.get("x-forwarded-proto", "").lower() if TRUST_PROXY_IP else request.url.scheme

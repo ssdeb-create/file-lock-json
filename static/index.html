@@ -588,48 +588,270 @@
 
           <!-- SCAN TO PDF PANEL -->
           <div id="scanPanel" class="scan-panel hidden">
-            <div class="scan-perms-grid">
-              <div class="scan-perm-card">
-                <div class="scan-perm-copy">
-                  <strong>Camera access</strong>
-                  <span id="scanCamStatus">Off until you enable it</span>
+            <div class="scan-source-tabs" role="tablist" aria-label="Scan source">
+              <button type="button" class="scan-source-tab active" data-ssource="camera" role="tab" aria-selected="true">
+                <strong>Camera</strong>
+                <span>Built-in or USB cam</span>
+              </button>
+              <button type="button" class="scan-source-tab" data-ssource="hardware" role="tab" aria-selected="false">
+                <strong>Scanner machine</strong>
+                <span>USB, Wi-Fi &amp; flatbed</span>
+              </button>
+              <button type="button" class="scan-source-tab" data-ssource="device" role="tab" aria-selected="false">
+                <strong>USB / Bluetooth</strong>
+                <span>Direct &amp; handheld</span>
+              </button>
+              <button type="button" class="scan-source-tab" data-ssource="folder" role="tab" aria-selected="false">
+                <strong>Import / Folder</strong>
+                <span>Watch, drop or paste</span>
+              </button>
+            </div>
+
+            <!-- SOURCE 1: CAMERA (including USB document cameras) -->
+            <div id="scanSrcCamera" class="scan-source-pane">
+              <div class="scan-perms-grid">
+                <div class="scan-perm-card">
+                  <div class="scan-perm-copy">
+                    <strong>Camera access</strong>
+                    <span id="scanCamStatus">Off until you enable it</span>
+                  </div>
+                  <div class="opt-field scan-inline-field">
+                    <label for="scanCamDeviceSelect">Camera device</label>
+                    <select id="scanCamDeviceSelect" class="select-input">
+                      <option value="">Default camera</option>
+                    </select>
+                  </div>
+                  <div class="scan-perm-actions">
+                    <button id="scanCamToggleBtn" type="button" class="primary-btn compact-btn">Enable camera</button>
+                    <button id="scanCamRefreshBtn" type="button" class="ghost-dark-btn">Refresh</button>
+                    <button id="scanPickPhotoBtn" type="button" class="ghost-dark-btn">Add photo</button>
+                    <input id="scanFileInput" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff,application/pdf,.tif,.tiff" multiple hidden />
+                  </div>
                 </div>
-                <div class="scan-perm-actions">
-                  <button id="scanCamToggleBtn" type="button" class="primary-btn compact-btn">Enable camera</button>
-                  <button id="scanPickPhotoBtn" type="button" class="ghost-dark-btn">Add photo</button>
-                  <input id="scanFileInput" type="file" accept="image/jpeg,image/png" capture="environment" multiple hidden />
+
+                <div class="scan-perm-card">
+                  <div class="scan-perm-copy">
+                    <strong>Location tag <span class="label-hint">Optional</span></strong>
+                    <span id="scanLocStatus">Not requested</span>
+                  </div>
+                  <div class="scan-perm-actions">
+                    <label class="checkbox-card">
+                      <input id="scanLocToggle" type="checkbox" />
+                      <span>Include location</span>
+                    </label>
+                    <button id="scanLocClearBtn" type="button" class="text-btn hidden">Clear</button>
+                  </div>
                 </div>
               </div>
 
-              <div class="scan-perm-card">
-                <div class="scan-perm-copy">
-                  <strong>Location tag <span class="label-hint">Optional</span></strong>
-                  <span id="scanLocStatus">Not requested</span>
+              <div id="scanViewfinderWrap" class="scan-viewfinder-wrap hidden">
+                <div class="scan-viewfinder">
+                  <video id="scanVideo" autoplay playsinline muted></video>
+                  <div class="scan-frame-guide" aria-hidden="true">
+                    <span class="corner tl"></span>
+                    <span class="corner tr"></span>
+                    <span class="corner bl"></span>
+                    <span class="corner br"></span>
+                  </div>
+                  <div id="scanFlash" class="scan-flash" aria-hidden="true"></div>
                 </div>
-                <div class="scan-perm-actions">
-                  <label class="checkbox-card">
-                    <input id="scanLocToggle" type="checkbox" />
-                    <span>Include location</span>
-                  </label>
-                  <button id="scanLocClearBtn" type="button" class="text-btn hidden">Clear</button>
+                <div class="scan-capture-bar">
+                  <button id="scanCaptureBtn" type="button" class="primary-btn compact-btn">Capture page</button>
+                  <button id="scanStopCamBtn" type="button" class="ghost-dark-btn">Close camera</button>
                 </div>
               </div>
             </div>
 
-            <div id="scanViewfinderWrap" class="scan-viewfinder-wrap hidden">
-              <div class="scan-viewfinder">
-                <video id="scanVideo" autoplay playsinline muted></video>
-                <div class="scan-frame-guide" aria-hidden="true">
-                  <span class="corner tl"></span>
-                  <span class="corner tr"></span>
-                  <span class="corner bl"></span>
-                  <span class="corner br"></span>
+            <!-- SOURCE 2: HARDWARE SCANNER MACHINE (WIA / SANE / eSCL) -->
+            <div id="scanSrcHardware" class="scan-source-pane hidden">
+              <div class="scan-perm-card">
+                <div class="scan-card-head">
+                  <div class="scan-perm-copy">
+                    <strong>Connected scanning machines</strong>
+                    <span id="scanHwStatus">Checking for scanners on this computer...</span>
+                  </div>
+                  <span id="scanHwBadge" class="scan-status-pill">Not checked</span>
                 </div>
-                <div id="scanFlash" class="scan-flash" aria-hidden="true"></div>
+
+                <div id="scanHwSetupBox" class="scan-bridge-setup hidden">
+                  <p class="helper-note mt-0">
+                    Browsers cannot directly control desktop flatbed or feeder scanners over USB or Wi-Fi drivers. Run the lightweight <strong>File Studio Scanner Helper</strong> on your computer to detect Windows WIA, Linux/macOS SANE, and AirScan/eSCL scanners — pages transfer straight into this tab over loopback (<code>127.0.0.1</code>).
+                  </p>
+                  <div class="scan-perm-actions">
+                    <button id="scanHwRetryBtn" type="button" class="primary-btn compact-btn">Check again</button>
+                    <button id="scanHwDlScriptBtn" type="button" class="ghost-dark-btn">Download helper (.py)</button>
+                    <button id="scanHwDlBatBtn" type="button" class="ghost-dark-btn">Windows launcher (.bat)</button>
+                  </div>
+                  <ol class="scan-steps-list">
+                    <li>Save both files in the same folder and double-click <code>Start-ScannerBridge.bat</code> (or run <code>python scanner_bridge.py</code>).</li>
+                    <li>Keep the small helper window open, then click <strong>Check again</strong>.</li>
+                  </ol>
+                </div>
+
+                <div id="scanHwControls" class="scan-hw-controls hidden">
+                  <div class="sub-options">
+                    <div class="opt-field">
+                      <label for="scanHwDeviceSelect">Scanner</label>
+                      <select id="scanHwDeviceSelect" class="select-input">
+                        <option value="">No scanners found</option>
+                      </select>
+                    </div>
+                    <div class="opt-field">
+                      <label for="scanHwSourceSelect">Paper source</label>
+                      <select id="scanHwSourceSelect" class="select-input">
+                        <option value="flatbed">Flatbed glass</option>
+                        <option value="adf">Document feeder (ADF)</option>
+                      </select>
+                    </div>
+                    <div class="opt-field">
+                      <label for="scanHwColorSelect">Color mode</label>
+                      <select id="scanHwColorSelect" class="select-input">
+                        <option value="color" selected>Color</option>
+                        <option value="grayscale">Grayscale</option>
+                        <option value="bw">Black &amp; white</option>
+                      </select>
+                    </div>
+                    <div class="opt-field">
+                      <label for="scanHwDpiSelect">Resolution</label>
+                      <select id="scanHwDpiSelect" class="select-input">
+                        <option value="150">150 DPI (Fast)</option>
+                        <option value="200" selected>200 DPI (Standard)</option>
+                        <option value="300">300 DPI (Sharp)</option>
+                        <option value="600">600 DPI (Archive)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div id="scanHwMaxPagesWrap" class="opt-field scan-inline-field hidden">
+                    <label for="scanHwMaxPagesInput">Max feeder pages</label>
+                    <input id="scanHwMaxPagesInput" class="text-input" type="number" min="1" max="25" value="10" />
+                  </div>
+                  <div class="scan-perm-actions">
+                    <button id="scanHwScanBtn" type="button" class="primary-btn compact-btn" disabled>Scan page</button>
+                    <button id="scanHwRefreshBtn" type="button" class="ghost-dark-btn">Refresh scanners</button>
+                  </div>
+
+                  <div class="scan-escl-box">
+                    <div class="section-label">Add Wi-Fi / network scanner (AirScan / eSCL)</div>
+                    <div class="scan-escl-row">
+                      <input id="scanEsclUrlInput" class="text-input" type="text" placeholder="http://192.168.1.50" />
+                      <button id="scanEsclAddBtn" type="button" class="ghost-dark-btn">Detect</button>
+                    </div>
+                    <label class="checkbox-card scan-inline-check">
+                      <input id="scanEsclInsecureTls" type="checkbox" />
+                      <span>Allow self-signed HTTPS certificate on local network</span>
+                    </label>
+                  </div>
+                </div>
+                <div id="scanHwAlert" class="scan-inline-note hidden"></div>
               </div>
-              <div class="scan-capture-bar">
-                <button id="scanCaptureBtn" type="button" class="primary-btn compact-btn">Capture page</button>
-                <button id="scanStopCamBtn" type="button" class="ghost-dark-btn">Close camera</button>
+            </div>
+
+            <!-- SOURCE 3: DIRECT USB, BLUETOOTH & SERIAL -->
+            <div id="scanSrcDevice" class="scan-source-pane hidden">
+              <div class="scan-device-grid">
+                <div class="scan-perm-card">
+                  <div class="scan-card-head">
+                    <div class="scan-perm-copy">
+                      <strong>Bluetooth scanner</strong>
+                      <span id="scanBtStatus">Ready to pair a Bluetooth Low Energy device</span>
+                    </div>
+                    <span id="scanBtBadge" class="scan-status-pill">Idle</span>
+                  </div>
+                  <div id="scanBtMeta" class="scan-device-meta hidden"></div>
+                  <div class="scan-perm-actions">
+                    <button id="scanBtConnectBtn" type="button" class="primary-btn compact-btn">Pair Bluetooth</button>
+                    <button id="scanBtDisconnectBtn" type="button" class="ghost-dark-btn hidden">Disconnect</button>
+                  </div>
+                  <p class="helper-note mt-0">Works directly with BLE scanners and handheld readers. Classic Bluetooth printers/scanners paired in OS settings work via <strong>Serial port</strong> or <strong>Scanner machine</strong>.</p>
+                </div>
+
+                <div class="scan-perm-card">
+                  <div class="scan-card-head">
+                    <div class="scan-perm-copy">
+                      <strong>USB device</strong>
+                      <span id="scanUsbStatus">Plug in a USB scanner and click connect</span>
+                    </div>
+                    <span id="scanUsbBadge" class="scan-status-pill">Idle</span>
+                  </div>
+                  <div id="scanUsbMeta" class="scan-device-meta hidden"></div>
+                  <div class="scan-perm-actions">
+                    <button id="scanUsbConnectBtn" type="button" class="primary-btn compact-btn">Connect USB</button>
+                    <button id="scanUsbDisconnectBtn" type="button" class="ghost-dark-btn hidden">Disconnect</button>
+                  </div>
+                  <p class="helper-note mt-0">Recognizes plugged-in USB devices and shows the best capture route (Scanner machine for printer/MFP drivers, Camera for USB doc cams, or Folder watch for SD-card scanners).</p>
+                </div>
+
+                <div class="scan-perm-card">
+                  <div class="scan-card-head">
+                    <div class="scan-perm-copy">
+                      <strong>Serial / Bluetooth COM</strong>
+                      <span id="scanSerStatus">For paired Classic Bluetooth SPP or USB-serial scanners</span>
+                    </div>
+                    <span id="scanSerBadge" class="scan-status-pill">Idle</span>
+                  </div>
+                  <div class="opt-field scan-inline-field">
+                    <label for="scanSerBaudSelect">Baud rate</label>
+                    <select id="scanSerBaudSelect" class="select-input">
+                      <option value="9600">9600 (Barcode / handheld)</option>
+                      <option value="19200">19200</option>
+                      <option value="38400">38400</option>
+                      <option value="57600">57600</option>
+                      <option value="115200" selected>115200 (Standard)</option>
+                      <option value="921600">921600 (High speed)</option>
+                    </select>
+                  </div>
+                  <div id="scanSerMeta" class="scan-device-meta hidden"></div>
+                  <div class="scan-perm-actions">
+                    <button id="scanSerConnectBtn" type="button" class="primary-btn compact-btn">Connect port</button>
+                    <button id="scanSerDisconnectBtn" type="button" class="ghost-dark-btn hidden">Disconnect</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="scanStreamBox" class="scan-perm-card hidden">
+                <div class="scan-card-head">
+                  <div class="scan-perm-copy">
+                    <strong>Incoming device data</strong>
+                    <span id="scanStreamStats">0 bytes received · JPEG/PNG images import automatically</span>
+                  </div>
+                  <label class="checkbox-card scan-inline-check">
+                    <input id="scanStreamAutoToggle" type="checkbox" checked />
+                    <span>Auto-import images</span>
+                  </label>
+                </div>
+                <pre id="scanStreamTextPreview" class="scan-text-preview hidden"></pre>
+                <div class="scan-perm-actions">
+                  <button id="scanStreamToPageBtn" type="button" class="primary-btn compact-btn hidden">Turn text into page</button>
+                  <button id="scanStreamClearBtn" type="button" class="ghost-dark-btn">Clear buffer</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- SOURCE 4: WATCH SCANNER FOLDER, DRAG/DROP & CLIPBOARD -->
+            <div id="scanSrcFolder" class="scan-source-pane hidden">
+              <div class="scan-perm-card">
+                <div class="scan-card-head">
+                  <div class="scan-perm-copy">
+                    <strong>Auto-watch scanner folder</strong>
+                    <span id="scanFolderStatus">Link your scanner&apos;s output folder, SD card, or Bluetooth downloads folder</span>
+                  </div>
+                  <span id="scanFolderBadge" class="scan-status-pill">Off</span>
+                </div>
+                <div class="scan-perm-actions">
+                  <button id="scanFolderPickBtn" type="button" class="primary-btn compact-btn">Watch folder</button>
+                  <button id="scanFolderCheckBtn" type="button" class="ghost-dark-btn hidden">Check now</button>
+                  <button id="scanFolderStopBtn" type="button" class="ghost-dark-btn hidden">Stop watching</button>
+                </div>
+                <p class="helper-note mt-0">Whenever a USB/Bluetooth wand scanner, Windows Scan, or printer app saves a new JPG, PNG, TIFF, BMP, WebP, or PDF there, it imports straight into your pages below.</p>
+              </div>
+
+              <div id="scanImportDropZone" class="scan-drop-target" tabindex="0" role="button" aria-label="Drop scanned files here">
+                <strong>Drop scanned pages here</strong>
+                <span>JPG, PNG, TIFF (multi-page), BMP, WebP, or PDF</span>
+                <div class="scan-perm-actions">
+                  <button id="scanImportPickBtn" type="button" class="ghost-dark-btn">Choose files</button>
+                  <button id="scanPasteBtn" type="button" class="ghost-dark-btn">Paste from clipboard</button>
+                </div>
               </div>
             </div>
 
@@ -892,7 +1114,8 @@
         <li><strong>Guest mode:</strong> Files stay only for your open tab and are cleared automatically when you close or refresh it.</li>
         <li><strong>Signed-in accounts:</strong> Original tool uploads are deleted right after processing. Finished tool outputs are encrypted and kept for 24 hours — and <strong>scanned PDFs for 7 days</strong>.</li>
         <li><strong>File Sorter Vault (signed-in):</strong> Files you upload to or save into Vault are AES-256-GCM encrypted (in Neon Object Storage when configured, or encrypted Neon Postgres) and <strong>never expire automatically</strong> — they stay until you delete them. Trash also never auto-expires.</li>
-        <li><strong>Camera &amp; location permissions:</strong> Requested only when you turn them on inside Scan to PDF. Location is completely optional.</li>
+        <li><strong>Camera, scanner &amp; location permissions:</strong> Camera, USB, Bluetooth, serial port, folder watch, and location are requested only when you click to turn them on inside Scan to PDF. Location is completely optional.</li>
+        <li><strong>Scanner Helper (optional):</strong> Runs only on your own computer (<code>127.0.0.1</code>) to bridge desktop WIA/SANE/eSCL scanning machines directly into this tab.</li>
         <li><strong>Activity &amp; Sort logs:</strong> Tool activity stores titles and filenames for 7 days. Sort log tracks Vault moves so you can undo them.</li>
       </ul>
       <h4>Account protection</h4>
@@ -1150,7 +1373,8 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261221-vault5"></script>
-  <script src="/static/vault.js?v=20261221-vault5"></script>
+  <script src="/static/app.js?v=20261221-scan2"></script>
+  <script src="/static/scanner.js?v=20261221-scan2"></script>
+  <script src="/static/vault.js?v=20261221-scan2"></script>
 </body>
 </html>

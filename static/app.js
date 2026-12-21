@@ -261,7 +261,7 @@
     },
     scan: {
       title: "Scan to PDF",
-      sub: "Capture pages with your camera, organize them, and save a clean PDF.",
+      sub: "Scan hard copies via camera, scanning machine, USB/Bluetooth, or folder import.",
     },
     markdown: {
       title: "Prepare Markdown",
@@ -1117,9 +1117,52 @@
     if (scanCamStatus) scanCamStatus.textContent = "Off until you enable it";
   }
 
+  function classifyScanKind(name) {
+    const ext = getExt(name || "");
+    if (ext === "pdf") return "pdf";
+    if (ext === "tif" || ext === "tiff") return "tiff";
+    return "image";
+  }
+
+  function addScanPages(entries) {
+    const allowed = new Set(["jpg", "jpeg", "png", "tif", "tiff", "bmp", "webp", "pdf"]);
+    let added = 0;
+    const rejected = [];
+    for (const entry of entries || []) {
+      const f = entry && entry.file ? entry.file : entry;
+      if (!f || !f.name) continue;
+      const ext = getExt(f.name);
+      if (!allowed.has(ext)) {
+        rejected.push(f.name);
+        continue;
+      }
+      if (scanPages.length >= 25) {
+        showError("You can add up to 25 scan items per PDF batch. Create a PDF first to start another batch.");
+        break;
+      }
+      const kind = classifyScanKind(f.name);
+      const url = kind === "image" ? URL.createObjectURL(f) : "";
+      scanPages.push({
+        file: f,
+        url,
+        rotation: 0,
+        source: (entry && entry.source) || "Imported",
+        kind,
+      });
+      added += 1;
+    }
+    if (added > 0) renderScanPages();
+    if (rejected.length > 0) {
+      showError(`Skipped unsupported scan file(s): ${rejected.join(", ")}. Allowed: jpg, jpeg, png, tif, tiff, bmp, webp, pdf.`);
+    }
+    return added;
+  }
+
   function clearScanPages() {
     scanPages.forEach((p) => {
-      try { URL.revokeObjectURL(p.url); } catch {}
+      if (p.url) {
+        try { URL.revokeObjectURL(p.url); } catch {}
+      }
     });
     scanPages = [];
     renderScanPages();
@@ -1134,7 +1177,7 @@
       return;
     }
     scanPagesWrap.classList.remove("hidden");
-    scanPagesCount.textContent = `${scanPages.length} page${scanPages.length === 1 ? "" : "s"} scanned`;
+    scanPagesCount.textContent = `${scanPages.length} item${scanPages.length === 1 ? "" : "s"} ready`;
 
     scanPages.forEach((pg, idx) => {
       const li = document.createElement("li");
@@ -1142,15 +1185,36 @@
 
       const thumb = document.createElement("div");
       thumb.className = "scan-thumb-wrap";
-      const img = document.createElement("img");
-      img.src = pg.url;
-      img.alt = `Scanned page ${idx + 1}`;
-      img.style.transform = `rotate(${pg.rotation}deg)`;
+      if (pg.kind === "pdf" || pg.kind === "tiff" || !pg.url) {
+        const ph = document.createElement("div");
+        ph.className = "scan-file-placeholder";
+        const extBadge = document.createElement("span");
+        extBadge.className = "scan-file-ext";
+        extBadge.textContent = (pg.kind === "pdf" ? "PDF" : pg.kind === "tiff" ? "TIFF" : getExt(pg.file.name).toUpperCase() || "FILE");
+        const nameEl = document.createElement("span");
+        nameEl.className = "scan-file-name";
+        nameEl.textContent = pg.file.name;
+        ph.appendChild(extBadge);
+        ph.appendChild(nameEl);
+        ph.style.transform = `rotate(${pg.rotation}deg)`;
+        thumb.appendChild(ph);
+      } else {
+        const img = document.createElement("img");
+        img.src = pg.url;
+        img.alt = `Scanned page ${idx + 1}`;
+        img.style.transform = `rotate(${pg.rotation}deg)`;
+        thumb.appendChild(img);
+      }
       const num = document.createElement("span");
       num.className = "scan-page-num";
       num.textContent = `Page ${idx + 1}`;
-      thumb.appendChild(img);
       thumb.appendChild(num);
+      if (pg.source) {
+        const srcBadge = document.createElement("span");
+        srcBadge.className = "scan-page-source";
+        srcBadge.textContent = pg.source;
+        thumb.appendChild(srcBadge);
+      }
 
       const ctrls = document.createElement("div");
       ctrls.className = "scan-page-controls";
@@ -1200,7 +1264,9 @@
       remBtn.title = "Remove page";
       remBtn.textContent = "×";
       remBtn.addEventListener("click", () => {
-        try { URL.revokeObjectURL(pg.url); } catch {}
+        if (pg.url) {
+          try { URL.revokeObjectURL(pg.url); } catch {}
+        }
         scanPages.splice(idx, 1);
         renderScanPages();
       });
@@ -1352,6 +1418,9 @@
     dropZone.classList.toggle("hidden", mode === "scan");
     fileQueueWrap.classList.toggle("hidden", mode === "scan" || totalQueuedCount() === 0);
     if (mode !== "scan") stopScanCamera();
+    if (window.LFCScanner && typeof window.LFCScanner.onModeChange === "function") {
+      window.LFCScanner.onModeChange(mode);
+    }
     if (TOOL_META[mode]) {
       if (toolHeading) toolHeading.textContent = TOOL_META[mode].title;
       if (toolSubheading) toolSubheading.textContent = TOOL_META[mode].sub;
@@ -1817,17 +1886,25 @@
       }
       scanCamStatus.textContent = "Waiting for camera permission...";
       try {
+        const camSelect = document.getElementById("scanCamDeviceSelect");
+        const selectedId = camSelect ? camSelect.value : "";
+        const videoConstraints = selectedId
+          ? { deviceId: { exact: selectedId }, width: { ideal: 1920 }, height: { ideal: 1440 } }
+          : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } };
         scanStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } },
+          video: videoConstraints,
           audio: false,
         });
         scanVideo.srcObject = scanStream;
         scanViewfinderWrap.classList.remove("hidden");
         scanCamToggleBtn.textContent = "Stop camera";
         scanCamStatus.textContent = "Camera active";
+        if (window.LFCScanner && typeof window.LFCScanner.refreshCameras === "function") {
+          window.LFCScanner.refreshCameras(scanStream);
+        }
       } catch (err) {
         scanCamStatus.textContent = "Permission denied or camera unavailable";
-        showError("Camera access was denied or unavailable. You can still add photos with Add photo.");
+        showError("Camera access was denied or unavailable. You can still scan from a Scanner machine, USB/Bluetooth, or Import / Folder.");
       }
     });
   }
@@ -1852,8 +1929,7 @@
         if (!blob) return;
         const fname = `scan_page_${scanPages.length + 1}.jpg`;
         const file = new File([blob], fname, { type: "image/jpeg" });
-        scanPages.push({ file, url: URL.createObjectURL(file), rotation: 0 });
-        renderScanPages();
+        addScanPages([{ file, source: "Camera" }]);
       }, "image/jpeg", 0.92);
     });
   }
@@ -1862,13 +1938,9 @@
     scanPickPhotoBtn.addEventListener("click", () => scanFileInput.click());
     scanFileInput.addEventListener("change", () => {
       clearError();
-      const allowed = new Set(["jpg", "jpeg", "png"]);
-      for (const f of Array.from(scanFileInput.files || [])) {
-        if (!allowed.has(getExt(f.name))) continue;
-        scanPages.push({ file: f, url: URL.createObjectURL(f), rotation: 0 });
-      }
+      const files = Array.from(scanFileInput.files || []).map((f) => ({ file: f, source: "File" }));
       scanFileInput.value = "";
-      renderScanPages();
+      addScanPages(files);
     });
   }
 
@@ -1974,6 +2046,8 @@
         fd.append("filter_mode", scanFilter);
         fd.append("quality", scanQualitySelect.value);
         fd.append("rotations", JSON.stringify(scanPages.map((p) => p.rotation)));
+        const sources = Array.from(new Set(scanPages.map((p) => p.source).filter(Boolean)));
+        if (sources.length > 0) fd.append("source_label", sources.join(", ").slice(0, 60));
         if (scanLocToggle && scanLocToggle.checked && scanLocationLabel) {
           fd.append("include_location", "true");
           fd.append("location_label", scanLocationLabel);
@@ -2575,6 +2649,31 @@
     },
     openShareDialog,
     switchMode,
+    addScanPages,
+    getScanPageCount: () => scanPages.length,
+    isScanMode: () => mode === "scan",
+    showError,
+    clearError,
+    isCameraActive: () => Boolean(scanStream),
+    restartCameraWithDevice: async (deviceId) => {
+      if (!scanStream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+      try {
+        scanStream.getTracks().forEach((t) => t.stop());
+      } catch {}
+      try {
+        const videoConstraints = deviceId
+          ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1440 } }
+          : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } };
+        scanStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+        scanVideo.srcObject = scanStream;
+        scanViewfinderWrap.classList.remove("hidden");
+        scanCamToggleBtn.textContent = "Stop camera";
+        scanCamStatus.textContent = "Camera active";
+      } catch {
+        stopScanCamera();
+        showError("Could not switch to the selected camera.");
+      }
+    },
     loadVaultFilesIntoTool: (targetMode, items) => {
       const allowed = new Set(["jpg", "jpeg", "png", "doc", "docx", "pdf"]);
       const accepted = [];
