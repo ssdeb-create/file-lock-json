@@ -291,15 +291,17 @@ def _reap_expired_sessions_once() -> None:
 
 
 def _reaper_loop() -> None:
-    tick = 0
+    last_purge = time.monotonic()
     while not _REAPER_STOP.wait(3.0):
         try:
             _reap_expired_sessions_once()
         except Exception:
             pass
-        tick += 1
-        # Every 10 minutes (avoid waking Neon scale-to-zero every 60s; read queries already filter expires_at > now)
-        if tick % 200 == 0:
+        # Every 12 hours so a 24/7 /healthz keep-alive ping lets Neon stay scaled-to-zero (~1.25 CU-hrs/mo vs 180 at 10m).
+        # All reads already filter expires_at > now, and writes (record_signed_in_task / create_share_link) also purge.
+        now_m = time.monotonic()
+        if (now_m - last_purge) >= (12 * 3600):
+            last_purge = now_m
             try:
                 AUTH_SERVICE.purge_expired()
             except Exception:
