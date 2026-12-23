@@ -30,6 +30,8 @@
   let wsPingTimer = null;
   let currentBundleUrl = null;
   let currentBundleName = "batch_files.zip";
+  let currentResultData = null;
+  let activeFileLockCtx = null;
   let currentUser = null;
   let vaultFilesQueue = []; // { id, name, size, mime_type }
 
@@ -229,6 +231,32 @@
   const bundleBtn = document.getElementById("bundleBtn");
   const wipeNowBtn = document.getElementById("wipeNowBtn");
   const retentionBanner = document.getElementById("retentionBanner");
+  const resultsNoticeBox = document.getElementById("resultsNoticeBox");
+
+  const openUnlockBtn = document.getElementById("openUnlockBtn");
+  const fileLockDialog = document.getElementById("fileLockDialog");
+  const flDialogTitle = document.getElementById("flDialogTitle");
+  const flCloseBtn = document.getElementById("flCloseBtn");
+  const flFileName = document.getElementById("flFileName");
+  const flDesc = document.getElementById("flDesc");
+  const flNoticeBox = document.getElementById("flNoticeBox");
+  const flErrorBox = document.getElementById("flErrorBox");
+  const fileLockForm = document.getElementById("fileLockForm");
+  const flPasswordInput = document.getElementById("flPasswordInput");
+  const flPwToggle = document.getElementById("flPwToggle");
+  const flConfirmWrap = document.getElementById("flConfirmWrap");
+  const flConfirmInput = document.getElementById("flConfirmInput");
+  const flSubmitBtn = document.getElementById("flSubmitBtn");
+
+  const unlockFileDialog = document.getElementById("unlockFileDialog");
+  const ufCloseBtn = document.getElementById("ufCloseBtn");
+  const ufNoticeBox = document.getElementById("ufNoticeBox");
+  const ufErrorBox = document.getElementById("ufErrorBox");
+  const unlockFileForm = document.getElementById("unlockFileForm");
+  const ufFileInput = document.getElementById("ufFileInput");
+  const ufPasswordInput = document.getElementById("ufPasswordInput");
+  const ufPwToggle = document.getElementById("ufPwToggle");
+  const ufSubmitBtn = document.getElementById("ufSubmitBtn");
 
   const historyCard = document.getElementById("historyCard");
   const refreshHistoryBtn = document.getElementById("refreshHistoryBtn");
@@ -487,6 +515,315 @@
     } catch {}
   }
 
+  function splitEditableName(filename) {
+    const raw = String(filename || "file");
+    const lower = raw.toLowerCase();
+    if (lower.endsWith(".locked")) {
+      const inner = raw.slice(0, -".locked".length);
+      const dot = inner.lastIndexOf(".");
+      if (dot > 0) {
+        return { stem: inner.slice(0, dot), ext: `${inner.slice(dot)}.locked` };
+      }
+      return { stem: inner || "file", ext: ".locked" };
+    }
+    const dot = raw.lastIndexOf(".");
+    if (dot > 0) {
+      return { stem: raw.slice(0, dot), ext: raw.slice(dot) };
+    }
+    return { stem: raw, ext: "" };
+  }
+
+  function showResultsNotice(msg) {
+    if (!resultsNoticeBox) return;
+    resultsNoticeBox.textContent = msg;
+    resultsNoticeBox.classList.remove("hidden");
+  }
+
+  function clearResultsNotice() {
+    if (!resultsNoticeBox) return;
+    resultsNoticeBox.textContent = "";
+    resultsNoticeBox.classList.add("hidden");
+  }
+
+  async function sessionFilePost(path, payload) {
+    if (!tabSessionId || !tabSessionToken) {
+      throw new Error("Session expired or wiped. Re-run the task to edit this file.");
+    }
+    const res = await fetch(directUrl(path), {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  }
+
+  async function historyFilePost(fileId, action, payload) {
+    const res = await fetch(`/api/history/files/${encodeURIComponent(fileId)}/${action}`, {
+      method: "POST",
+      headers: {
+        "X-Requested-With": "LocalFileStudio",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      cache: "no-store",
+    });
+    const data = await res.json().catch(() => ({}));
+    return { res, data };
+  }
+
+  function buildInlineRenameForm(currentName, onSave, onCancel) {
+    const { stem, ext } = splitEditableName(currentName);
+    const form = document.createElement("form");
+    form.className = "rename-inline-form";
+
+    const wrap = document.createElement("div");
+    wrap.className = "rename-input-wrap";
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = ext ? "rename-inline-input has-ext" : "rename-inline-input";
+    input.maxLength = 180;
+    input.value = stem;
+    input.setAttribute("aria-label", "New file name");
+    wrap.appendChild(input);
+
+    if (ext) {
+      const chip = document.createElement("span");
+      chip.className = "rename-ext-chip";
+      chip.textContent = ext;
+      wrap.appendChild(chip);
+    }
+    form.appendChild(wrap);
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "submit";
+    saveBtn.className = "primary-btn compact-btn";
+    saveBtn.textContent = "Save";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "ghost-dark-btn";
+    cancelBtn.textContent = "Cancel";
+
+    const errEl = document.createElement("div");
+    errEl.className = "rename-inline-err hidden";
+
+    form.appendChild(saveBtn);
+    form.appendChild(cancelBtn);
+    form.appendChild(errEl);
+
+    cancelBtn.addEventListener("click", () => onCancel());
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
+    });
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const val = input.value.trim();
+      if (!val) {
+        errEl.textContent = "Enter a file name.";
+        errEl.classList.remove("hidden");
+        input.focus();
+        return;
+      }
+      errEl.classList.add("hidden");
+      saveBtn.disabled = true;
+      cancelBtn.disabled = true;
+      saveBtn.textContent = "Saving...";
+      try {
+        await onSave(ext ? `${val}${ext}` : val);
+      } catch (err) {
+        errEl.textContent = err?.message || "Rename failed.";
+        errEl.classList.remove("hidden");
+        saveBtn.disabled = false;
+        cancelBtn.disabled = false;
+        saveBtn.textContent = "Save";
+      }
+    });
+
+    setTimeout(() => {
+      input.focus();
+      input.select();
+    }, 0);
+    return form;
+  }
+
+  function clearFileLockAlerts() {
+    if (flErrorBox) {
+      flErrorBox.textContent = "";
+      flErrorBox.classList.add("hidden");
+    }
+    if (flNoticeBox) {
+      flNoticeBox.textContent = "";
+      flNoticeBox.classList.add("hidden");
+    }
+  }
+
+  function openFileLockDialog(ctx) {
+    if (!fileLockDialog) return;
+    activeFileLockCtx = ctx;
+    const isUnlock = ctx.mode === "unlock";
+    const isPdf = /\.pdf$/i.test(ctx.filename || "");
+    flDialogTitle.textContent = isUnlock ? "Unlock file" : "Set password";
+    flFileName.textContent = ctx.filename || "file";
+    if (isUnlock) {
+      flDesc.textContent = "Enter the password to remove protection and restore the original file.";
+      flPasswordInput.placeholder = "Enter file password";
+      flPasswordInput.autocomplete = "current-password";
+      flConfirmWrap.classList.add("hidden");
+      flSubmitBtn.textContent = "Unlock file";
+    } else {
+      flDesc.textContent = isPdf
+        ? "Encrypts with native AES-256 PDF password protection. Opens in any PDF reader."
+        : "Encrypts with AES-256-GCM (.locked). Unlock anytime via Unlock file.";
+      flPasswordInput.placeholder = "4+ characters";
+      flPasswordInput.autocomplete = "new-password";
+      flConfirmWrap.classList.remove("hidden");
+      flSubmitBtn.textContent = "Set password & Lock";
+    }
+    flPasswordInput.value = "";
+    flConfirmInput.value = "";
+    flPasswordInput.type = "password";
+    flPwToggle.textContent = "Show";
+    clearFileLockAlerts();
+    flSubmitBtn.disabled = false;
+    fileLockDialog.showModal();
+    setTimeout(() => flPasswordInput.focus(), 0);
+  }
+
+  if (flPwToggle && flPasswordInput) bindPwToggle(flPwToggle, flPasswordInput);
+  if (ufPwToggle && ufPasswordInput) bindPwToggle(ufPwToggle, ufPasswordInput);
+  if (flCloseBtn && fileLockDialog) {
+    flCloseBtn.addEventListener("click", () => fileLockDialog.close());
+  }
+  if (fileLockForm) {
+    fileLockForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!activeFileLockCtx) return;
+      clearFileLockAlerts();
+      const pw = flPasswordInput.value;
+      const isUnlock = activeFileLockCtx.mode === "unlock";
+      if (isUnlock) {
+        if (!pw) {
+          flErrorBox.textContent = "Enter the password to unlock this file.";
+          flErrorBox.classList.remove("hidden");
+          return;
+        }
+      } else {
+        if (pw.length < 4) {
+          flErrorBox.textContent = "Choose a password of at least 4 characters.";
+          flErrorBox.classList.remove("hidden");
+          return;
+        }
+        if (pw !== flConfirmInput.value) {
+          flErrorBox.textContent = "Passwords do not match.";
+          flErrorBox.classList.remove("hidden");
+          return;
+        }
+      }
+      flSubmitBtn.disabled = true;
+      flSubmitBtn.textContent = isUnlock ? "Unlocking..." : "Locking...";
+      try {
+        await activeFileLockCtx.onSubmit(pw);
+        fileLockDialog.close();
+      } catch (err) {
+        flErrorBox.textContent = err?.message || (isUnlock ? "Could not unlock file." : "Could not lock file.");
+        flErrorBox.classList.remove("hidden");
+      } finally {
+        flSubmitBtn.disabled = false;
+        flSubmitBtn.textContent = isUnlock ? "Unlock file" : "Set password & Lock";
+      }
+    });
+  }
+
+  if (openUnlockBtn && unlockFileDialog) {
+    openUnlockBtn.addEventListener("click", () => {
+      ufErrorBox.classList.add("hidden");
+      ufNoticeBox.classList.add("hidden");
+      ufFileInput.value = "";
+      ufPasswordInput.value = "";
+      ufPasswordInput.type = "password";
+      ufPwToggle.textContent = "Show";
+      ufSubmitBtn.disabled = false;
+      ufSubmitBtn.textContent = "Unlock & Download";
+      unlockFileDialog.showModal();
+    });
+  }
+  if (ufCloseBtn && unlockFileDialog) {
+    ufCloseBtn.addEventListener("click", () => unlockFileDialog.close());
+  }
+  if (unlockFileForm) {
+    unlockFileForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      ufErrorBox.classList.add("hidden");
+      ufNoticeBox.classList.add("hidden");
+      const file = ufFileInput.files && ufFileInput.files[0];
+      const pw = ufPasswordInput.value;
+      if (!file) {
+        ufErrorBox.textContent = "Select a locked file (.locked or password-protected PDF).";
+        ufErrorBox.classList.remove("hidden");
+        return;
+      }
+      if (!pw) {
+        ufErrorBox.textContent = "Enter the password to unlock this file.";
+        ufErrorBox.classList.remove("hidden");
+        return;
+      }
+      ufSubmitBtn.disabled = true;
+      ufSubmitBtn.textContent = "Unlocking...";
+      try {
+        await ensureSession();
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("password", pw);
+        const res = await fetch(directUrl("/api/session/unlock-upload"), {
+          method: "POST",
+          headers: authHeaders(),
+          body: fd,
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || `Unlock failed (${res.status}).`);
+        }
+        let dlName = res.headers.get("X-Unlocked-Filename") || "";
+        if (!dlName) {
+          const disp = res.headers.get("Content-Disposition") || "";
+          const m = disp.match(/filename="([^"]+)"/i);
+          dlName = m ? m[1] : file.name.replace(/\.locked$/i, "") || "unlocked_file";
+        }
+        const blob = await res.blob();
+        if (isAndroidApp()) {
+          await sendBlobToAndroid("save", blob, dlName, "");
+        } else {
+          const objUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = objUrl;
+          a.download = dlName;
+          a.rel = "noopener";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
+        }
+        ufNoticeBox.textContent = `Unlocked "${dlName}" successfully.`;
+        ufNoticeBox.classList.remove("hidden");
+        ufPasswordInput.value = "";
+      } catch (err) {
+        ufErrorBox.textContent = err?.message || "Could not unlock file.";
+        ufErrorBox.classList.remove("hidden");
+      } finally {
+        ufSubmitBtn.disabled = false;
+        ufSubmitBtn.textContent = "Unlock & Download";
+      }
+    });
+  }
+
   function renderHistory(tasks) {
     historyList.replaceChildren();
     historyEmpty.classList.toggle("hidden", tasks.length > 0);
@@ -583,15 +920,24 @@
         fRow.className = "history-file-row";
 
         const fInfo = document.createElement("div");
+        fInfo.className = "result-info";
+        const fTitleLine = document.createElement("div");
         const fNameEl = document.createElement("strong");
         fNameEl.textContent = fname;
-        fInfo.appendChild(fNameEl);
+        fTitleLine.appendChild(fNameEl);
+        if (rf && rf.is_locked) {
+          const lockBadge = document.createElement("span");
+          lockBadge.className = "locked-badge";
+          lockBadge.textContent = "Locked";
+          fTitleLine.appendChild(lockBadge);
+        }
+        fInfo.appendChild(fTitleLine);
 
         if (rf) {
           const ttlBadge = document.createElement("span");
           ttlBadge.className = "ttl-badge";
           ttlBadge.textContent = `Available · ${fmtTimeRemaining(rf.seconds_remaining)}`;
-          fInfo.appendChild(ttlBadge);
+          fTitleLine.appendChild(ttlBadge);
 
           const sub = document.createElement("div");
           sub.className = "result-sub";
@@ -600,6 +946,51 @@
 
           const fActs = document.createElement("div");
           fActs.className = "history-file-actions";
+
+          const renameBtn = document.createElement("button");
+          renameBtn.type = "button";
+          renameBtn.className = "ghost-dark-btn";
+          renameBtn.textContent = "Rename";
+          renameBtn.addEventListener("click", () => {
+            if (fInfo.querySelector(".rename-inline-form")) return;
+            fTitleLine.classList.add("hidden");
+            const form = buildInlineRenameForm(
+              rf.output_filename,
+              async (fullNewName) => {
+                const { res, data } = await historyFilePost(rf.file_id, "rename", { name: fullNewName });
+                if (!res.ok) throw new Error(data.error || "Could not rename file.");
+                showResultsNotice(`Renamed to "${data.output_filename}".`);
+                fetchHistory();
+              },
+              () => {
+                form.remove();
+                fTitleLine.classList.remove("hidden");
+              }
+            );
+            fInfo.insertBefore(form, sub);
+          });
+
+          const lockBtn = document.createElement("button");
+          lockBtn.type = "button";
+          lockBtn.className = "lock-btn";
+          lockBtn.textContent = rf.is_locked ? "Unlock" : "Set password";
+          lockBtn.addEventListener("click", () => {
+            openFileLockDialog({
+              mode: rf.is_locked ? "unlock" : "lock",
+              filename: rf.output_filename,
+              onSubmit: async (pw) => {
+                const action = rf.is_locked ? "unlock" : "lock";
+                const { res, data } = await historyFilePost(rf.file_id, action, { password: pw });
+                if (!res.ok) throw new Error(data.error || `Could not ${action} file.`);
+                showResultsNotice(
+                  action === "lock"
+                    ? `Password-locked "${data.output_filename}".`
+                    : `Unlocked "${data.output_filename}".`
+                );
+                fetchHistory();
+              },
+            });
+          });
 
           const shareBtn = document.createElement("button");
           shareBtn.type = "button";
@@ -640,6 +1031,8 @@
             if (window.LFCVault) window.LFCVault.openSaveDialog(rf.file_id, rf.output_filename);
           });
 
+          fActs.appendChild(renameBtn);
+          fActs.appendChild(lockBtn);
           fActs.appendChild(saveVaultBtn);
           fActs.appendChild(shareBtn);
           fActs.appendChild(dlBtn);
@@ -801,6 +1194,8 @@
   }
 
   async function wipeAllNow() {
+    currentResultData = null;
+    clearResultsNotice();
     if (currentUser) {
       filesQueue = [];
       vaultFilesQueue = [];
@@ -2265,7 +2660,9 @@
     }
   });
 
-  function renderResults(data) {
+  function renderResults(data, opts = {}) {
+    currentResultData = data;
+    if (!opts.preserveNotice) clearResultsNotice();
     resultsList.innerHTML = "";
     const items = data.items || [];
 
@@ -2284,6 +2681,12 @@
       const title = document.createElement("div");
       title.className = "result-name";
       title.textContent = item.output_name;
+      if (item.is_locked) {
+        const lockBadge = document.createElement("span");
+        lockBadge.className = "locked-badge";
+        lockBadge.textContent = "Locked";
+        title.appendChild(lockBadge);
+      }
 
       const sub = document.createElement("div");
       sub.className = "result-sub";
@@ -2305,6 +2708,87 @@
 
       const acts = document.createElement("div");
       acts.className = "history-file-actions";
+
+      const renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.className = "ghost-dark-btn";
+      renameBtn.textContent = "Rename";
+      renameBtn.addEventListener("click", () => {
+        if (info.querySelector(".rename-inline-form")) return;
+        title.classList.add("hidden");
+        const form = buildInlineRenameForm(
+          item.output_name,
+          async (fullNewName) => {
+            const { res, data: rData } = await sessionFilePost("/api/session/files/rename", {
+              job_id: data.job_id,
+              download_url: item.download_url,
+              name: fullNewName,
+            });
+            if (!res.ok) throw new Error(rData.error || "Could not rename file.");
+            let finalName = rData.output_name;
+            if (currentUser && item.retained_file_id) {
+              const histRes = await historyFilePost(item.retained_file_id, "rename", { name: finalName });
+              if (histRes.res.ok) finalName = histRes.data.output_filename || finalName;
+              else if (histRes.res.status !== 404 && histRes.res.status !== 410) {
+                throw new Error(histRes.data.error || "Renamed session file, but could not update history copy.");
+              }
+            }
+            item.output_name = finalName;
+            showResultsNotice(`Renamed to "${finalName}".`);
+            renderResults(currentResultData, { preserveNotice: true });
+          },
+          () => {
+            form.remove();
+            title.classList.remove("hidden");
+          }
+        );
+        info.insertBefore(form, sub);
+      });
+      acts.appendChild(renameBtn);
+
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = "lock-btn";
+      lockBtn.textContent = item.is_locked ? "Unlock" : "Set password";
+      lockBtn.addEventListener("click", () => {
+        openFileLockDialog({
+          mode: item.is_locked ? "unlock" : "lock",
+          filename: item.output_name,
+          onSubmit: async (pw) => {
+            const isUnlock = Boolean(item.is_locked);
+            const endpoint = isUnlock ? "/api/session/files/unlock" : "/api/session/files/lock";
+            const { res, data: lData } = await sessionFilePost(endpoint, {
+              job_id: data.job_id,
+              download_url: item.download_url,
+              password: pw,
+            });
+            if (!res.ok) throw new Error(lData.error || (isUnlock ? "Could not unlock file." : "Could not lock file."));
+            if (currentUser && item.retained_file_id) {
+              const histRes = await historyFilePost(item.retained_file_id, isUnlock ? "unlock" : "lock", { password: pw });
+              if (!histRes.res.ok && histRes.res.status !== 404 && histRes.res.status !== 410) {
+                throw new Error(histRes.data.error || "Updated session file, but could not update history copy.");
+              }
+            }
+            item.output_name = lData.output_name;
+            item.output_bytes = lData.output_bytes;
+            item.is_locked = Boolean(lData.is_locked);
+            const cleanNote = String(item.note || "").replace(/\s*·?\s*Password-locked(?:\s*\([^)]*\))?/i, "").trim().replace(/[·\s]+$/, "");
+            if (item.is_locked) {
+              const tag = lData.lock_format === "pdf_aes256" ? "Password-locked (AES-256 PDF)" : "Password-locked (AES-256-GCM)";
+              item.note = cleanNote ? `${cleanNote} · ${tag}` : tag;
+            } else {
+              item.note = cleanNote || "Unlocked";
+            }
+            showResultsNotice(
+              item.is_locked
+                ? `Password-locked "${item.output_name}".`
+                : `Unlocked "${item.output_name}".`
+            );
+            renderResults(currentResultData, { preserveNotice: true });
+          },
+        });
+      });
+      acts.appendChild(lockBtn);
 
       if (currentUser && item.retained_file_id) {
         const saveBtn = document.createElement("button");
@@ -2382,7 +2866,7 @@
       retentionBanner.textContent = msg;
       retentionBanner.classList.remove("hidden");
       wipeNowBtn.textContent = "Clear results";
-      fetchHistory();
+      if (!opts.preserveNotice) fetchHistory();
     } else {
       retentionBanner.classList.add("hidden");
       if (mdMetricsBox) mdMetricsBox.classList.add("hidden");
@@ -2417,7 +2901,9 @@
     }
 
     resultsCard.classList.remove("hidden");
-    resultsCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (!opts.preserveNotice) {
+      resultsCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
   }
 
   bindPwToggle(loginPwToggle, loginPasswordInput);

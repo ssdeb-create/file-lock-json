@@ -58,6 +58,8 @@
   const vpResortBtn = document.getElementById("vpResortBtn");
   const vpSendToolsBlock = document.getElementById("vpSendToolsBlock");
   const vpProtectPdfBlock = document.getElementById("vpProtectPdfBlock");
+  const vpLockTitle = document.getElementById("vpLockTitle");
+  const vpLockHint = document.getElementById("vpLockHint");
   const vpPdfPwInput = document.getElementById("vpPdfPwInput");
   const vpProtectPdfBtn = document.getElementById("vpProtectPdfBtn");
   const vpQrModeSelect = document.getElementById("vpQrModeSelect");
@@ -764,8 +766,27 @@
     vpMoveSelect.value = file.folder_id || "__UNFILED__";
 
     const isPdf = (file.mime_type || "").toLowerCase() === "application/pdf" || /\.pdf$/i.test(file.name);
-    if (vpSendToolsBlock) vpSendToolsBlock.classList.toggle("hidden", Boolean(file.trashed));
-    vpProtectPdfBlock.classList.toggle("hidden", !isPdf || file.trashed);
+    const isLocked = Boolean(file.is_locked || /\.locked$/i.test(file.name));
+    if (vpSendToolsBlock) vpSendToolsBlock.classList.toggle("hidden", Boolean(file.trashed) || isLocked);
+    vpProtectPdfBlock.classList.toggle("hidden", Boolean(file.trashed));
+    if (vpLockTitle && vpLockHint && vpPdfPwInput && vpProtectPdfBtn) {
+      if (isLocked) {
+        vpLockTitle.textContent = "Unlock file";
+        vpLockHint.textContent = "Enter the password to save an unlocked copy in this folder.";
+        vpPdfPwInput.placeholder = "Password to unlock";
+        vpProtectPdfBtn.textContent = "Unlock & Save";
+      } else if (isPdf) {
+        vpLockTitle.textContent = "Set password (AES-256 PDF)";
+        vpLockHint.textContent = "Saves a locked PDF copy that opens in any PDF reader.";
+        vpPdfPwInput.placeholder = "Password (4+ chars)";
+        vpProtectPdfBtn.textContent = "Lock & Save";
+      } else {
+        vpLockTitle.textContent = "Set password (AES-256-GCM)";
+        vpLockHint.textContent = "Saves a .locked copy. Unlock anytime via Unlock file.";
+        vpPdfPwInput.placeholder = "Password (4+ chars)";
+        vpProtectPdfBtn.textContent = "Lock & Save";
+      }
+    }
     vpRestoreDupBtn.classList.toggle("hidden", !file.duplicate_of);
     vpTrashBtn.textContent = file.trashed ? "Restore from Trash" : "Move to Trash";
     vpDeleteForeverBtn.classList.toggle("hidden", !file.trashed);
@@ -773,6 +794,14 @@
     renderPreviewSummary(file);
 
     vpCanvas.replaceChildren();
+    if (/\.locked$/i.test(file.name)) {
+      const ph = document.createElement("div");
+      ph.className = "vp-placeholder";
+      ph.textContent = "This file is password-locked (AES-256-GCM). Enter its password in the Unlock panel to save an unlocked copy.";
+      vpCanvas.appendChild(ph);
+      vpDialog.showModal();
+      return;
+    }
     const loadingEl = document.createElement("div");
     loadingEl.className = "vp-placeholder";
     loadingEl.textContent = "Decrypting preview…";
@@ -1339,21 +1368,28 @@
   if (vpProtectPdfBtn) {
     vpProtectPdfBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
+      const isLocked = Boolean(activePreviewFile.is_locked || /\.locked$/i.test(activePreviewFile.name));
       const pw = vpPdfPwInput.value;
-      if (pw.length < 4) {
-        showMsg(vpErrorBox, "Enter a PDF password of at least 4 characters.");
+      if (isLocked ? !pw : pw.length < 4) {
+        showMsg(vpErrorBox, isLocked ? "Enter the password to unlock this file." : "Enter a password of at least 4 characters.");
         return;
       }
       vpProtectPdfBtn.disabled = true;
       try {
-        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/protect-pdf`, {
+        const endpoint = isLocked ? "unlock" : "lock";
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/${endpoint}`, {
           method: "POST",
           body: JSON.stringify({ password: pw, save_to_vault: true }),
         });
-        if (!res.ok) showMsg(vpErrorBox, data.error || "Could not lock PDF.");
+        if (!res.ok) showMsg(vpErrorBox, data.error || (isLocked ? "Could not unlock file." : "Could not lock file."));
         else {
           vpPdfPwInput.value = "";
-          showMsg(vpNoticeBox, `Saved locked copy "${data.filename}" to your Vault.`);
+          showMsg(
+            vpNoticeBox,
+            isLocked
+              ? `Saved unlocked copy "${data.filename}" to your Vault.`
+              : `Saved password-locked copy "${data.filename}" to your Vault.`
+          );
           refresh();
         }
       } finally {

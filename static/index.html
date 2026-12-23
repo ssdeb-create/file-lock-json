@@ -7,7 +7,7 @@
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
   <title>File Studio — Convert, Optimize &amp; Organize Documents</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261221-vault4" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261224-lock1" />
 </head>
 <body>
   <header class="topbar">
@@ -36,6 +36,7 @@
         <button id="jumpHistoryBtn" class="ghost-btn hidden" type="button">Activity</button>
         <button id="openChangePwBtn" class="ghost-btn hidden" type="button">Password</button>
         <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign out</button>
+        <button id="openUnlockBtn" class="ghost-btn" type="button">Unlock file</button>
         <button id="infoBtn" class="ghost-btn" type="button">Privacy</button>
       </div>
     </div>
@@ -947,6 +948,7 @@
             </div>
           </div>
           <div id="retentionBanner" class="retention-banner hidden"></div>
+          <div id="resultsNoticeBox" class="alert-success hidden" role="status"></div>
           <div id="mdMetricsBox" class="md-metrics-box hidden">
             <div class="md-metrics-head">
               <strong>Token savings summary</strong>
@@ -1285,7 +1287,8 @@
           </div>
 
           <div id="vpProtectPdfBlock" class="vp-block hidden">
-            <strong>Protect PDF (AES-256 lock)</strong>
+            <strong id="vpLockTitle">Set password</strong>
+            <p id="vpLockHint" class="helper-note mt-4">Protects with AES-256 encryption.</p>
             <div class="inline-action-row mt-8">
               <input id="vpPdfPwInput" class="text-input" type="password" placeholder="Password (4+ chars)" />
               <button id="vpProtectPdfBtn" type="button" class="primary-btn compact-btn">Lock &amp; Save</button>
@@ -1373,8 +1376,63 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261222-android1"></script>
+  <dialog id="fileLockDialog" class="info-dialog">
+    <div class="dialog-head">
+      <h3 id="flDialogTitle">Set password</h3>
+      <button id="flCloseBtn" class="text-btn" type="button">Close</button>
+    </div>
+    <div class="dialog-body">
+      <div class="share-file-banner">
+        <strong id="flFileName">file.pdf</strong>
+        <span id="flDesc" class="subtitle-dark">Encrypts your file with a password.</span>
+      </div>
+      <div id="flNoticeBox" class="alert-success hidden" role="status"></div>
+      <div id="flErrorBox" class="alert-error hidden" role="alert"></div>
+      <form id="fileLockForm" class="auth-form mt-12" novalidate>
+        <div class="opt-field">
+          <label for="flPasswordInput">Password</label>
+          <div class="pw-input-wrap">
+            <input id="flPasswordInput" class="text-input" type="password" autocomplete="new-password" placeholder="4+ characters" required />
+            <button id="flPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <div id="flConfirmWrap" class="opt-field">
+          <label for="flConfirmInput">Confirm password</label>
+          <input id="flConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
+        </div>
+        <button id="flSubmitBtn" type="submit" class="primary-btn">Set password &amp; Lock</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="unlockFileDialog" class="info-dialog">
+    <div class="dialog-head">
+      <h3>Unlock a locked file</h3>
+      <button id="ufCloseBtn" class="text-btn" type="button">Close</button>
+    </div>
+    <div class="dialog-body">
+      <p class="helper-note mt-0">Pick any <strong>.locked</strong> file or password-protected <strong>PDF</strong> from your device, enter the password, and download the unlocked original.</p>
+      <div id="ufNoticeBox" class="alert-success hidden" role="status"></div>
+      <div id="ufErrorBox" class="alert-error hidden" role="alert"></div>
+      <form id="unlockFileForm" class="auth-form mt-12" novalidate>
+        <div class="opt-field">
+          <label for="ufFileInput">Locked file</label>
+          <input id="ufFileInput" class="text-input" type="file" accept=".locked,.pdf,application/pdf,application/octet-stream" required />
+        </div>
+        <div class="opt-field">
+          <label for="ufPasswordInput">Password</label>
+          <div class="pw-input-wrap">
+            <input id="ufPasswordInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter file password" required />
+            <button id="ufPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <button id="ufSubmitBtn" type="submit" class="primary-btn">Unlock &amp; Download</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=20261224-lock1"></script>
   <script src="/static/scanner.js?v=20261222-android1"></script>
-  <script src="/static/vault.js?v=20261222-android1"></script>
+  <script src="/static/vault.js?v=20261224-lock1"></script>
 </body>
 </html>

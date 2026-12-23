@@ -23,6 +23,7 @@ COPY --chown=appuser:appgrp auth_service.py /app/auth_service.py
 COPY --chown=appuser:appgrp vault_storage.py /app/vault_storage.py
 COPY --chown=appuser:appgrp ai_sorter.py /app/ai_sorter.py
 COPY --chown=appuser:appgrp vault_service.py /app/vault_service.py
+COPY --chown=appuser:appgrp file_lock.py /app/file_lock.py
 COPY --chown=appuser:appgrp scanner_bridge.py /app/scanner_bridge.py
 COPY --chown=appuser:appgrp Start-ScannerBridge.bat /app/Start-ScannerBridge.bat
 COPY --chown=appuser:appgrp static /app/static

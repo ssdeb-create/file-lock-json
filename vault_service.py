@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import ai_sorter
 from db import Database
+from file_lock import FileLockError, lock_file_bytes, safe_rename_preserving_ext, unlock_file_bytes
 from vault_storage import VaultStorageAdapter
 
 DUPLICATES_FOLDER = "Duplicates"
@@ -165,6 +166,7 @@ class VaultService:
             "content_hash": row.get("content_hash"),
             "duplicate_of": row.get("duplicate_of"),
             "source": row.get("source") or "upload",
+            "is_locked": str(row.get("name") or "").lower().endswith(".locked") or (row.get("source") == "protected"),
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
         }
@@ -729,6 +731,7 @@ class VaultService:
             "content_hash": content_hash,
             "duplicate_of": duplicate_of,
             "source": str(source or "upload")[:32],
+            "is_locked": clean_name.lower().endswith(".locked") or str(source or "") == "protected",
             "created_at": now,
             "updated_at": now,
         }
@@ -796,8 +799,12 @@ class VaultService:
         params: list[Any] = []
 
         if name is not None and str(name).strip():
+            try:
+                resolved = safe_rename_preserving_ext(row["name"], str(name))
+            except FileLockError as exc:
+                raise VaultError(exc.message, status_code=exc.status_code, code=exc.code) from exc
             sets.append("name = ?")
-            params.append(_safe_filename(str(name)))
+            params.append(resolved)
 
         if restore_duplicate:
             sets.append("duplicate_of = NULL")
@@ -1311,6 +1318,90 @@ class VaultService:
             )
             return {"saved": True, "filename": locked_name, "bytes_len": len(out_bytes), "vault_result": ingested}
         return {"saved": False, "filename": locked_name, "pdf_bytes": out_bytes}
+
+    def lock_file(
+        self,
+        user_id: str,
+        file_id: str,
+        password: str,
+        *,
+        save_to_vault: bool = True,
+    ) -> dict[str, Any]:
+        meta, pt = self.read_file_bytes(user_id, file_id)
+        try:
+            locked_name, locked_mime, locked_bytes, lock_format = lock_file_bytes(
+                meta["name"], pt, password, mime_type=meta.get("mime_type") or ""
+            )
+        except FileLockError as exc:
+            raise VaultError(exc.message, status_code=exc.status_code, code=exc.code) from exc
+
+        if len(locked_bytes) > MAX_VAULT_FILE_BYTES:
+            raise VaultError("Locked file exceeds the 50 MB Vault per-file limit.", status_code=413)
+        if save_to_vault:
+            ingested = self.ingest_file(
+                user_id,
+                locked_name,
+                locked_bytes,
+                mime_type=locked_mime,
+                source="protected",
+                target_folder_id=meta.get("folder_id"),
+                auto_sort=False,
+                check_duplicates=False,
+            )
+            return {
+                "saved": True,
+                "filename": locked_name,
+                "bytes_len": len(locked_bytes),
+                "lock_format": lock_format,
+                "vault_result": ingested,
+            }
+        return {
+            "saved": False,
+            "filename": locked_name,
+            "mime_type": locked_mime,
+            "lock_format": lock_format,
+            "file_bytes": locked_bytes,
+        }
+
+    def unlock_file(
+        self,
+        user_id: str,
+        file_id: str,
+        password: str,
+        *,
+        save_to_vault: bool = True,
+    ) -> dict[str, Any]:
+        meta, pt = self.read_file_bytes(user_id, file_id)
+        try:
+            unlocked_name, unlocked_mime, unlocked_bytes = unlock_file_bytes(meta["name"], pt, password)
+        except FileLockError as exc:
+            raise VaultError(exc.message, status_code=exc.status_code, code=exc.code) from exc
+
+        if len(unlocked_bytes) > MAX_VAULT_FILE_BYTES:
+            raise VaultError("Unlocked file exceeds the 50 MB Vault per-file limit.", status_code=413)
+        if save_to_vault:
+            ingested = self.ingest_file(
+                user_id,
+                unlocked_name,
+                unlocked_bytes,
+                mime_type=unlocked_mime,
+                source="unlocked",
+                target_folder_id=meta.get("folder_id"),
+                auto_sort=False,
+                check_duplicates=False,
+            )
+            return {
+                "saved": True,
+                "filename": unlocked_name,
+                "bytes_len": len(unlocked_bytes),
+                "vault_result": ingested,
+            }
+        return {
+            "saved": False,
+            "filename": unlocked_name,
+            "mime_type": unlocked_mime,
+            "file_bytes": unlocked_bytes,
+        }
 
     def create_share_link(
         self,

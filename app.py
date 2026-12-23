@@ -50,6 +50,13 @@ from auth_service import (
     normalize_email,
 )
 from db import Database, load_local_env_files
+from file_lock import (
+    FileLockError,
+    lock_file_bytes,
+    safe_rename_preserving_ext,
+    sanitize_filename as _fl_sanitize_filename,
+    unlock_file_bytes,
+)
 from mailer import EmailConfigError, EmailDeliveryError, EmailService
 import ai_sorter
 import scanner_bridge
@@ -150,13 +157,7 @@ PIC_NS = "http://schemas.openxmlformats.org/drawingml/2006/picture"
 
 
 def sanitize_filename(name: str) -> str:
-    base = Path(name or "file").name
-    cleaned = re.sub(r"[^A-Za-z0-9._ -]", "_", base).strip(" .")
-    if not cleaned:
-        return "file"
-    p = Path(cleaned)
-    stem = p.stem.strip(" .") or "file"
-    return f"{stem}{p.suffix.lower()}"
+    return _fl_sanitize_filename(name)
 
 
 def secure_delete_file(path: Path) -> None:
@@ -2743,8 +2744,15 @@ def _vault_job_outputs(sess: dict[str, Any], job_id: str, out_dir: Path, result:
         if dl:
             expected_names.add(Path(dl).name)
     bundle = result.get("bundle_url")
-    if bundle:
-        expected_names.add(Path(bundle).name)
+    bundle_key = Path(bundle).name if bundle else None
+    if bundle_key:
+        expected_names.add(bundle_key)
+
+    display_by_key: dict[str, str] = {}
+    for item in result.get("items", []):
+        dl = item.get("download_url", "")
+        if dl:
+            display_by_key[Path(dl).name] = str(item.get("output_name") or Path(dl).name)
 
     vault_files: dict[str, dict[str, Any]] = {}
     for fname in expected_names:
@@ -2755,12 +2763,32 @@ def _vault_job_outputs(sess: dict[str, Any], job_id: str, out_dir: Path, result:
         nonce = os.urandom(12)
         aad = f"{sid}:{job_id}:{fname}".encode("utf-8")
         ct = aesgcm.encrypt(nonce, pt, aad)
+        is_bundle = bool(bundle_key and fname == bundle_key)
+        dname = display_by_key.get(fname, fname)
         if len(ct) <= MAX_RAM_VAULT_BYTES:
-            vault_files[fname] = {"nonce": nonce, "ct": ct, "enc_path": None, "size": len(pt)}
+            vault_files[fname] = {
+                "nonce": nonce,
+                "ct": ct,
+                "enc_path": None,
+                "size": len(pt),
+                "display_name": dname,
+                "is_bundle": is_bundle,
+                "is_locked": False,
+                "lock_format": None,
+            }
         else:
             enc_path = JOBS_DIR / f"enc_{secrets.token_hex(16)}.enc"
             enc_path.write_bytes(ct)
-            vault_files[fname] = {"nonce": nonce, "ct": None, "enc_path": enc_path, "size": len(pt)}
+            vault_files[fname] = {
+                "nonce": nonce,
+                "ct": None,
+                "enc_path": enc_path,
+                "size": len(pt),
+                "display_name": dname,
+                "is_bundle": is_bundle,
+                "is_locked": False,
+                "lock_format": None,
+            }
 
     with _SESSIONS_LOCK:
         if sess.get("wiped"):
@@ -2769,7 +2797,7 @@ def _vault_job_outputs(sess: dict[str, Any], job_id: str, out_dir: Path, result:
                     secure_delete_file(Path(finfo["enc_path"]))
             raise PermissionError("Session wiped while processing.")
         _wipe_session_jobs_unlocked(sess)
-        sess["jobs"][job_id] = {"files": vault_files}
+        sess["jobs"][job_id] = {"files": vault_files, "bundle_key": bundle_key}
 
 
 async def api_create_session(request):
@@ -3341,6 +3369,54 @@ async def api_history_delete_task(request):
     if not deleted:
         return JSONResponse({"error": "Task history entry not found."}, status_code=404)
     return JSONResponse({"deleted": True})
+
+
+async def api_history_rename_file(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        new_name = str(body.get("name", ""))
+        res = await run_in_threadpool(AUTH_SERVICE.rename_retained_file, user["id"], file_id, new_name)
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not rename file: {exc}"}, status_code=400)
+
+
+async def api_history_lock_file(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        password = str(body.get("password", ""))
+        res = await run_in_threadpool(AUTH_SERVICE.lock_retained_file, user["id"], file_id, password)
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not lock file: {exc}"}, status_code=400)
+
+
+async def api_history_unlock_file(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        password = str(body.get("password", ""))
+        res = await run_in_threadpool(AUTH_SERVICE.unlock_retained_file, user["id"], file_id, password)
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not unlock file: {exc}"}, status_code=400)
 
 
 async def api_share_create_link(request):
@@ -4925,6 +5001,64 @@ async def api_vault_protect_pdf(request):
         return JSONResponse({"error": f"Could not lock PDF: {exc}"}, status_code=400)
 
 
+async def api_vault_lock_file(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        password = str(body.get("password", ""))
+        save_to_vault = bool(body.get("save_to_vault", True))
+        res = await run_in_threadpool(
+            lambda: VAULT_SERVICE.lock_file(user["id"], file_id, password, save_to_vault=save_to_vault)
+        )
+        if save_to_vault:
+            return JSONResponse(res)
+        return Response(
+            content=res["file_bytes"],
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{sanitize_filename(res["filename"])}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not lock file: {exc}"}, status_code=400)
+
+
+async def api_vault_unlock_file(request):
+    user = await run_in_threadpool(_vault_require_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    file_id = request.path_params["file_id"]
+    try:
+        body = await request.json()
+        password = str(body.get("password", ""))
+        save_to_vault = bool(body.get("save_to_vault", True))
+        res = await run_in_threadpool(
+            lambda: VAULT_SERVICE.unlock_file(user["id"], file_id, password, save_to_vault=save_to_vault)
+        )
+        if save_to_vault:
+            return JSONResponse(res)
+        return Response(
+            content=res["file_bytes"],
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{sanitize_filename(res["filename"])}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except VaultError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not unlock file: {exc}"}, status_code=400)
+
+
 async def api_vault_qr_export(request):
     user = await run_in_threadpool(_vault_require_user, request)
     if not user:
@@ -5110,6 +5244,260 @@ async def api_vault_classify_local(request):
         return JSONResponse({"error": f"Classification failed: {exc}"}, status_code=400)
 
 
+def _read_and_decrypt_session_file(sess: dict[str, Any], job_id: str, storage_key: str) -> tuple[str, bytes, bool]:
+    with _SESSIONS_LOCK:
+        job_entry = sess.get("jobs", {}).get(job_id)
+        finfo = job_entry.get("files", {}).get(storage_key) if job_entry else None
+        if finfo is None:
+            raise FileNotFoundError("File not found, expired, or wiped.")
+        nonce = finfo["nonce"]
+        ct = finfo.get("ct")
+        enc_path = finfo.get("enc_path")
+        aes_key = bytes(sess["aes_key"])
+        sid = sess["session_id"]
+        display_name = str(finfo.get("display_name") or storage_key)
+        is_bundle = bool(finfo.get("is_bundle"))
+
+    if ct is None and enc_path is not None:
+        ep = Path(enc_path)
+        if not ep.is_file():
+            raise FileNotFoundError("File not found or wiped.")
+        ct = ep.read_bytes()
+    if ct is None:
+        raise FileNotFoundError("File not found or wiped.")
+
+    aad = f"{sid}:{job_id}:{storage_key}".encode("utf-8")
+    pt = AESGCM(aes_key).decrypt(nonce, ct, aad)
+    return display_name, pt, is_bundle
+
+
+def _replace_session_file_bytes(
+    sess: dict[str, Any],
+    job_id: str,
+    storage_key: str,
+    new_bytes: bytes,
+    new_display_name: str,
+    *,
+    is_locked: bool,
+    lock_format: str | None,
+) -> None:
+    sid = sess["session_id"]
+    with _SESSIONS_LOCK:
+        if sess.get("wiped"):
+            raise PermissionError("Session wiped.")
+        aes_key = bytes(sess["aes_key"])
+    nonce = os.urandom(12)
+    aad = f"{sid}:{job_id}:{storage_key}".encode("utf-8")
+    ct = AESGCM(aes_key).encrypt(nonce, new_bytes, aad)
+    new_enc_path: Path | None = None
+    mem_ct: bytes | None = ct
+    if len(ct) > MAX_RAM_VAULT_BYTES:
+        new_enc_path = JOBS_DIR / f"enc_{secrets.token_hex(16)}.enc"
+        new_enc_path.write_bytes(ct)
+        mem_ct = None
+
+    old_enc_path: Path | None = None
+    with _SESSIONS_LOCK:
+        job_entry = sess.get("jobs", {}).get(job_id)
+        finfo = job_entry.get("files", {}).get(storage_key) if job_entry else None
+        if finfo is None or sess.get("wiped"):
+            if new_enc_path is not None:
+                secure_delete_file(new_enc_path)
+            raise FileNotFoundError("File not found, expired, or wiped.")
+        if finfo.get("enc_path") is not None:
+            old_enc_path = Path(finfo["enc_path"])
+        finfo["nonce"] = nonce
+        finfo["ct"] = mem_ct
+        finfo["enc_path"] = new_enc_path
+        finfo["size"] = len(new_bytes)
+        finfo["display_name"] = new_display_name
+        finfo["is_locked"] = is_locked
+        finfo["lock_format"] = lock_format
+        sess["last_seen"] = time.time()
+
+    if old_enc_path is not None:
+        secure_delete_file(old_enc_path)
+
+
+async def api_session_files_rename(request):
+    try:
+        sess = _authenticate_session(request)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    try:
+        body = await request.json()
+        job_id = str(body.get("job_id", "")).strip()
+        storage_key = Path(str(body.get("download_url", ""))).name
+        new_name = str(body.get("name", ""))
+        if not job_id or not storage_key:
+            return JSONResponse({"error": "Missing file reference."}, status_code=400)
+        with _SESSIONS_LOCK:
+            job_entry = sess.get("jobs", {}).get(job_id)
+            finfo = job_entry.get("files", {}).get(storage_key) if job_entry else None
+            if finfo is None or finfo.get("is_bundle"):
+                return JSONResponse({"error": "File not found, expired, or wiped."}, status_code=404)
+            current_name = str(finfo.get("display_name") or storage_key)
+            resolved = safe_rename_preserving_ext(current_name, new_name)
+            finfo["display_name"] = resolved
+            sess["last_seen"] = time.time()
+        return JSONResponse({
+            "job_id": job_id,
+            "download_url": f"/api/download/{job_id}/{storage_key}",
+            "output_name": resolved,
+            "old_name": current_name,
+        })
+    except FileLockError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not rename file: {exc}"}, status_code=400)
+
+
+async def api_session_files_lock(request):
+    try:
+        sess = _authenticate_session(request)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "process", 40, 60.0):
+        return JSONResponse({"error": "Rate limit exceeded. Please wait a moment."}, status_code=429)
+    try:
+        body = await request.json()
+        job_id = str(body.get("job_id", "")).strip()
+        storage_key = Path(str(body.get("download_url", ""))).name
+        password = str(body.get("password", ""))
+        if not job_id or not storage_key:
+            return JSONResponse({"error": "Missing file reference."}, status_code=400)
+
+        def _do_lock():
+            cur_name, pt, is_bundle = _read_and_decrypt_session_file(sess, job_id, storage_key)
+            if is_bundle:
+                raise FileLockError("Lock individual files instead of the batch zip.", status_code=400)
+            locked_name, _mime, locked_bytes, lock_fmt = lock_file_bytes(cur_name, pt, password)
+            _replace_session_file_bytes(
+                sess,
+                job_id,
+                storage_key,
+                locked_bytes,
+                locked_name,
+                is_locked=True,
+                lock_format=lock_fmt,
+            )
+            return {
+                "job_id": job_id,
+                "download_url": f"/api/download/{job_id}/{storage_key}",
+                "output_name": locked_name,
+                "output_bytes": len(locked_bytes),
+                "is_locked": True,
+                "lock_format": lock_fmt,
+            }
+
+        res = await run_in_threadpool(_do_lock)
+        return JSONResponse(res)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except FileLockError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not lock file: {exc}"}, status_code=400)
+
+
+async def api_session_files_unlock(request):
+    try:
+        sess = _authenticate_session(request)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "process", 40, 60.0):
+        return JSONResponse({"error": "Rate limit exceeded. Please wait a moment."}, status_code=429)
+    try:
+        body = await request.json()
+        job_id = str(body.get("job_id", "")).strip()
+        storage_key = Path(str(body.get("download_url", ""))).name
+        password = str(body.get("password", ""))
+        if not job_id or not storage_key:
+            return JSONResponse({"error": "Missing file reference."}, status_code=400)
+
+        def _do_unlock():
+            cur_name, pt, is_bundle = _read_and_decrypt_session_file(sess, job_id, storage_key)
+            if is_bundle:
+                raise FileLockError("Unlock individual files instead of the batch zip.", status_code=400)
+            unlocked_name, _mime, unlocked_bytes = unlock_file_bytes(cur_name, pt, password)
+            _replace_session_file_bytes(
+                sess,
+                job_id,
+                storage_key,
+                unlocked_bytes,
+                unlocked_name,
+                is_locked=False,
+                lock_format=None,
+            )
+            return {
+                "job_id": job_id,
+                "download_url": f"/api/download/{job_id}/{storage_key}",
+                "output_name": unlocked_name,
+                "output_bytes": len(unlocked_bytes),
+                "is_locked": False,
+                "lock_format": None,
+            }
+
+        res = await run_in_threadpool(_do_unlock)
+        return JSONResponse(res)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except FileLockError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not unlock file: {exc}"}, status_code=400)
+
+
+async def api_session_unlock_upload(request):
+    try:
+        _authenticate_session(request)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "process", 40, 60.0):
+        return JSONResponse({"error": "Rate limit exceeded. Please wait a moment."}, status_code=429)
+    form = await request.form()
+    uf = form.get("file")
+    password = str(form.get("password", ""))
+    if uf is None or not hasattr(uf, "read"):
+        return JSONResponse({"error": "Select a locked file (.locked or password-protected PDF)."}, status_code=400)
+    try:
+        raw_bytes = await uf.read()
+        if len(raw_bytes) > MAX_UPLOAD_FILE_BYTES:
+            return JSONResponse({"error": "File exceeds 100 MB safety limit."}, status_code=413)
+        orig_name = uf.filename or "file"
+        unlocked_name, _mime, unlocked_bytes = await run_in_threadpool(
+            unlock_file_bytes, orig_name, raw_bytes, password
+        )
+        safe_dl = sanitize_filename(unlocked_name)
+        return Response(
+            content=unlocked_bytes,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_dl}"',
+                "X-Unlocked-Filename": safe_dl,
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    except FileLockError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not unlock file: {exc}"}, status_code=400)
+    finally:
+        try:
+            await uf.close()
+        except Exception:
+            pass
+
+
 async def api_download(request):
     try:
         sess = _authenticate_session(request)
@@ -5128,27 +5516,76 @@ async def api_download(request):
         finfo = job_entry.get("files", {}).get(fname) if job_entry else None
         if finfo is None:
             return JSONResponse({"error": "File not found, expired, or wiped."}, status_code=404)
+        is_bundle = bool(finfo.get("is_bundle"))
+        display_name = str(finfo.get("display_name") or fname)
         nonce = finfo["nonce"]
         ct = finfo.get("ct")
         enc_path = finfo.get("enc_path")
         aes_key = bytes(sess["aes_key"])
         sid = sess["session_id"]
+        sibling_entries: list[tuple[str, str, bytes, bytes | None, Path | None]] = []
+        if is_bundle:
+            for sk, sf in job_entry.get("files", {}).items():
+                if sf.get("is_bundle"):
+                    continue
+                sibling_entries.append((
+                    sk,
+                    str(sf.get("display_name") or sk),
+                    sf["nonce"],
+                    sf.get("ct"),
+                    Path(sf["enc_path"]) if sf.get("enc_path") is not None else None,
+                ))
 
-    if ct is None and enc_path is not None:
-        ep = Path(enc_path)
-        if not ep.is_file():
+    if is_bundle and sibling_entries:
+        def _build_dynamic_bundle() -> bytes:
+            aesgcm = AESGCM(aes_key)
+            buf = io.BytesIO()
+            seen: set[str] = set()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for sk, sname, snonce, sct, sep in sibling_entries:
+                    if sct is None and sep is not None and sep.is_file():
+                        sct = sep.read_bytes()
+                    if sct is None:
+                        continue
+                    saad = f"{sid}:{job_id}:{sk}".encode("utf-8")
+                    spt = aesgcm.decrypt(snonce, sct, saad)
+                    cand = sanitize_filename(sname)
+                    idx = 2
+                    stem, ext = cand.rsplit(".", 1) if "." in cand else (cand, "")
+                    if cand.lower().endswith(".locked"):
+                        from file_lock import split_filename_parts
+                        stem, ext_full = split_filename_parts(cand)
+                        while cand in seen:
+                            cand = f"{stem}_{idx}{ext_full}"
+                            idx += 1
+                    else:
+                        while cand in seen:
+                            cand = f"{stem}_{idx}.{ext}" if ext else f"{stem}_{idx}"
+                            idx += 1
+                    seen.add(cand)
+                    zf.writestr(cand, spt)
+            return buf.getvalue()
+
+        try:
+            pt = await run_in_threadpool(_build_dynamic_bundle)
+        except Exception:
+            return JSONResponse({"error": "Decryption verification failed."}, status_code=403)
+    else:
+        if ct is None and enc_path is not None:
+            ep = Path(enc_path)
+            if not ep.is_file():
+                return JSONResponse({"error": "File not found or wiped."}, status_code=404)
+            ct = ep.read_bytes()
+        if ct is None:
             return JSONResponse({"error": "File not found or wiped."}, status_code=404)
-        ct = ep.read_bytes()
-    if ct is None:
-        return JSONResponse({"error": "File not found or wiped."}, status_code=404)
 
-    try:
-        aad = f"{sid}:{job_id}:{fname}".encode("utf-8")
-        pt = AESGCM(aes_key).decrypt(nonce, ct, aad)
-    except Exception:
-        return JSONResponse({"error": "Decryption verification failed."}, status_code=403)
+        try:
+            aad = f"{sid}:{job_id}:{fname}".encode("utf-8")
+            pt = AESGCM(aes_key).decrypt(nonce, ct, aad)
+        except Exception:
+            return JSONResponse({"error": "Decryption verification failed."}, status_code=403)
 
-    safe_dl = sanitize_filename(fname)
+    safe_dl = sanitize_filename(display_name)
     return Response(
         content=pt,
         media_type="application/octet-stream",
@@ -5181,6 +5618,9 @@ routes = [
     Route("/api/history/files/{file_id}", api_history_download_file, methods=["GET"]),
     Route("/api/history/tasks/{task_id}/bundle", api_history_download_bundle, methods=["GET"]),
     Route("/api/history/files/{file_id}", api_history_delete_file, methods=["DELETE"]),
+    Route("/api/history/files/{file_id}/rename", api_history_rename_file, methods=["POST"]),
+    Route("/api/history/files/{file_id}/lock", api_history_lock_file, methods=["POST"]),
+    Route("/api/history/files/{file_id}/unlock", api_history_unlock_file, methods=["POST"]),
     Route("/api/history/tasks/{task_id}", api_history_delete_task, methods=["DELETE"]),
     Route("/api/share/link", api_share_create_link, methods=["POST"]),
     Route("/api/share/link/{share_id}", api_share_revoke_link, methods=["DELETE"]),
@@ -5199,6 +5639,8 @@ routes = [
     Route("/api/vault/files/{file_id}/resort", api_vault_resort_file, methods=["POST"]),
     Route("/api/vault/files/{file_id}/summarize", api_vault_summarize_file, methods=["POST"]),
     Route("/api/vault/files/{file_id}/protect-pdf", api_vault_protect_pdf, methods=["POST"]),
+    Route("/api/vault/files/{file_id}/lock", api_vault_lock_file, methods=["POST"]),
+    Route("/api/vault/files/{file_id}/unlock", api_vault_unlock_file, methods=["POST"]),
     Route("/api/vault/files/{file_id}/qr", api_vault_qr_export, methods=["POST"]),
     Route("/api/vault/share/link", api_vault_share_create, methods=["POST"]),
     Route("/api/vault/share/link/{share_id}", api_vault_share_revoke, methods=["DELETE"]),
@@ -5210,6 +5652,10 @@ routes = [
     Route("/api/session", api_create_session, methods=["POST"]),
     Route("/api/session/ping", api_session_ping, methods=["POST"]),
     Route("/api/session/wipe", api_session_wipe, methods=["POST"]),
+    Route("/api/session/files/rename", api_session_files_rename, methods=["POST"]),
+    Route("/api/session/files/lock", api_session_files_lock, methods=["POST"]),
+    Route("/api/session/files/unlock", api_session_files_unlock, methods=["POST"]),
+    Route("/api/session/unlock-upload", api_session_unlock_upload, methods=["POST"]),
     WebSocketRoute("/api/ws/ticket", ws_ticket),
     Route("/api/convert", api_convert, methods=["POST"]),
     Route("/api/compress", api_compress, methods=["POST"]),
@@ -5274,6 +5720,7 @@ def _apply_cors_headers(response: Response, origin: str) -> None:
     response.headers["Access-Control-Allow-Headers"] = (
         "Content-Type, X-Requested-With, X-Session-Id, X-Session-Token, X-Upload-Auth"
     )
+    response.headers["Access-Control-Expose-Headers"] = "Content-Disposition, X-Unlocked-Filename"
     response.headers["Access-Control-Max-Age"] = "600"
     response.headers["Vary"] = "Origin"
     response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"

@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from db import Database
+from file_lock import FileLockError, lock_file_bytes, safe_rename_preserving_ext, unlock_file_bytes
 from mailer import EmailService
 
 HISTORY_RETENTION_SECONDS = 7 * 86400
@@ -862,6 +863,10 @@ class AuthRetentionService:
                 "original_bytes": int(r["original_bytes"]),
                 "output_bytes": int(r["output_bytes"]),
                 "note": r["note"],
+                "is_locked": bool(
+                    str(r["output_filename"] or "").lower().endswith(".locked")
+                    or "password-locked" in str(r.get("note") or "").lower()
+                ),
                 "created_at": float(r["created_at"]),
                 "expires_at": exp,
                 "seconds_remaining": max(0, int(exp - now)),
@@ -919,6 +924,175 @@ class AuthRetentionService:
         aad = f"rf:{user_id}:{row['task_id']}:{row['id']}:{row['output_filename']}".encode("utf-8")
         pt = AESGCM(self._file_key).decrypt(nonce, ct, aad)
         return row["output_filename"], pt
+
+    def _replace_task_output_filename(self, user_id: str, task_id: str, old_name: str, new_name: str) -> None:
+        if old_name == new_name:
+            return
+        task_row = self.db.fetchone(
+            "SELECT output_filenames_json FROM task_history WHERE id = ? AND user_id = ? LIMIT 1",
+            (task_id, user_id),
+        )
+        if not task_row:
+            return
+        try:
+            names = json.loads(task_row["output_filenames_json"] or "[]")
+            if not isinstance(names, list):
+                names = []
+        except Exception:
+            names = []
+        replaced = False
+        updated: list[str] = []
+        for nm in names:
+            if not replaced and nm == old_name:
+                updated.append(new_name)
+                replaced = True
+            else:
+                updated.append(nm)
+        if not replaced:
+            updated.append(new_name)
+        self.db.execute(
+            "UPDATE task_history SET output_filenames_json = ? WHERE id = ? AND user_id = ?",
+            (json.dumps(updated), task_id, user_id),
+        )
+
+    def _get_active_retained_row(self, user_id: str, file_id: str) -> dict[str, Any]:
+        self._require_ready()
+        now = time.time()
+        row = self.db.fetchone(
+            """
+            SELECT id, task_id, user_id, output_filename, original_filename, original_bytes,
+                   output_bytes, note, nonce, encrypted_blob, created_at, expires_at
+            FROM retained_files
+            WHERE id = ? AND user_id = ?
+            LIMIT 1
+            """,
+            (file_id, user_id),
+        )
+        if not row:
+            raise AuthError("Retained file not found.", status_code=404, code="not_found")
+        if float(row["expires_at"]) <= now:
+            self.db.execute("DELETE FROM share_links WHERE file_id = ?", (file_id,))
+            self.db.execute("DELETE FROM retained_files WHERE id = ?", (file_id,))
+            raise AuthError("This created file has expired after its retention window.", status_code=410, code="expired")
+        return row
+
+    def rename_retained_file(self, user_id: str, file_id: str, new_name: str) -> dict[str, Any]:
+        row = self._get_active_retained_row(user_id, file_id)
+        old_name = str(row["output_filename"])
+        try:
+            resolved_name = safe_rename_preserving_ext(old_name, new_name)
+        except FileLockError as exc:
+            raise AuthError(exc.message, status_code=exc.status_code, code=exc.code) from exc
+        if resolved_name == old_name:
+            return {
+                "file_id": file_id,
+                "task_id": row["task_id"],
+                "output_filename": old_name,
+                "old_filename": old_name,
+            }
+
+        aesgcm = AESGCM(self._file_key)
+        old_aad = f"rf:{user_id}:{row['task_id']}:{file_id}:{old_name}".encode("utf-8")
+        pt = aesgcm.decrypt(self.db.from_blob(row["nonce"]), self.db.from_blob(row["encrypted_blob"]), old_aad)
+        new_nonce = os.urandom(12)
+        new_aad = f"rf:{user_id}:{row['task_id']}:{file_id}:{resolved_name}".encode("utf-8")
+        new_ct = aesgcm.encrypt(new_nonce, pt, new_aad)
+        self.db.execute(
+            "UPDATE retained_files SET output_filename = ?, nonce = ?, encrypted_blob = ? WHERE id = ? AND user_id = ?",
+            (resolved_name, self.db.to_blob(new_nonce), self.db.to_blob(new_ct), file_id, user_id),
+        )
+        self._replace_task_output_filename(user_id, row["task_id"], old_name, resolved_name)
+        return {
+            "file_id": file_id,
+            "task_id": row["task_id"],
+            "output_filename": resolved_name,
+            "old_filename": old_name,
+        }
+
+    @staticmethod
+    def _update_lock_note(note: str, locked: bool, lock_format: str | None = None) -> str:
+        clean = re.sub(r"\s*·?\s*Password-locked(?:\s*\([^)]*\))?", "", str(note or ""), flags=re.IGNORECASE).strip(" ·")
+        if locked:
+            tag = "Password-locked (AES-256 PDF)" if lock_format == "pdf_aes256" else "Password-locked (AES-256-GCM)"
+            merged = f"{clean} · {tag}" if clean else tag
+            return merged[:255]
+        return clean[:255] or "Unlocked"
+
+    def lock_retained_file(self, user_id: str, file_id: str, password: str) -> dict[str, Any]:
+        row = self._get_active_retained_row(user_id, file_id)
+        old_name = str(row["output_filename"])
+        aesgcm = AESGCM(self._file_key)
+        old_aad = f"rf:{user_id}:{row['task_id']}:{file_id}:{old_name}".encode("utf-8")
+        pt = aesgcm.decrypt(self.db.from_blob(row["nonce"]), self.db.from_blob(row["encrypted_blob"]), old_aad)
+        try:
+            locked_name, _locked_mime, locked_bytes, lock_format = lock_file_bytes(old_name, pt, password)
+        except FileLockError as exc:
+            raise AuthError(exc.message, status_code=exc.status_code, code=exc.code) from exc
+
+        new_sz = len(locked_bytes)
+        if new_sz > MAX_RETAINED_FILE_BYTES:
+            raise AuthError(
+                f"Locked file exceeds the {MAX_RETAINED_FILE_BYTES // (1024 * 1024)} MB retention limit.",
+                status_code=413,
+                code="file_too_large",
+            )
+        new_note = self._update_lock_note(row.get("note") or "", True, lock_format)
+        new_nonce = os.urandom(12)
+        new_aad = f"rf:{user_id}:{row['task_id']}:{file_id}:{locked_name}".encode("utf-8")
+        new_ct = aesgcm.encrypt(new_nonce, locked_bytes, new_aad)
+        self.db.execute(
+            """
+            UPDATE retained_files
+            SET output_filename = ?, output_bytes = ?, note = ?, nonce = ?, encrypted_blob = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (locked_name, new_sz, new_note, self.db.to_blob(new_nonce), self.db.to_blob(new_ct), file_id, user_id),
+        )
+        self._replace_task_output_filename(user_id, row["task_id"], old_name, locked_name)
+        return {
+            "file_id": file_id,
+            "task_id": row["task_id"],
+            "output_filename": locked_name,
+            "output_bytes": new_sz,
+            "note": new_note,
+            "is_locked": True,
+            "lock_format": lock_format,
+        }
+
+    def unlock_retained_file(self, user_id: str, file_id: str, password: str) -> dict[str, Any]:
+        row = self._get_active_retained_row(user_id, file_id)
+        old_name = str(row["output_filename"])
+        aesgcm = AESGCM(self._file_key)
+        old_aad = f"rf:{user_id}:{row['task_id']}:{file_id}:{old_name}".encode("utf-8")
+        pt = aesgcm.decrypt(self.db.from_blob(row["nonce"]), self.db.from_blob(row["encrypted_blob"]), old_aad)
+        try:
+            unlocked_name, _unlocked_mime, unlocked_bytes = unlock_file_bytes(old_name, pt, password)
+        except FileLockError as exc:
+            raise AuthError(exc.message, status_code=exc.status_code, code=exc.code) from exc
+
+        new_sz = len(unlocked_bytes)
+        new_note = self._update_lock_note(row.get("note") or "", False)
+        new_nonce = os.urandom(12)
+        new_aad = f"rf:{user_id}:{row['task_id']}:{file_id}:{unlocked_name}".encode("utf-8")
+        new_ct = aesgcm.encrypt(new_nonce, unlocked_bytes, new_aad)
+        self.db.execute(
+            """
+            UPDATE retained_files
+            SET output_filename = ?, output_bytes = ?, note = ?, nonce = ?, encrypted_blob = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (unlocked_name, new_sz, new_note, self.db.to_blob(new_nonce), self.db.to_blob(new_ct), file_id, user_id),
+        )
+        self._replace_task_output_filename(user_id, row["task_id"], old_name, unlocked_name)
+        return {
+            "file_id": file_id,
+            "task_id": row["task_id"],
+            "output_filename": unlocked_name,
+            "output_bytes": new_sz,
+            "note": new_note,
+            "is_locked": False,
+            "lock_format": None,
+        }
 
     def build_task_bundle_zip(self, user_id: str, task_id: str) -> tuple[str, bytes]:
         self._require_ready()
