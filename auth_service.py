@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -24,6 +25,7 @@ HISTORY_RETENTION_SECONDS = 7 * 86400
 FILE_RETENTION_SECONDS = 1 * 86400
 SCAN_RETENTION_SECONDS = 7 * 86400
 AUTH_SESSION_TTL_SECONDS = 7 * 86400
+SESSION_CACHE_TTL_SECONDS = max(0.0, min(300.0, float(os.environ.get("LFC_SESSION_CACHE_TTL_SECONDS", "45"))))
 VERIFICATION_TTL_SECONDS = 15 * 60
 MAX_VERIFICATION_ATTEMPTS = 5
 
@@ -144,6 +146,9 @@ class AuthRetentionService:
         self.email_service = email_service
         self._master_secret_bytes = self._load_master_secret(master_secret)
         self._upload_user_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._session_cache_lock = threading.Lock()
+        # Maps token_hash -> (cache_exp_monotonic, session_exp_epoch, user_dict)
+        self._session_cache: dict[str, tuple[float, float, dict[str, Any]]] = {}
         if self._master_secret_bytes:
             self._pw_key = _derive_subkey(self._master_secret_bytes, b"lfc-password-enc-v1")
             self._file_key = _derive_subkey(self._master_secret_bytes, b"lfc-retained-file-enc-v1")
@@ -405,56 +410,146 @@ class AuthRetentionService:
                 pass
         return self._public_user(user), session_token
 
-    def authenticate_login(self, raw_email: str, password: str) -> tuple[dict[str, Any], str]:
+    def _invalidate_session_token_hash(self, token_hash: str) -> None:
+        with self._session_cache_lock:
+            self._session_cache.pop(token_hash, None)
+
+    def _invalidate_user_sessions(self, user_id: str) -> None:
+        with self._session_cache_lock:
+            stale_keys = [k for k, v in self._session_cache.items() if v[2].get("id") == user_id]
+            for k in stale_keys:
+                self._session_cache.pop(k, None)
+
+    def authenticate_login(
+        self,
+        raw_email: str,
+        password: str,
+        timings: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        t_start = time.perf_counter()
         self._require_ready()
         email = normalize_email(raw_email)
         if not password:
             raise AuthError("Please enter your password.", status_code=400, code="missing_password")
 
+        t_lookup = time.perf_counter()
         user = self.db.fetchone(
             "SELECT id, email, password_hash, is_verified, created_at FROM users WHERE email = ?",
             (email,),
         )
-        if not user or not verify_password_hash(password, user["password_hash"]):
+        lookup_ms = (time.perf_counter() - t_lookup) * 1000.0
+        lookup_pg = self.db.get_last_pg_stats() if hasattr(self.db, "get_last_pg_stats") else {}
+
+        t_pw = time.perf_counter()
+        pw_ok = bool(user and verify_password_hash(password, user["password_hash"]))
+        pbkdf2_ms = (time.perf_counter() - t_pw) * 1000.0
+
+        if timings is not None:
+            timings["lookup_ms"] = lookup_ms
+            timings["pbkdf2_ms"] = pbkdf2_ms
+            if lookup_pg:
+                timings["db_acquire_ms"] = float(lookup_pg.get("acquire_ms", 0.0))
+                timings["db_reused"] = 1 if lookup_pg.get("reused") else 0
+
+        if not user or not pw_ok:
+            if timings is not None:
+                timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
             raise AuthError("Invalid email ID or password.", status_code=401, code="invalid_credentials")
         if not bool(user["is_verified"]):
+            if timings is not None:
+                timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
             raise AuthError(
                 "Your email address is not verified yet. Enter your verification code or resend the verification mail.",
                 status_code=403,
                 code="needs_verification",
             )
+        t_sess = time.perf_counter()
         session_token = self._issue_auth_session(user["id"])
+        if timings is not None:
+            timings["session_insert_ms"] = (time.perf_counter() - t_sess) * 1000.0
+            timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
         return self._public_user(user), session_token
 
-    def get_user_by_session(self, raw_token: str) -> dict[str, Any] | None:
+    def get_user_by_session(
+        self,
+        raw_token: str,
+        timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        t_start = time.perf_counter()
         if not raw_token or not self.is_ready():
             return None
+        token_hash = self._hash_token(raw_token)
         now = time.time()
+        mono_now = time.monotonic()
+
+        if SESSION_CACHE_TTL_SECONDS > 0:
+            with self._session_cache_lock:
+                cached = self._session_cache.get(token_hash)
+                if cached is not None:
+                    cache_exp_mono, sess_exp_epoch, cached_user = cached
+                    if cache_exp_mono > mono_now and sess_exp_epoch > now:
+                        if timings is not None:
+                            timings["cache_hit"] = 1
+                            timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
+                        return dict(cached_user)
+                    self._session_cache.pop(token_hash, None)
+
+        t_db = time.perf_counter()
         row = self.db.fetchone(
             """
-            SELECT s.id AS session_id, s.last_seen_at, u.id, u.email, u.is_verified, u.created_at
+            SELECT s.id AS session_id, s.last_seen_at, s.expires_at, u.id, u.email, u.is_verified, u.created_at
             FROM auth_sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_verified = ?
             LIMIT 1
             """,
-            (self._hash_token(raw_token), now, True),
+            (token_hash, now, True),
         )
+        db_session_ms = (time.perf_counter() - t_db) * 1000.0
+        pg_stats = self.db.get_last_pg_stats() if hasattr(self.db, "get_last_pg_stats") else {}
+        if timings is not None:
+            timings["cache_hit"] = 0
+            timings["db_session_ms"] = db_session_ms
+            if pg_stats:
+                timings["db_acquire_ms"] = float(pg_stats.get("acquire_ms", 0.0))
+                timings["db_reused"] = 1 if pg_stats.get("reused") else 0
+
         if not row:
+            if timings is not None:
+                timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
             return None
         if (now - float(row["last_seen_at"])) > 60.0:
+            t_touch = time.perf_counter()
             self.db.execute("UPDATE auth_sessions SET last_seen_at = ? WHERE id = ?", (now, row["session_id"]))
-        return {
+            if timings is not None:
+                timings["db_touch_ms"] = (time.perf_counter() - t_touch) * 1000.0
+
+        user_obj = {
             "id": row["id"],
             "email": row["email"],
             "is_verified": bool(row["is_verified"]),
             "created_at": float(row["created_at"]),
         }
+        if SESSION_CACHE_TTL_SECONDS > 0:
+            sess_exp = float(row["expires_at"])
+            with self._session_cache_lock:
+                if len(self._session_cache) > 1024:
+                    exp_keys = [k for k, v in self._session_cache.items() if v[0] <= mono_now or v[1] <= now]
+                    for k in exp_keys:
+                        self._session_cache.pop(k, None)
+                    if len(self._session_cache) > 1024:
+                        self._session_cache.clear()
+                self._session_cache[token_hash] = (mono_now + SESSION_CACHE_TTL_SECONDS, sess_exp, dict(user_obj))
+        if timings is not None:
+            timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
+        return dict(user_obj)
 
     def logout_session(self, raw_token: str) -> None:
         if not raw_token:
             return
-        self.db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (self._hash_token(raw_token),))
+        token_hash = self._hash_token(raw_token)
+        self._invalidate_session_token_hash(token_hash)
+        self.db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
 
     def issue_upload_token(self, user_id: str, ttl_seconds: int = 600) -> tuple[str, float]:
         self._require_ready()
@@ -558,6 +653,7 @@ class AuthRetentionService:
             (new_hash, self.db.to_blob(new_enc), now, user["id"]),
         )
         self.db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user["id"],))
+        self._invalidate_user_sessions(user["id"])
         new_session_token = self._issue_auth_session(user["id"])
 
         email_notified = False
@@ -573,14 +669,24 @@ class AuthRetentionService:
         if not self.is_ready():
             return {"retained_files": 0, "task_history": 0, "auth_sessions": 0, "verifications": 0, "share_links": 0}
         now = time.time()
-        sl = self.db.execute("DELETE FROM share_links WHERE expires_at <= ? OR revoked = ?", (now, True))
-        rf = self.db.execute("DELETE FROM retained_files WHERE expires_at <= ?", (now,))
-        th = self.db.execute("DELETE FROM task_history WHERE expires_at <= ?", (now,))
-        au = self.db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
-        ev = self.db.execute(
-            "DELETE FROM email_verifications WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)",
-            (now, now - 86400),
-        )
+        self.db.init_schema()
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(self.db._adapt_sql("DELETE FROM share_links WHERE expires_at <= ? OR revoked = ?"), (now, True))
+            cur.execute(self.db._adapt_sql("DELETE FROM retained_files WHERE expires_at <= ?"), (now,))
+            rf = cur.rowcount
+            cur.execute(self.db._adapt_sql("DELETE FROM task_history WHERE expires_at <= ?"), (now,))
+            th = cur.rowcount
+            cur.execute(self.db._adapt_sql("DELETE FROM auth_sessions WHERE expires_at <= ?"), (now,))
+            au = cur.rowcount
+            cur.execute(
+                self.db._adapt_sql(
+                    "DELETE FROM email_verifications WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)"
+                ),
+                (now, now - 86400),
+            )
+            ev = cur.rowcount
+            cur.close()
         return {"retained_files": rf, "task_history": th, "auth_sessions": au, "verifications": ev}
 
     def record_signed_in_task(
@@ -712,30 +818,40 @@ class AuthRetentionService:
 
     def list_user_history(self, user_id: str) -> list[dict[str, Any]]:
         self._require_ready()
-        self.purge_expired()
         now = time.time()
-        tasks = self.db.fetchall(
-            """
-            SELECT id, job_title, mode, input_filenames_json, output_filenames_json, summary, created_at, expires_at
-            FROM task_history
-            WHERE user_id = ? AND expires_at > ?
-            ORDER BY created_at DESC
-            LIMIT 100
-            """,
-            (user_id, now),
-        )
-        if not tasks:
-            return []
+        self.db.init_schema()
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql(
+                    """
+                    SELECT id, job_title, mode, input_filenames_json, output_filenames_json, summary, created_at, expires_at
+                    FROM task_history
+                    WHERE user_id = ? AND expires_at > ?
+                    ORDER BY created_at DESC
+                    LIMIT 100
+                    """
+                ),
+                (user_id, now),
+            )
+            tasks = [self.db._row_to_dict(cur, r) for r in cur.fetchall()]
+            if not tasks:
+                cur.close()
+                return []
 
-        retained_rows = self.db.fetchall(
-            """
-            SELECT id, task_id, output_filename, original_filename, original_bytes, output_bytes, note, created_at, expires_at
-            FROM retained_files
-            WHERE user_id = ? AND expires_at > ?
-            ORDER BY created_at ASC
-            """,
-            (user_id, now),
-        )
+            cur.execute(
+                self.db._adapt_sql(
+                    """
+                    SELECT id, task_id, output_filename, original_filename, original_bytes, output_bytes, note, created_at, expires_at
+                    FROM retained_files
+                    WHERE user_id = ? AND expires_at > ?
+                    ORDER BY created_at ASC
+                    """
+                ),
+                (user_id, now),
+            )
+            retained_rows = [self.db._row_to_dict(cur, r) for r in cur.fetchall()]
+            cur.close()
         files_by_task: dict[str, list[dict[str, Any]]] = {}
         for r in retained_rows:
             exp = float(r["expires_at"])

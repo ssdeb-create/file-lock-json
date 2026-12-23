@@ -298,7 +298,8 @@ def _reaper_loop() -> None:
         except Exception:
             pass
         tick += 1
-        if tick % 20 == 0:
+        # Every 10 minutes (avoid waking Neon scale-to-zero every 60s; read queries already filter expires_at > now)
+        if tick % 200 == 0:
             try:
                 AUTH_SERVICE.purge_expired()
             except Exception:
@@ -3008,11 +3009,24 @@ def _clear_auth_cookie(response: Response, request) -> None:
     )
 
 
-def _get_authenticated_user(request) -> dict[str, Any] | None:
+def _format_server_timing(timings: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key, val in timings.items():
+        if isinstance(val, (int, float)) and key.endswith("_ms"):
+            metric = key[:-3]
+            parts.append(f"{metric};dur={val:.1f}")
+    if "cache_hit" in timings:
+        parts.append(f"cache;desc=\"{'hit' if timings['cache_hit'] else 'miss'}\"")
+    if "db_reused" in timings:
+        parts.append(f"pool;desc=\"{'reused' if timings['db_reused'] else 'new'}\"")
+    return ", ".join(parts)
+
+
+def _get_authenticated_user(request, timings: dict[str, Any] | None = None) -> dict[str, Any] | None:
     tok = request.cookies.get(AUTH_COOKIE_NAME, "").strip()
     if tok:
         try:
-            user = AUTH_SERVICE.get_user_by_session(tok)
+            user = AUTH_SERVICE.get_user_by_session(tok, timings=timings)
             if user is not None:
                 return user
         except Exception:
@@ -3042,8 +3056,12 @@ async def api_auth_upload_token(request):
 
 
 async def api_auth_status(request):
-    user = await run_in_threadpool(_get_authenticated_user, request)
-    return JSONResponse({
+    t0 = time.perf_counter()
+    timings: dict[str, Any] = {}
+    user = await run_in_threadpool(_get_authenticated_user, request, timings)
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    timings["total_ms"] = total_ms
+    resp = JSONResponse({
         "authenticated": user is not None,
         "user": user,
         "auth_ready": AUTH_SERVICE.is_ready(),
@@ -3056,6 +3074,17 @@ async def api_auth_status(request):
         "retention_hours": FILE_RETENTION_SECONDS // 3600,
         "history_days": HISTORY_RETENTION_SECONDS // 86400,
     })
+    st = _format_server_timing(timings)
+    if st:
+        resp.headers["Server-Timing"] = st
+    if request.cookies.get(AUTH_COOKIE_NAME, "").strip():
+        print(
+            f"[TIMING] auth_status auth={user is not None} total={total_ms:.1f}ms "
+            f"cache={timings.get('cache_hit', '-')} db={timings.get('db_session_ms', 0.0):.1f}ms "
+            f"acq={timings.get('db_acquire_ms', 0.0):.1f}ms reused={timings.get('db_reused', '-')}",
+            flush=True,
+        )
+    return resp
 
 
 async def api_auth_register(request):
@@ -3123,9 +3152,26 @@ async def api_auth_verify(request):
 
 
 async def api_auth_login(request):
+    t0 = time.perf_counter()
+    timings: dict[str, Any] = {}
     client_ip = _get_client_ip(request)
     if not _check_rate_limit(client_ip, "auth_login", 15, 300.0):
         return JSONResponse({"error": "Too many sign-in attempts. Please wait a few minutes."}, status_code=429)
+
+    def _attach_timing(resp: Response, status_code: int) -> Response:
+        timings["total_ms"] = (time.perf_counter() - t0) * 1000.0
+        st = _format_server_timing(timings)
+        if st:
+            resp.headers["Server-Timing"] = st
+        print(
+            f"[TIMING] auth_login status={status_code} total={timings['total_ms']:.1f}ms "
+            f"lookup={timings.get('lookup_ms', 0.0):.1f}ms pbkdf2={timings.get('pbkdf2_ms', 0.0):.1f}ms "
+            f"session={timings.get('session_insert_ms', 0.0):.1f}ms "
+            f"acq={timings.get('db_acquire_ms', 0.0):.1f}ms reused={timings.get('db_reused', '-')}",
+            flush=True,
+        )
+        return resp
+
     try:
         body = await request.json()
         email = str(body.get("email", ""))
@@ -3133,17 +3179,17 @@ async def api_auth_login(request):
         norm = normalize_email(email)
         if not _check_rate_limit(norm, "auth_login_email", 10, 300.0):
             return JSONResponse({"error": "Too many sign-in attempts for this account. Please wait."}, status_code=429)
-        user, raw_session = await run_in_threadpool(AUTH_SERVICE.authenticate_login, email, password)
+        user, raw_session = await run_in_threadpool(AUTH_SERVICE.authenticate_login, email, password, timings)
         resp = JSONResponse({"authenticated": True, "user": user})
         _set_auth_cookie(resp, raw_session, request)
-        return resp
+        return _attach_timing(resp, 200)
     except AuthError as exc:
         payload: dict[str, Any] = {"error": exc.message, "code": exc.code}
         if exc.code == "needs_verification":
             payload["needs_verification"] = True
-        return JSONResponse(payload, status_code=exc.status_code)
+        return _attach_timing(JSONResponse(payload, status_code=exc.status_code), exc.status_code)
     except Exception as exc:
-        return JSONResponse({"error": f"Sign in failed: {exc}"}, status_code=400)
+        return _attach_timing(JSONResponse({"error": f"Sign in failed: {exc}"}, status_code=400), 400)
 
 
 async def api_auth_forgot_password(request):
@@ -5300,12 +5346,25 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
 @asynccontextmanager
 async def _lifespan(app_instance):
     wipe_all_jobs_on_disk()
-    try:
-        DB.init_schema()
-        AUTH_SERVICE.purge_expired()
-    except Exception as exc:
-        print(f"[WARN] Database startup init skipped/deferred: {exc}", flush=True)
     _REAPER_STOP.clear()
+
+    def _warmup_db() -> None:
+        if _REAPER_STOP.is_set():
+            return
+        t0 = time.perf_counter()
+        try:
+            DB.init_schema()
+            AUTH_SERVICE.purge_expired()
+            print(f"[STARTUP] Database warmup finished in {(time.perf_counter() - t0) * 1000.0:.1f}ms", flush=True)
+        except Exception as exc:
+            print(f"[WARN] Database startup init skipped/deferred: {exc}", flush=True)
+
+    if DB.backend == "postgres":
+        # Non-blocking warmup so /healthz and /api/health respond immediately on cold boot
+        threading.Thread(target=_warmup_db, name="db-warmup", daemon=True).start()
+    else:
+        _warmup_db()
+
     reaper = threading.Thread(target=_reaper_loop, name="session-reaper", daemon=True)
     reaper.start()
     try:
@@ -5317,6 +5376,8 @@ async def _lifespan(app_instance):
         for sid in sids:
             wipe_session(sid)
         wipe_all_jobs_on_disk()
+        if DB.backend == "postgres" and hasattr(DB, "close_pool"):
+            DB.close_pool()
 
 
 app = Starlette(debug=False, routes=routes, lifespan=_lifespan)

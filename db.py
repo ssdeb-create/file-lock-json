@@ -82,9 +82,11 @@ class Database:
             env_sqlite = os.environ.get("LFC_SQLITE_PATH", "").strip()
             self.sqlite_path = sqlite_path or (Path(env_sqlite) if env_sqlite else (app_dir / "local_studio.db"))
         self._sqlite_lock = threading.RLock()
-        self._pg_lock = threading.RLock()
-        self._pg_conn: Any = None
-        self._pg_last_used: float = 0.0
+        self._pg_pool_max = max(1, min(16, int(os.environ.get("LFC_PG_POOL_MAX", "4"))))
+        self._pg_pool_cond = threading.Condition()
+        self._pg_idle: list[tuple[Any, float]] = []
+        self._pg_total = 0
+        self._pg_stats = threading.local()
         self._init_lock = threading.Lock()
         self._initialized = False
 
@@ -126,57 +128,151 @@ class Database:
         conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
-    def _discard_pg_conn(self) -> None:
-        conn = self._pg_conn
-        self._pg_conn = None
-        self._pg_last_used = 0.0
-        if conn is not None:
+    @staticmethod
+    def _is_pg_conn_broken(conn: Any) -> bool:
+        return bool(getattr(conn, "closed", False) or getattr(conn, "broken", False))
+
+    @staticmethod
+    def _is_pg_disconnect_error(exc: Exception) -> bool:
+        disconnect_types: list[type[BaseException]] = [OSError, ConnectionError, BrokenPipeError]
+        if HAS_PSYCOPG and psycopg is not None:
+            disconnect_types.extend([psycopg.OperationalError, psycopg.InterfaceError])
+        if HAS_PG8000 and pg8000_dbapi is not None:
+            disconnect_types.extend([pg8000_dbapi.OperationalError, pg8000_dbapi.InterfaceError])
+        return isinstance(exc, tuple(disconnect_types))
+
+    @classmethod
+    def _is_retryable_pg_error(cls, exc: Exception) -> bool:
+        if not cls._is_pg_disconnect_error(exc):
+            return False
+        sqlstate = getattr(exc, "sqlstate", None)
+        return sqlstate in (None, "57P01", "57P02", "57P03", "08000", "08003", "08006")
+
+    def get_last_pg_stats(self) -> dict[str, Any]:
+        stats = getattr(self._pg_stats, "last", None)
+        return dict(stats) if isinstance(stats, dict) else {}
+
+    def close_pool(self) -> None:
+        with self._pg_pool_cond:
+            idle = list(self._pg_idle)
+            self._pg_idle.clear()
+            self._pg_total = max(0, self._pg_total - len(idle))
+            self._pg_pool_cond.notify_all()
+        for conn, _ in idle:
             try:
                 conn.close()
             except Exception:
                 pass
 
-    def _acquire_pg_conn(self):
-        if self._pg_conn is not None:
-            if (time.monotonic() - self._pg_last_used) > 30.0:
-                try:
-                    cur = self._pg_conn.cursor()
-                    cur.execute("SELECT 1")
-                    cur.fetchone()
-                    cur.close()
-                except Exception:
-                    self._discard_pg_conn()
-            if self._pg_conn is not None:
-                return self._pg_conn
+    def _checkout_pg_conn(self) -> tuple[Any, bool]:
+        t0 = time.perf_counter()
+        deadline = time.monotonic() + 15.0
+        with self._pg_pool_cond:
+            while True:
+                while self._pg_idle:
+                    conn, last_used = self._pg_idle.pop()
+                    if self._is_pg_conn_broken(conn):
+                        self._pg_total = max(0, self._pg_total - 1)
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        continue
+                    self._pg_stats.last = {
+                        "reused": True,
+                        "acquire_ms": (time.perf_counter() - t0) * 1000.0,
+                        "idle_s": max(0.0, time.monotonic() - last_used),
+                    }
+                    return conn, True
+                if self._pg_total < self._pg_pool_max:
+                    self._pg_total += 1
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for a PostgreSQL connection from the pool.")
+                self._pg_pool_cond.wait(timeout=remaining)
+
         last_exc: Exception | None = None
         for attempt in range(2):
             try:
                 conn = self._connect_pg()
-                self._pg_conn = conn
-                self._pg_last_used = time.monotonic()
-                return conn
+                self._pg_stats.last = {
+                    "reused": False,
+                    "acquire_ms": (time.perf_counter() - t0) * 1000.0,
+                    "idle_s": 0.0,
+                }
+                return conn, False
             except Exception as exc:
                 last_exc = exc
                 if attempt == 0:
                     time.sleep(0.35)
+        with self._pg_pool_cond:
+            self._pg_total = max(0, self._pg_total - 1)
+            self._pg_pool_cond.notify()
         assert last_exc is not None
         raise last_exc
+
+    def _checkin_pg_conn(self, conn: Any, discard: bool = False) -> None:
+        if discard or self._is_pg_conn_broken(conn):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            with self._pg_pool_cond:
+                self._pg_total = max(0, self._pg_total - 1)
+                self._pg_pool_cond.notify()
+            return
+        with self._pg_pool_cond:
+            self._pg_idle.append((conn, time.monotonic()))
+            self._pg_pool_cond.notify()
+
+    def _run_pg_with_retry(self, fn, allow_retry_after_commit: bool = False):
+        for attempt in range(2):
+            conn, was_reused = self._checkout_pg_conn()
+            discard = False
+            in_commit = False
+            try:
+                result = fn(conn)
+                in_commit = True
+                conn.commit()
+                return result
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    discard = True
+                if self._is_pg_conn_broken(conn) or self._is_pg_disconnect_error(exc):
+                    discard = True
+                can_retry = (
+                    attempt == 0
+                    and was_reused
+                    and self._is_retryable_pg_error(exc)
+                    and (allow_retry_after_commit or not in_commit)
+                )
+                if can_retry:
+                    continue
+                raise
+            finally:
+                self._checkin_pg_conn(conn, discard=discard)
 
     @contextmanager
     def connection(self) -> Iterator[Any]:
         if self.backend == "postgres":
-            with self._pg_lock:
-                conn = self._acquire_pg_conn()
+            conn, _ = self._checkout_pg_conn()
+            discard = False
+            try:
+                yield conn
+                conn.commit()
+            except Exception as exc:
                 try:
-                    yield conn
-                    conn.commit()
-                    self._pg_last_used = time.monotonic()
+                    conn.rollback()
                 except Exception:
-                    try:
-                        conn.rollback()
-                    except Exception:
-                        self._discard_pg_conn()
-                    raise
+                    discard = True
+                if self._is_pg_conn_broken(conn) or self._is_pg_disconnect_error(exc):
+                    discard = True
+                raise
+            finally:
+                self._checkin_pg_conn(conn, discard=discard)
         else:
             with self._sqlite_lock:
                 conn = self._connect_sqlite()
@@ -193,6 +289,8 @@ class Database:
                     conn.close()
 
     def init_schema(self) -> None:
+        if self._initialized:
+            return
         with self._init_lock:
             if self._initialized:
                 return
@@ -383,12 +481,18 @@ class Database:
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> int:
         self.init_schema()
         q = self._adapt_sql(sql)
-        with self.connection() as conn:
+
+        def _op(conn: Any) -> int:
             cur = conn.cursor()
             cur.execute(q, params)
             rc = cur.rowcount
             cur.close()
             return rc
+
+        if self.backend == "postgres":
+            return self._run_pg_with_retry(_op, allow_retry_after_commit=False)
+        with self.connection() as conn:
+            return _op(conn)
 
     @staticmethod
     def _row_to_dict(cur: Any, row: Any) -> dict[str, Any]:
@@ -402,7 +506,8 @@ class Database:
     def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         self.init_schema()
         q = self._adapt_sql(sql)
-        with self.connection() as conn:
+
+        def _op(conn: Any) -> dict[str, Any] | None:
             cur = conn.cursor()
             cur.execute(q, params)
             row = cur.fetchone()
@@ -410,16 +515,27 @@ class Database:
             cur.close()
             return out
 
+        if self.backend == "postgres":
+            return self._run_pg_with_retry(_op, allow_retry_after_commit=True)
+        with self.connection() as conn:
+            return _op(conn)
+
     def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         self.init_schema()
         q = self._adapt_sql(sql)
-        with self.connection() as conn:
+
+        def _op(conn: Any) -> list[dict[str, Any]]:
             cur = conn.cursor()
             cur.execute(q, params)
             rows = cur.fetchall()
             out = [self._row_to_dict(cur, r) for r in rows]
             cur.close()
             return out
+
+        if self.backend == "postgres":
+            return self._run_pg_with_retry(_op, allow_retry_after_commit=True)
+        with self.connection() as conn:
+            return _op(conn)
 
     @staticmethod
     def to_blob(data: bytes) -> Any:
