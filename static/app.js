@@ -214,6 +214,7 @@
   const shareWhatsAppBtn = document.getElementById("shareWhatsAppBtn");
   const shareBluetoothBtn = document.getElementById("shareBluetoothBtn");
   const shareEmailAppBtn = document.getElementById("shareEmailAppBtn");
+  const shareDigiLockerBtn = document.getElementById("shareDigiLockerBtn");
   const shareEmailInput = document.getElementById("shareEmailInput");
   const shareEmailNoteInput = document.getElementById("shareEmailNoteInput");
   const shareEmailSendBtn = document.getElementById("shareEmailSendBtn");
@@ -2319,6 +2320,103 @@
       } catch (err) {
         showShareError(err?.message || "Could not prepare email link.");
       }
+    });
+  }
+
+  if (shareDigiLockerBtn) {
+    const DIGILOCKER_URL = "https://www.digilocker.gov.in/";
+    const DIGILOCKER_MAX_BYTES = 10 * 1024 * 1024;
+    const DIGILOCKER_ALLOWED_EXTS = new Set(["pdf", "jpg", "jpeg", "png"]);
+
+    shareDigiLockerBtn.addEventListener("click", async () => {
+      if (!activeShareTarget) return;
+      clearShareAlerts();
+      const fname = String(activeShareTarget.filename || "");
+      const lower = fname.toLowerCase();
+      const ext = getExt(fname);
+      const sizeBytes = Number(activeShareTarget.outputBytes || 0);
+
+      if (lower.endsWith(".locked")) {
+        showShareError(
+          "Unlock this file first before sharing to DigiLocker — DigiLocker Drive does not accept .locked files."
+        );
+        return;
+      }
+      if (!DIGILOCKER_ALLOWED_EXTS.has(ext)) {
+        showShareError(
+          `DigiLocker Drive accepts PDF, JPG, or PNG files only (this is .${ext || "unknown"}). Convert it to PDF first.`
+        );
+        return;
+      }
+      if (sizeBytes > DIGILOCKER_MAX_BYTES) {
+        showShareError(
+          `This file is ${fmtBytes(sizeBytes)}, above DigiLocker Drive's 10 MB per-file limit. Compress it under 10 MB first.`
+        );
+        return;
+      }
+
+      const lockedPdfHint = ext === "pdf" && (activeShareTarget.isLocked || /_locked\.pdf$/i.test(fname))
+        ? " Note: unlock password-protected PDFs if you want DigiLocker to preview them."
+        : "";
+
+      if (isAndroidApp()) {
+        showShareNotice("Preparing file for DigiLocker…");
+        try {
+          const f = await fetchShareFileObject();
+          await sendBlobToAndroid(
+            "share",
+            f,
+            fname,
+            `Upload to DigiLocker: ${fname}`
+          );
+          showShareNotice(
+            `Opened Android share sheet — select DigiLocker to upload.${lockedPdfHint}`,
+            [{ label: "Open DigiLocker", href: DIGILOCKER_URL }]
+          );
+          return;
+        } catch (err) {
+          showShareError(err?.message || "Could not prepare file for DigiLocker.");
+          return;
+        }
+      }
+
+      if (navigator.share && navigator.canShare) {
+        showShareNotice("Preparing file for your device share sheet…");
+        try {
+          const f = await fetchShareFileObject();
+          if (f && navigator.canShare({ files: [f] })) {
+            showShareNotice(
+              `File ready! Open your share sheet and pick DigiLocker, or open DigiLocker on the web.${lockedPdfHint}`,
+              [
+                {
+                  label: "Open share sheet",
+                  onClick: async () => {
+                    try {
+                      await navigator.share({
+                        files: [f],
+                        title: fname,
+                        text: `Upload to DigiLocker: ${fname}`,
+                      });
+                    } catch (err) {
+                      if (err && err.name === "AbortError") return;
+                      showShareError("Browser denied share sheet — downloading file instead.");
+                      downloadProtectedFile(activeShareTarget.downloadUrl, fname, null);
+                    }
+                  },
+                },
+                { label: "Open DigiLocker", href: DIGILOCKER_URL },
+              ]
+            );
+            return;
+          }
+        } catch {}
+      }
+
+      await downloadProtectedFile(activeShareTarget.downloadUrl, fname, null);
+      showShareNotice(
+        `Saved "${fname}". Open DigiLocker Drive to upload it directly.${lockedPdfHint}`,
+        [{ label: "Open DigiLocker", href: DIGILOCKER_URL }]
+      );
     });
   }
 

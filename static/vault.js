@@ -29,6 +29,7 @@
   const vaultSelClearBtn = document.getElementById("vaultSelClearBtn");
   const vaultBulkMoveSelect = document.getElementById("vaultBulkMoveSelect");
   const vaultBulkResortBtn = document.getElementById("vaultBulkResortBtn");
+  const vaultBulkDigiLockerBtn = document.getElementById("vaultBulkDigiLockerBtn");
   const vaultBulkZipBtn = document.getElementById("vaultBulkZipBtn");
   const vaultBulkTrashBtn = document.getElementById("vaultBulkTrashBtn");
   const vaultEmptyState = document.getElementById("vaultEmptyState");
@@ -38,6 +39,7 @@
   const vaultResortAllBtn = document.getElementById("vaultResortAllBtn");
   const vaultDuplicatesBtn = document.getElementById("vaultDuplicatesBtn");
   const vaultActivityBtn = document.getElementById("vaultActivityBtn");
+  const vaultDigiLockerBtn = document.getElementById("vaultDigiLockerBtn");
   const vaultZipBtn = document.getElementById("vaultZipBtn");
 
   // Preview dialog
@@ -74,6 +76,22 @@
 
   // Save-to-Vault dialog
   const vsDialog = document.getElementById("vaultSaveDialog");
+
+  // DigiLocker Share dialog
+  const vdlDialog = document.getElementById("vaultDigiLockerDialog");
+  const vdlScopeMeta = document.getElementById("vdlScopeMeta");
+  const vdlCloseBtn = document.getElementById("vdlCloseBtn");
+  const vdlNoticeBox = document.getElementById("vdlNoticeBox");
+  const vdlErrorBox = document.getElementById("vdlErrorBox");
+  const vdlSummaryText = document.getElementById("vdlSummaryText");
+  const vdlSelectAllBtn = document.getElementById("vdlSelectAllBtn");
+  const vdlClearSelBtn = document.getElementById("vdlClearSelBtn");
+  const vdlList = document.getElementById("vdlList");
+  const vdlSendBtn = document.getElementById("vdlSendBtn");
+  const DIGILOCKER_MAX_BYTES = 10 * 1024 * 1024;
+  const DIGILOCKER_ALLOWED_EXTS = new Set(["pdf", "jpg", "jpeg", "png"]);
+  let vdlScopeFiles = [];
+  let vdlCheckedIds = new Set();
   const vsFileName = document.getElementById("vsFileName");
   const vsCloseBtn = document.getElementById("vsCloseBtn");
   const vsNoticeBox = document.getElementById("vsNoticeBox");
@@ -1237,6 +1255,328 @@
       const targetIds = Array.from(selectedIds);
       if (!targetIds.length) return;
       await resortFileIds(targetIds, vaultBulkResortBtn, "Re-sorting");
+    });
+  }
+
+  function extOf(name) {
+    const raw = String(name || "");
+    const dot = raw.lastIndexOf(".");
+    return dot > 0 ? raw.slice(dot + 1).toLowerCase() : "";
+  }
+
+  function digiLockerStatus(file) {
+    const name = String(file?.name || "");
+    const ext = extOf(name);
+    const size = Number(file?.size || 0);
+    if (name.toLowerCase().endsWith(".locked")) {
+      return {
+        ready: false,
+        kind: "blocked",
+        badge: "Locked (.locked)",
+        reason: "Unlock this file first — DigiLocker Drive does not accept .locked containers.",
+        action: "unlock",
+      };
+    }
+    if (!DIGILOCKER_ALLOWED_EXTS.has(ext)) {
+      const canConvert = ext === "doc" || ext === "docx";
+      return {
+        ready: false,
+        kind: "blocked",
+        badge: ext ? `Unsupported (.${ext})` : "Unsupported",
+        reason: "DigiLocker Drive accepts PDF, JPG, or PNG files only.",
+        action: canConvert ? "convert" : null,
+      };
+    }
+    if (size > DIGILOCKER_MAX_BYTES) {
+      return {
+        ready: false,
+        kind: "warn",
+        badge: `Over 10 MB (${fmtBytes(size)})`,
+        reason: "DigiLocker Drive limits uploads to 10 MB per file.",
+        action: "compress",
+      };
+    }
+    const pdfLockedHint = Boolean(file?.is_locked && ext === "pdf");
+    return {
+      ready: true,
+      kind: pdfLockedHint ? "warn" : "ready",
+      badge: pdfLockedHint ? "Ready (PDF locked)" : "Ready",
+      reason: pdfLockedHint
+        ? "Valid PDF format; unlock if you want DigiLocker to preview it."
+        : `${ext.toUpperCase()} · ${fmtBytes(size)} · Meets DigiLocker Drive rules.`,
+      action: "send",
+    };
+  }
+
+  async function fetchVaultFileObject(file) {
+    const res = await fetch(`/api/vault/files/${encodeURIComponent(file.id)}`, {
+      method: "GET",
+      headers: { "X-Requested-With": "LocalFileStudio" },
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      throw new Error(d.error || `Could not read "${file.name}".`);
+    }
+    const blob = await res.blob();
+    return new File([blob], file.name, { type: file.mime_type || blob.type || "application/octet-stream" });
+  }
+
+  function triggerBlobSave(blob, filename) {
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = filename;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
+  }
+
+  async function handoffVaultFileToDigiLocker(file, btnEl) {
+    const orig = btnEl ? btnEl.textContent : "";
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "Preparing…";
+    }
+    hideMsg(vdlErrorBox);
+    try {
+      const f = await fetchVaultFileObject(file);
+      if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
+        await bridge().sendBlobToAndroid("share", f, file.name, `Upload to DigiLocker: ${file.name}`);
+        showMsg(vdlNoticeBox, `Opened Android share sheet for "${file.name}" — choose DigiLocker to upload.`);
+        return;
+      }
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [f] })) {
+        try {
+          await navigator.share({
+            files: [f],
+            title: file.name,
+            text: `Upload to DigiLocker: ${file.name}`,
+          });
+          showMsg(vdlNoticeBox, `Shared "${file.name}" via your device share sheet.`);
+          return;
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        }
+      }
+      triggerBlobSave(f, file.name);
+      showMsg(vdlNoticeBox, `Saved "${file.name}". Tap "Open DigiLocker" below to upload it to your Drive.`);
+    } catch (err) {
+      showMsg(vdlErrorBox, err?.message || "Could not prepare file for DigiLocker.");
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = orig;
+      }
+    }
+  }
+
+  function updateVdlFooter() {
+    const readyCount = vdlScopeFiles.filter((f) => digiLockerStatus(f).ready).length;
+    const prepCount = vdlScopeFiles.length - readyCount;
+    const checkedCount = vdlCheckedIds.size;
+    if (vdlSummaryText) {
+      vdlSummaryText.textContent = `${readyCount} ready · ${prepCount} need prep · ${checkedCount} selected`;
+    }
+    if (vdlSendBtn) {
+      vdlSendBtn.disabled = checkedCount === 0;
+      const isAndroid = Boolean(bridge()?.isAndroidApp?.());
+      if (checkedCount === 1 && isAndroid) {
+        vdlSendBtn.textContent = "Send to DigiLocker";
+      } else if (isAndroid) {
+        vdlSendBtn.textContent = checkedCount > 0 ? `Save ${checkedCount} to Downloads` : "Save ready to Downloads";
+      } else {
+        vdlSendBtn.textContent = checkedCount > 0 ? `Download ${checkedCount} ready file${checkedCount === 1 ? "" : "s"}` : "Download ready files";
+      }
+    }
+  }
+
+  function renderVdlList() {
+    if (!vdlList) return;
+    vdlList.replaceChildren();
+    if (vdlScopeFiles.length === 0) {
+      const li = document.createElement("li");
+      li.className = "history-empty";
+      li.textContent = "No files in this view yet. Upload documents to your Vault first.";
+      vdlList.appendChild(li);
+      updateVdlFooter();
+      return;
+    }
+
+    vdlScopeFiles.forEach((file) => {
+      const st = digiLockerStatus(file);
+      const li = document.createElement("li");
+      li.className = "vdl-row";
+
+      const main = document.createElement("div");
+      main.className = "vdl-row-main";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = st.ready && vdlCheckedIds.has(file.id);
+      cb.disabled = !st.ready;
+      cb.setAttribute("aria-label", `Select ${file.name}`);
+      cb.addEventListener("change", () => {
+        if (cb.checked) vdlCheckedIds.add(file.id);
+        else vdlCheckedIds.delete(file.id);
+        updateVdlFooter();
+      });
+
+      const info = document.createElement("div");
+      info.className = "vdl-row-info";
+      const nameLine = document.createElement("div");
+      nameLine.className = "vdl-row-name";
+      nameLine.textContent = file.name;
+      const badge = document.createElement("span");
+      badge.className = `vdl-badge ${st.kind}`;
+      badge.textContent = st.badge;
+      nameLine.appendChild(badge);
+      const meta = document.createElement("div");
+      meta.className = "vdl-row-meta";
+      meta.textContent = st.reason;
+      info.appendChild(nameLine);
+      info.appendChild(meta);
+
+      main.appendChild(cb);
+      main.appendChild(info);
+
+      const acts = document.createElement("div");
+      acts.className = "vdl-row-actions";
+      if (st.action === "send") {
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "button";
+        sendBtn.className = "ghost-dark-btn";
+        sendBtn.textContent = bridge()?.isAndroidApp?.() ? "Send" : "Download";
+        sendBtn.addEventListener("click", () => handoffVaultFileToDigiLocker(file, sendBtn));
+        acts.appendChild(sendBtn);
+      } else if (st.action === "compress") {
+        const compBtn = document.createElement("button");
+        compBtn.type = "button";
+        compBtn.className = "ghost-dark-btn";
+        compBtn.textContent = "Compress";
+        compBtn.addEventListener("click", () => {
+          vdlDialog.close();
+          bridge()?.loadVaultFilesIntoTool?.("compress", [file]);
+        });
+        acts.appendChild(compBtn);
+      } else if (st.action === "convert") {
+        const convBtn = document.createElement("button");
+        convBtn.type = "button";
+        convBtn.className = "ghost-dark-btn";
+        convBtn.textContent = "Convert to PDF";
+        convBtn.addEventListener("click", () => {
+          vdlDialog.close();
+          bridge()?.loadVaultFilesIntoTool?.("convert", [file]);
+        });
+        acts.appendChild(convBtn);
+      } else if (st.action === "unlock") {
+        const unlBtn = document.createElement("button");
+        unlBtn.type = "button";
+        unlBtn.className = "ghost-dark-btn";
+        unlBtn.textContent = "Unlock";
+        unlBtn.addEventListener("click", () => {
+          vdlDialog.close();
+          openPreview(file);
+        });
+        acts.appendChild(unlBtn);
+      }
+
+      li.appendChild(main);
+      li.appendChild(acts);
+      vdlList.appendChild(li);
+    });
+    updateVdlFooter();
+  }
+
+  function openDigiLockerDialog(scopeFiles, scopeLabel) {
+    if (!vdlDialog) return;
+    hideMsg(vdlNoticeBox);
+    hideMsg(vdlErrorBox);
+    vdlScopeFiles = (scopeFiles || []).filter((f) => !f.trashed);
+    vdlCheckedIds = new Set(vdlScopeFiles.filter((f) => digiLockerStatus(f).ready).map((f) => f.id));
+    if (vdlScopeMeta) {
+      vdlScopeMeta.textContent = `${scopeLabel} · ${vdlScopeFiles.length} file${vdlScopeFiles.length === 1 ? "" : "s"}`;
+    }
+    renderVdlList();
+    vdlDialog.showModal();
+  }
+
+  if (vdlCloseBtn && vdlDialog) {
+    vdlCloseBtn.addEventListener("click", () => vdlDialog.close());
+  }
+  if (vdlSelectAllBtn) {
+    vdlSelectAllBtn.addEventListener("click", () => {
+      vdlCheckedIds = new Set(vdlScopeFiles.filter((f) => digiLockerStatus(f).ready).map((f) => f.id));
+      renderVdlList();
+    });
+  }
+  if (vdlClearSelBtn) {
+    vdlClearSelBtn.addEventListener("click", () => {
+      vdlCheckedIds.clear();
+      renderVdlList();
+    });
+  }
+  if (vdlSendBtn) {
+    vdlSendBtn.addEventListener("click", async () => {
+      const targets = vdlScopeFiles.filter((f) => vdlCheckedIds.has(f.id) && digiLockerStatus(f).ready);
+      if (!targets.length) return;
+      if (targets.length === 1 && bridge()?.isAndroidApp?.()) {
+        await handoffVaultFileToDigiLocker(targets[0], vdlSendBtn);
+        return;
+      }
+      hideMsg(vdlErrorBox);
+      vdlSendBtn.disabled = true;
+      let okCount = 0;
+      const failed = [];
+      for (let i = 0; i < targets.length; i++) {
+        const f = targets[i];
+        vdlSendBtn.textContent = `Saving ${i + 1}/${targets.length}…`;
+        try {
+          const fileObj = await fetchVaultFileObject(f);
+          if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
+            await bridge().sendBlobToAndroid("save", fileObj, f.name, "");
+          } else {
+            triggerBlobSave(fileObj, f.name);
+          }
+          okCount++;
+        } catch (err) {
+          failed.push(`${f.name}: ${err?.message || "failed"}`);
+        }
+      }
+      if (okCount > 0) {
+        showMsg(
+          vdlNoticeBox,
+          `Prepared ${okCount} DigiLocker-ready file${okCount === 1 ? "" : "s"} individually (not zipped). Tap "Open DigiLocker" to upload them to your Drive — or use a row's Send button on Android.`
+        );
+      }
+      if (failed.length > 0) {
+        showMsg(vdlErrorBox, `Could not prepare: ${failed.join("; ")}`);
+      }
+      updateVdlFooter();
+    });
+  }
+
+  if (vaultDigiLockerBtn) {
+    vaultDigiLockerBtn.addEventListener("click", () => {
+      if (selectedIds.size > 0) {
+        const picked = files.filter((f) => selectedIds.has(f.id) && !f.trashed);
+        openDigiLockerDialog(picked, `${picked.length} selected file${picked.length === 1 ? "" : "s"}`);
+      } else if (activeView.folderId) {
+        const inFolder = files.filter((f) => f.folder_id === activeView.folderId && !f.trashed);
+        openDigiLockerDialog(inFolder, `Folder: ${folderNameById(activeView.folderId)}`);
+      } else {
+        const visible = filteredFiles().filter((f) => !f.trashed);
+        openDigiLockerDialog(visible, "Active Vault view");
+      }
+    });
+  }
+
+  if (vaultBulkDigiLockerBtn) {
+    vaultBulkDigiLockerBtn.addEventListener("click", () => {
+      const picked = files.filter((f) => selectedIds.has(f.id) && !f.trashed);
+      openDigiLockerDialog(picked, `${picked.length} selected file${picked.length === 1 ? "" : "s"}`);
     });
   }
 

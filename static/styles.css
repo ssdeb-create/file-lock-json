@@ -2318,9 +2318,15 @@ input[type="checkbox"] {
 
 .share-options-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 10px;
   margin-top: 12px;
+}
+
+@media (max-width: 460px) {
+  .share-options-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .share-channel-card {
@@ -2356,6 +2362,126 @@ input[type="checkbox"] {
 .share-ch-icon.wa { background: #e8f5ee; color: #1f7a4d; }
 .share-ch-icon.bt { background: #ebf0f7; color: #2f5580; }
 .share-ch-icon.mail { background: #f2f1eb; color: #5b5442; }
+.share-ch-icon.dl { background: #eef2ff; color: #3730a3; }
+
+.vdl-dialog {
+  max-width: 640px;
+}
+
+.vdl-summary-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.vdl-toggle-btns {
+  display: flex;
+  gap: 10px;
+}
+
+.vdl-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.vdl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+}
+
+.vdl-row-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.vdl-row-main input[type="checkbox"] {
+  margin-top: 3px;
+}
+
+.vdl-row-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.vdl-row-name {
+  font-size: 0.85rem;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.vdl-row-meta {
+  font-size: 0.75rem;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.vdl-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.vdl-badge.ready {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.vdl-badge.warn {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.vdl-badge.blocked {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.vdl-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vdl-footer-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.vdl-ext-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+}
 
 .share-ch-copy strong {
   display: block;
