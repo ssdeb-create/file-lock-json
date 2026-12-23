@@ -7,39 +7,39 @@
   "rewrites": [
     {
       "source": "/api/auth/:path*",
-      "destination": "https://file-lock-json.onrender.com/api/auth/:path*"
+      "destination": "https://file-lock-json-sg.onrender.com/api/auth/:path*"
     },
     {
       "source": "/api/history",
-      "destination": "https://file-lock-json.onrender.com/api/history"
+      "destination": "https://file-lock-json-sg.onrender.com/api/history"
     },
     {
       "source": "/api/history/:path*",
-      "destination": "https://file-lock-json.onrender.com/api/history/:path*"
+      "destination": "https://file-lock-json-sg.onrender.com/api/history/:path*"
     },
     {
       "source": "/api/vault",
-      "destination": "https://file-lock-json.onrender.com/api/vault"
+      "destination": "https://file-lock-json-sg.onrender.com/api/vault"
     },
     {
       "source": "/api/vault/:path*",
-      "destination": "https://file-lock-json.onrender.com/api/vault/:path*"
+      "destination": "https://file-lock-json-sg.onrender.com/api/vault/:path*"
     },
     {
       "source": "/api/share/:path*",
-      "destination": "https://file-lock-json.onrender.com/api/share/:path*"
+      "destination": "https://file-lock-json-sg.onrender.com/api/share/:path*"
     },
     {
       "source": "/api/scanner-bridge/:path*",
-      "destination": "https://file-lock-json.onrender.com/api/scanner-bridge/:path*"
+      "destination": "https://file-lock-json-sg.onrender.com/api/scanner-bridge/:path*"
     },
     {
       "source": "/api/health",
-      "destination": "https://file-lock-json.onrender.com/api/health"
+      "destination": "https://file-lock-json-sg.onrender.com/api/health"
     },
     {
       "source": "/verify-email",
-      "destination": "https://file-lock-json.onrender.com/verify-email"
+      "destination": "https://file-lock-json-sg.onrender.com/verify-email"
     }
   ],
   "headers": [
@@ -55,7 +55,7 @@
         { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob:; connect-src 'self' https://file-lock-json.onrender.com wss://file-lock-json.onrender.com http://127.0.0.1:8766 http://localhost:8766; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+          "value": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob:; connect-src 'self' https://file-lock-json-sg.onrender.com wss://file-lock-json-sg.onrender.com http://127.0.0.1:8766 http://localhost:8766; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         }
       ]
     },

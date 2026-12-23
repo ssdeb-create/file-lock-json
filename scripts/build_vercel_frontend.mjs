@@ -6,7 +6,7 @@ const staticDir = path.join(root, "static");
 const distDir = path.join(root, "dist");
 const distStaticDir = path.join(distDir, "static");
 
-const backendUrl = (process.env.LFC_BACKEND_URL || "https://file-lock-json.onrender.com")
+const backendUrl = (process.env.LFC_BACKEND_URL || "https://file-lock-json-sg.onrender.com")
   .trim()
   .replace(/\/+$/, "");
 

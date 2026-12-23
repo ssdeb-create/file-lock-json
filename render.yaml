@@ -1,7 +1,8 @@
 services:
   - type: web
-    name: file-lock-json
+    name: file-lock-json-sg
     runtime: docker
+    region: singapore
     plan: free
     healthCheckPath: /healthz
     envVars:
@@ -10,7 +11,7 @@ services:
       - key: LFC_STRICT_IP_BINDING
         value: "false"
       - key: LFC_ALLOWED_HOSTS
-        value: "file-lock-json.onrender.com"
+        value: "file-lock-json-sg.onrender.com"
       - key: LFC_GOOGLE_SITE_VERIFICATION
         value: "jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI"
       - key: LFC_AUTH_MASTER_KEY
