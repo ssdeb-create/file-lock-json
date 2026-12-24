@@ -7,11 +7,23 @@ Intentionally excludes password lock/unlock tools and permanent deletion tools.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
+import io
+import ipaddress
 import json
 import math
 import mimetypes
 import re
+import secrets
+import socket
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +33,11 @@ from starlette.responses import JSONResponse, Response
 from auth_service import AuthError
 from file_lock import FileLockError, is_pdf_encrypted, safe_rename_preserving_ext, sanitize_filename
 from vault_service import VaultError
+
+try:
+    import segno
+except Exception:
+    segno = None  # type: ignore[assignment]
 
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-11-25",
@@ -32,6 +49,12 @@ DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 DIGILOCKER_MAX_BYTES = 10 * 1024 * 1024
 DIGILOCKER_ALLOWED_EXTS = {".pdf", ".jpg", ".jpeg", ".png"}
 MAX_TEXT_CREATE_BYTES = 5 * 1024 * 1024
+MAX_MCP_BASE64_BYTES = 10 * 1024 * 1024
+MAX_MCP_URL_FETCH_BYTES = 15 * 1024 * 1024
+MAX_MCP_UPLOAD_TICKET_BYTES = 25 * 1024 * 1024
+MAX_MCP_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+_USED_UPLOAD_JTIS: dict[str, float] = {}
+_USED_UPLOAD_LOCK = threading.Lock()
 SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgGbB]{0,2})\s*$")
 
 MCP_CORS_HEADERS = {
@@ -54,7 +77,13 @@ SERVER_INFO = {
 SERVER_INSTRUCTIONS = (
     "Remote password-free MCP connector scoped strictly to the authenticated user's File Studio / "
     "file-lock Vault and 7-day history. Password lock/unlock and permanent deletion are excluded "
-    "for security. All file outputs are saved back into the user's encrypted Vault."
+    "for security. If the user attaches or references a file not yet in their Vault, upload it "
+    "first with `upload_vault_file` (preferred: pass the attached ChatGPT `file` object via "
+    "`openai/fileParams`, or `content_base64` / HTTPS `source_url`) or `create_vault_upload_url` "
+    "(returns a temporary single-use PUT/POST URL for larger binary uploads up to 25 MB), then run "
+    "convert/compress/expand/merge/markdown/share tools. Use `generate_vault_qr_code` to create a "
+    "scannable Share Link QR code PNG (returned inline as an image block + expiring download URL). "
+    "All file outputs are saved back into the user's encrypted Vault."
 )
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -254,6 +283,84 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "upload_vault_file",
+        "title": "Upload file to Vault",
+        "description": (
+            "Upload any binary file (PDF, DOC, DOCX, JPG, PNG, etc.) into the user's encrypted Vault. "
+            "Use this whenever the user attaches a file in chat before calling convert/compress/share/QR tools. "
+            "Pass exactly one of: `file` (ChatGPT attached/generated file object via openai/fileParams), "
+            "`content_base64` (up to 10 MB decoded), or a public HTTPS `source_url` (up to 15 MB)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file": {
+                    "type": "object",
+                    "description": "File attached or generated in ChatGPT (auto-populated via openai/fileParams with download_url and file_id).",
+                    "properties": {
+                        "download_url": {"type": "string"},
+                        "file_id": {"type": "string"},
+                        "mime_type": {"type": "string"},
+                        "file_name": {"type": "string"},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["download_url", "file_id"],
+                },
+                "name": {"type": "string", "description": "Optional target filename including extension (e.g. 'syllabus.pdf'). Inferred if omitted."},
+                "content_base64": {"type": "string", "description": "Base64-encoded file bytes (or data URI)."},
+                "source_url": {"type": "string", "description": "Public HTTPS URL to download the file from."},
+                "mime_type": {"type": "string"},
+                "folder_id": {"type": "string"},
+                "new_folder_name": {"type": "string"},
+                "auto_sort": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+        },
+        "_meta": {
+            "openai/fileParams": ["file"],
+        },
+    },
+    {
+        "name": "create_vault_upload_url",
+        "description": (
+            "Create a temporary single-use HTTPS upload URL (valid 15 min, up to 25 MB) that accepts "
+            "raw binary PUT or multipart POST `file` upload into the user's Vault — ideal for larger files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Target filename including extension (e.g. 'syllabus.pdf')."},
+                "folder_id": {"type": "string"},
+                "new_folder_name": {"type": "string"},
+                "ttl_minutes": {"type": "integer", "minimum": 1, "maximum": 60, "default": 15},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "generate_vault_qr_code",
+        "description": (
+            "Generate a scannable Share Link QR code PNG for a Vault file. Creates an expiring download link "
+            "(1-168 hours), optionally saves the QR PNG into Vault, and returns the PNG inline as an image block."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string"},
+                "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 168, "default": 24},
+                "scale": {"type": "integer", "minimum": 4, "maximum": 14, "default": 8},
+                "save_to_vault": {"type": "boolean", "default": True},
+            },
+            "required": ["file_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -317,7 +424,191 @@ def _save_job_output_to_vault(
     }
 
 
-def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _upload_ticket_secret(app_mod: Any) -> bytes:
+    return hashlib.sha256(app_mod.AUTH_SERVICE._master_secret_bytes + b":mcp_upload_ticket").digest()
+
+
+def _sign_upload_ticket(app_mod: Any, payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    p_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(_upload_ticket_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
+    s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{p_b64}.{s_b64}"
+
+
+def _verify_upload_ticket(app_mod: Any, token: str) -> dict[str, Any] | None:
+    try:
+        p_b64, s_b64 = str(token or "").strip().split(".", 1)
+        expected = hmac.new(_upload_ticket_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
+        expected_b64 = base64.urlsafe_b64encode(expected).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(s_b64, expected_b64):
+            return None
+        padded = p_b64 + "=" * (-len(p_b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if not isinstance(data, dict) or time.time() >= float(data.get("exp", 0)):
+            return None
+        jti = str(data.get("jti") or "")
+        if not jti:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _is_public_routable_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return bool(ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified))
+
+
+_MIME_TO_EXT = {
+    "application/pdf": ".pdf",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+}
+
+
+def _assert_safe_https_url(url: str, *, label: str = "source_url") -> str:
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(f"{label} must be a public https:// URL.")
+    host = parsed.hostname
+    if host.lower() in ("localhost", "127.0.0.1", "::1") or host.lower().endswith(".local"):
+        raise ValueError(f"{label} host is not allowed.")
+    port = parsed.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve {label} host.") from exc
+    if not infos:
+        raise ValueError(f"Could not resolve {label} host.")
+    for info in infos:
+        ip_addr = info[4][0]
+        if not _is_public_routable_ip(ip_addr):
+            raise ValueError(f"{label} resolves to a non-public IP address (blocked).")
+    return parsed.geturl()
+
+
+def _parse_content_disposition_filename(header_val: str | None) -> str:
+    raw = str(header_val or "").strip()
+    if not raw:
+        return ""
+    m_star = re.search(r"filename\*\s*=\s*UTF-8''([^;\r\n]+)", raw, flags=re.IGNORECASE)
+    if m_star:
+        return urllib.parse.unquote(m_star.group(1).strip().strip('"'))
+    m_plain = re.search(r'filename\s*=\s*"([^"]+)"', raw, flags=re.IGNORECASE)
+    if m_plain:
+        return m_plain.group(1).strip()
+    m_bare = re.search(r"filename\s*=\s*([^;\r\n]+)", raw, flags=re.IGNORECASE)
+    if m_bare:
+        return m_bare.group(1).strip().strip('"')
+    return ""
+
+
+def _resolve_upload_filename(
+    requested_name: str | None,
+    *,
+    file_name_hint: str = "",
+    cd_filename: str = "",
+    url_hint: str = "",
+    mime: str = "",
+) -> str:
+    url_base = ""
+    if url_hint:
+        try:
+            url_base = Path(urllib.parse.unquote(urllib.parse.urlparse(url_hint).path)).name
+        except Exception:
+            url_base = ""
+    candidates = [str(requested_name or "").strip(), str(file_name_hint or "").strip(), str(cd_filename or "").strip(), url_base]
+    chosen = next((Path(c.replace("\\", "/")).name for c in candidates if c), "")
+    fname = sanitize_filename(chosen or "upload")
+    if not Path(fname).suffix:
+        ext = ""
+        for cand in candidates[1:]:
+            sfx = Path(cand.replace("\\", "/")).suffix.lower()
+            if sfx and len(sfx) <= 10 and re.match(r"^\.[a-z0-9]+$", sfx):
+                ext = sfx
+                break
+        if not ext and mime and mime != "application/octet-stream":
+            ext = _MIME_TO_EXT.get(mime.lower()) or (mimetypes.guess_extension(mime.lower()) or "")
+        if ext:
+            fname = sanitize_filename(f"{fname}{ext}")
+    return fname
+
+
+class _SafeNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fetch_safe_https_bytes(
+    source_url: str,
+    max_bytes: int = MAX_MCP_URL_FETCH_BYTES,
+    *,
+    label: str = "source_url",
+) -> tuple[bytes, str, str]:
+    cur_url = source_url
+    opener = urllib.request.build_opener(_SafeNoRedirect)
+    for _ in range(5):
+        safe_url = _assert_safe_https_url(cur_url, label=label)
+        req = urllib.request.Request(safe_url, headers={"User-Agent": "filelock-mcp/1.0"})
+        try:
+            with opener.open(req, timeout=20) as resp:
+                ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip()
+                cd_name = _parse_content_disposition_filename(resp.headers.get("Content-Disposition"))
+                cl_raw = str(resp.headers.get("Content-Length") or "").strip()
+                if cl_raw.isdigit() and int(cl_raw) > max_bytes:
+                    raise ValueError(f"Remote file exceeds {max_bytes // (1024 * 1024)} MB limit.")
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"Remote file exceeds {max_bytes // (1024 * 1024)} MB limit.")
+                    chunks.append(chunk)
+                return b"".join(chunks), ctype, cd_name
+        except urllib.error.HTTPError as exc:
+            if exc.code in (301, 302, 303, 307, 308):
+                loc = exc.headers.get("Location")
+                if not loc:
+                    raise ValueError(f"Redirect missing Location header while fetching {label}.") from exc
+                cur_url = urllib.parse.urljoin(safe_url, loc)
+                continue
+            raise ValueError(f"Failed to download {label} (HTTP {exc.code}).") from exc
+        except urllib.error.URLError as exc:
+            raise ValueError(f"Failed to download {label}.") from exc
+    raise ValueError(f"Too many redirects while fetching {label}.")
+
+
+def _decode_base64_payload(raw_b64: str) -> tuple[bytes, str]:
+    s = str(raw_b64 or "").strip()
+    mime_hint = ""
+    if s.startswith("data:") and ";base64," in s[:128]:
+        head, s = s.split(";base64,", 1)
+        mime_hint = head[5:].split(";", 1)[0].strip()
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        raise ValueError("content_base64 is empty.")
+    try:
+        data = base64.b64decode(s, validate=True)
+    except Exception as exc:
+        raise ValueError("content_base64 is not valid base64 data.") from exc
+    if len(data) > MAX_MCP_BASE64_BYTES:
+        raise ValueError(f"File exceeds {MAX_MCP_BASE64_BYTES // (1024 * 1024)} MB base64 upload limit. Use create_vault_upload_url instead.")
+    return data, mime_hint
+
+
+def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_url: str, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     uid = user["id"]
     vault = app_mod.VAULT_SERVICE
     auth = app_mod.AUTH_SERVICE
@@ -582,7 +873,124 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, name: str, 
             auto_sort=not bool(args.get("folder_id") or args.get("new_folder_name")),
             check_duplicates=False,
         )
-        return {"file": ingested["file"], "folder_name": ingested.get("folder_name")}
+        return {"file": ingested["file"], "folder_name": ingested.get("folder_name")}, []
+
+    if name == "upload_vault_file":
+        file_arg = args.get("file")
+        raw_b64 = args.get("content_base64")
+        src_url = args.get("source_url")
+        provided = sum(1 for v in (file_arg, raw_b64, src_url) if v not in (None, ""))
+        if provided != 1:
+            raise ValueError("Provide exactly one of file, content_base64, or source_url.")
+        file_name_hint = ""
+        file_mime_hint = ""
+        cd_filename = ""
+        url_hint = ""
+        if file_arg not in (None, ""):
+            if not isinstance(file_arg, dict) or not str(file_arg.get("download_url") or "").strip():
+                raise ValueError("file must be an object containing download_url (and file_id).")
+            dl_url = str(file_arg["download_url"]).strip()
+            file_name_hint = str(file_arg.get("file_name") or file_arg.get("name") or "").strip()
+            file_mime_hint = str(file_arg.get("mime_type") or "").strip()
+            data, mime_hint, cd_filename = _fetch_safe_https_bytes(dl_url, label="file.download_url")
+            url_hint = dl_url
+        elif raw_b64:
+            data, mime_hint = _decode_base64_payload(str(raw_b64))
+        else:
+            src_url_str = str(src_url).strip()
+            data, mime_hint, cd_filename = _fetch_safe_https_bytes(src_url_str, label="source_url")
+            url_hint = src_url_str
+        if not data:
+            raise ValueError("Uploaded file is empty.")
+        raw_mime = str(args.get("mime_type") or "").strip() or file_mime_hint or mime_hint
+        if raw_mime.lower() == "application/octet-stream":
+            raw_mime = ""
+        fname = _resolve_upload_filename(
+            args.get("name"),
+            file_name_hint=file_name_hint,
+            cd_filename=cd_filename,
+            url_hint=url_hint,
+            mime=raw_mime,
+        )
+        mime = raw_mime or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        ingested = vault.ingest_file(
+            uid,
+            fname,
+            data,
+            mime_type=mime,
+            source="mcp-upload",
+            target_folder_id=args.get("folder_id") or None,
+            new_folder_name=args.get("new_folder_name") or None,
+            auto_sort=bool(args.get("auto_sort", False)),
+            check_duplicates=False,
+        )
+        return {"file": ingested["file"], "folder_name": ingested.get("folder_name"), "bytes_uploaded": len(data)}, []
+
+    if name == "create_vault_upload_url":
+        fname = sanitize_filename(str(args["name"]))
+        ttl_min = max(1, min(60, int(args.get("ttl_minutes", 15))))
+        exp = time.time() + ttl_min * 60
+        ticket = _sign_upload_ticket(
+            app_mod,
+            {
+                "jti": secrets.token_urlsafe(12),
+                "uid": uid,
+                "name": fname,
+                "folder_id": args.get("folder_id") or None,
+                "new_folder_name": args.get("new_folder_name") or None,
+                "exp": exp,
+            },
+        )
+        upload_url = f"{mcp_base_url.rstrip('/')}/mcp-upload/{ticket}"
+        return {
+            "upload_url": upload_url,
+            "methods": ["PUT", "POST"],
+            "filename": fname,
+            "max_bytes": MAX_MCP_UPLOAD_TICKET_BYTES,
+            "expires_at": exp,
+            "instructions": "Send raw file bytes via HTTP PUT (or multipart POST with field 'file') to upload_url. Returns {file: {id, name, ...}}.",
+        }, []
+
+    if name == "generate_vault_qr_code":
+        if segno is None:
+            raise ValueError("QR generator (segno) is not installed.")
+        fid = str(args["file_id"])
+        meta = vault.get_file_row(uid, fid)
+        ttl = max(1, min(168, int(args.get("ttl_hours", 24))))
+        scale = max(4, min(14, int(args.get("scale", 8))))
+        info = vault.create_share_link(uid, fid, ttl)
+        share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
+        qr = segno.make(share_url, error="m")
+        buf = io.BytesIO()
+        qr.save(buf, kind="png", scale=scale, border=3)
+        png_bytes = buf.getvalue()
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+        out: dict[str, Any] = {
+            "file_id": fid,
+            "filename": meta["name"],
+            "share_url": share_url,
+            "share_id": info["share_id"],
+            "expires_at": info["expires_at"],
+            "qr_bytes": len(png_bytes),
+        }
+        if bool(args.get("save_to_vault", True)):
+            stem = Path(sanitize_filename(meta["name"])).stem or "file"
+            qr_name = f"{stem}_qr.png"
+            ing = vault.ingest_file(
+                uid,
+                qr_name,
+                png_bytes,
+                mime_type="image/png",
+                source="mcp-qr",
+                target_folder_id=meta.get("folder_id"),
+                auto_sort=False,
+                check_duplicates=False,
+            )
+            qr_share = vault.create_share_link(uid, ing["file"]["id"], ttl)
+            out["qr_file"] = ing["file"]
+            out["qr_share_url"] = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(qr_share['token'], safe='')}"
+        extra_blocks = [{"type": "image", "data": png_b64, "mimeType": "image/png"}]
+        return out, extra_blocks
 
     raise KeyError(f"Unknown tool: {name}")
 
@@ -605,6 +1013,7 @@ async def _handle_single_rpc(
     app_mod: Any,
     user: dict[str, Any],
     base_url: str,
+    mcp_base_url: str,
     payload: Any,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
@@ -654,12 +1063,20 @@ async def _handle_single_rpc(
         if not any(t["name"] == tname for t in TOOL_DEFINITIONS):
             return _jsonrpc_error(msg_id, -32602, f"Unknown tool: {tname}"), None
         try:
-            res = await run_in_threadpool(_execute_tool, app_mod, user, base_url, tname, targs)
+            raw_res = await run_in_threadpool(_execute_tool, app_mod, user, base_url, mcp_base_url, tname, targs)
+            if isinstance(raw_res, tuple) and len(raw_res) == 2:
+                res, extra_blocks = raw_res
+            else:
+                res, extra_blocks = raw_res, []
+            content_blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}
+            ]
+            content_blocks.extend(extra_blocks)
             return (
                 _jsonrpc_result(
                     msg_id,
                     {
-                        "content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}],
+                        "content": content_blocks,
                         "structuredContent": res,
                         "isError": False,
                     },
@@ -742,9 +1159,9 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
 
     try:
         raw_body = await request.body()
-        if len(raw_body) > 4 * 1024 * 1024:
+        if len(raw_body) > MAX_MCP_REQUEST_BODY_BYTES:
             return JSONResponse(
-                _jsonrpc_error(None, -32600, "Request body exceeds 4 MB limit."),
+                _jsonrpc_error(None, -32600, "Request body exceeds 16 MB limit."),
                 status_code=413,
                 headers=MCP_CORS_HEADERS,
             )
@@ -757,6 +1174,7 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
         )
 
     base_url = app_mod._get_base_url(request)
+    mcp_base_url = oauth_base_url(app_mod, request)
     negotiated_ver = request.headers.get("mcp-protocol-version") or None
 
     if isinstance(payload, list):
@@ -764,7 +1182,7 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             return JSONResponse(_jsonrpc_error(None, -32600, "Empty batch."), status_code=400, headers=MCP_CORS_HEADERS)
         responses: list[dict[str, Any]] = []
         for item in payload:
-            resp, ver = await _handle_single_rpc(app_mod, user, base_url, item)
+            resp, ver = await _handle_single_rpc(app_mod, user, base_url, mcp_base_url, item)
             if ver:
                 negotiated_ver = ver
             if resp is not None:
@@ -776,7 +1194,7 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             return Response(status_code=202, headers=resp_headers)
         return JSONResponse(responses, headers=resp_headers)
 
-    resp, ver = await _handle_single_rpc(app_mod, user, base_url, payload)
+    resp, ver = await _handle_single_rpc(app_mod, user, base_url, mcp_base_url, payload)
     if ver:
         negotiated_ver = ver
     resp_headers = dict(MCP_CORS_HEADERS)
@@ -785,3 +1203,103 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
     if resp is None:
         return Response(status_code=202, headers=resp_headers)
     return JSONResponse(resp, headers=resp_headers)
+
+
+async def handle_mcp_ticket_upload(app_mod: Any, request: Any) -> Response:
+    upload_cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "PUT, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Accept",
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if request.method.upper() == "OPTIONS":
+        return Response(status_code=204, headers=upload_cors)
+
+    ticket = request.path_params.get("ticket", "")
+    ctx = _verify_upload_ticket(app_mod, ticket)
+    if not ctx:
+        return JSONResponse({"error": "Invalid or expired upload URL."}, status_code=401, headers=upload_cors)
+
+    now = time.time()
+    jti = str(ctx["jti"])
+    with _USED_UPLOAD_LOCK:
+        stale = [k for k, exp in _USED_UPLOAD_JTIS.items() if exp <= now]
+        for k in stale:
+            _USED_UPLOAD_JTIS.pop(k, None)
+        if jti in _USED_UPLOAD_JTIS:
+            return JSONResponse({"error": "This upload URL has already been used."}, status_code=409, headers=upload_cors)
+
+    ctype = request.headers.get("content-type", "").lower()
+    is_multipart = request.method.upper() == "POST" and "multipart/form-data" in ctype
+    cl_raw = request.headers.get("content-length", "").strip()
+    cl_limit = MAX_MCP_UPLOAD_TICKET_BYTES + (2 * 1024 * 1024 if is_multipart else 0)
+    if cl_raw.isdigit() and int(cl_raw) > cl_limit:
+        return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
+
+    data = b""
+    mime_hint = ""
+    if is_multipart:
+        form = await request.form()
+        uf = form.get("file")
+        if uf is None or not hasattr(uf, "read"):
+            file_items = [v for _, v in form.multi_items() if hasattr(v, "read")]
+            if len(file_items) == 1:
+                uf = file_items[0]
+        if uf is None or not hasattr(uf, "read"):
+            return JSONResponse({"error": "Multipart upload requires a 'file' field."}, status_code=400, headers=upload_cors)
+        try:
+            data = await uf.read(MAX_MCP_UPLOAD_TICKET_BYTES + 1)
+            mime_hint = str(getattr(uf, "content_type", "") or "").strip()
+        finally:
+            try:
+                await uf.close()
+            except Exception:
+                pass
+    else:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_MCP_UPLOAD_TICKET_BYTES:
+                return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        mime_hint = ctype.split(";", 1)[0].strip()
+
+    if not data:
+        return JSONResponse({"error": "Upload body is empty."}, status_code=400, headers=upload_cors)
+    if len(data) > MAX_MCP_UPLOAD_TICKET_BYTES:
+        return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
+
+    with _USED_UPLOAD_LOCK:
+        if jti in _USED_UPLOAD_JTIS:
+            return JSONResponse({"error": "This upload URL has already been used."}, status_code=409, headers=upload_cors)
+        _USED_UPLOAD_JTIS[jti] = float(ctx.get("exp", now + 900))
+
+    fname = sanitize_filename(str(ctx["name"]))
+    mime = mime_hint if mime_hint and mime_hint != "application/octet-stream" else (mimetypes.guess_type(fname)[0] or "application/octet-stream")
+    try:
+        ingested = await run_in_threadpool(
+            lambda: app_mod.VAULT_SERVICE.ingest_file(
+                str(ctx["uid"]),
+                fname,
+                data,
+                mime_type=mime,
+                source="mcp-upload",
+                target_folder_id=ctx.get("folder_id") or None,
+                new_folder_name=ctx.get("new_folder_name") or None,
+                auto_sort=False,
+                check_duplicates=False,
+            )
+        )
+        return JSONResponse(
+            {"uploaded": True, "file": ingested["file"], "bytes_uploaded": len(data)},
+            status_code=201,
+            headers=upload_cors,
+        )
+    except Exception as exc:
+        return JSONResponse({"error": f"Upload failed: {exc}"}, status_code=400, headers=upload_cors)

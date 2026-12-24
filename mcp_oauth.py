@@ -191,7 +191,7 @@ def _render_authorize_html(
       <ul>
         <li>List, search, rename, move, summarize &amp; re-sort Vault files</li>
         <li>Convert, compress, expand, merge, Markdown &amp; DigiLocker checks</li>
-        <li>Create temporary share links &amp; save new text notes</li>
+        <li>Upload files, create temporary share links/QR codes &amp; save notes</li>
       </ul>
       <strong style="display:block;margin-top:8px;">Never allowed:</strong>
       <ul>

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import re
@@ -10,6 +11,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+
+from unittest.mock import patch
 
 import httpx
 import pymupdf
@@ -150,7 +153,7 @@ class TestRemoteMCP(unittest.TestCase):
         tl = self._rpc(self.client_a, ta["token"], {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         tools = tl["result"]["tools"]
         names = {t["name"] for t in tools}
-        self.assertEqual(len(names), 15)
+        self.assertEqual(len(names), 18)
         for t in tools:
             self.assertNotIn("lock", t["name"].replace("digilocker", ""))
             self.assertNotIn("delete", t["name"])
@@ -213,6 +216,132 @@ class TestRemoteMCP(unittest.TestCase):
         sh = call_a("create_vault_share_link", {"file_id": up_pdf["id"], "ttl_hours": 12})
         self.assertIn("/api/share/v/", sh["share_url"])
 
+        # New: upload_vault_file schema advertises ChatGPT openai/fileParams
+        up_tool = next(t for t in tools if t["name"] == "upload_vault_file")
+        self.assertEqual(up_tool.get("_meta", {}).get("openai/fileParams"), ["file"])
+        self.assertIn("file", up_tool["inputSchema"]["properties"])
+        self.assertNotIn("name", up_tool["inputSchema"].get("required", []))
+
+        # New: upload_vault_file via base64 + ChatGPT fileParams + SSRF rejection (with URL redaction)
+        raw_pdf = _make_pdf_bytes("Uploaded via MCP base64!")
+        up_b64 = call_a(
+            "upload_vault_file",
+            {"name": "chat_attached.pdf", "content_base64": base64.b64encode(raw_pdf).decode("ascii")},
+        )
+        self.assertEqual(up_b64["file"]["name"], "chat_attached.pdf")
+        self.assertEqual(up_b64["bytes_uploaded"], len(raw_pdf))
+
+        import remote_mcp
+        with patch.object(
+            remote_mcp,
+            "_fetch_safe_https_bytes",
+            return_value=(raw_pdf, "application/pdf", ""),
+        ) as mock_fetch:
+            up_fp = call_a(
+                "upload_vault_file",
+                {
+                    "file": {
+                        "download_url": "https://files.oaiusercontent.com/file-abc?sig=TOPSECRET",
+                        "file_id": "file_abc123",
+                        "file_name": "CGL-syllabus-1696.pdf",
+                        "mime_type": "application/pdf",
+                    }
+                },
+            )
+            mock_fetch.assert_called_once()
+            self.assertEqual(up_fp["file"]["name"], "CGL-syllabus-1696.pdf")
+            self.assertEqual(up_fp["bytes_uploaded"], len(raw_pdf))
+            self.assertNotIn("TOPSECRET", json.dumps(up_fp))
+
+        fp_multi_err = self._rpc(
+            self.client_a,
+            ta["token"],
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "upload_vault_file",
+                    "arguments": {
+                        "file": {"download_url": "https://files.oaiusercontent.com/a", "file_id": "f1"},
+                        "content_base64": base64.b64encode(raw_pdf).decode("ascii"),
+                    },
+                },
+            },
+        ).json()["result"]
+        self.assertTrue(fp_multi_err["isError"])
+
+        fp_ssrf_err = self._rpc(
+            self.client_a,
+            ta["token"],
+            {
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "tools/call",
+                "params": {
+                    "name": "upload_vault_file",
+                    "arguments": {
+                        "file": {"download_url": "https://127.0.0.1/secret?sig=TOPSECRET", "file_id": "f2"},
+                    },
+                },
+            },
+        ).json()["result"]
+        self.assertTrue(fp_ssrf_err["isError"])
+        self.assertNotIn("TOPSECRET", json.dumps(fp_ssrf_err))
+
+        ssrf_err = self._rpc(
+            self.client_a,
+            ta["token"],
+            {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "upload_vault_file", "arguments": {"name": "bad.pdf", "source_url": "https://127.0.0.1/secret.pdf"}}},
+        ).json()["result"]
+        self.assertTrue(ssrf_err["isError"])
+
+        http_err = self._rpc(
+            self.client_a,
+            ta["token"],
+            {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "upload_vault_file", "arguments": {"name": "bad.pdf", "source_url": "http://example.com/a.pdf"}}},
+        ).json()["result"]
+        self.assertTrue(http_err["isError"])
+
+        # New: create_vault_upload_url -> single-use PUT + multipart POST + replay rejected (409)
+        ticket_info = call_a("create_vault_upload_url", {"name": "large_doc.pdf", "ttl_minutes": 10})
+        self.assertIn("/mcp-upload/", ticket_info["upload_url"])
+        up_path = "/" + ticket_info["upload_url"].split("://", 1)[1].split("/", 1)[1]
+        put_ok = self.client_a.put(up_path, content=raw_pdf, headers={"Content-Type": "application/pdf"})
+        self.assertEqual(put_ok.status_code, 201, put_ok.text)
+        self.assertEqual(put_ok.json()["file"]["name"], "large_doc.pdf")
+        put_replay = self.client_a.put(up_path, content=raw_pdf, headers={"Content-Type": "application/pdf"})
+        self.assertEqual(put_replay.status_code, 409)
+
+        ticket_info_post = call_a("create_vault_upload_url", {"name": "mp_doc.pdf", "ttl_minutes": 10})
+        up_path_post = "/" + ticket_info_post["upload_url"].split("://", 1)[1].split("/", 1)[1]
+        too_big = self.client_a.put(
+            up_path_post,
+            content=b"x",
+            headers={"Content-Type": "application/pdf", "Content-Length": str(30 * 1024 * 1024)},
+        )
+        self.assertEqual(too_big.status_code, 413)
+        post_ok = self.client_a.post(up_path_post, files={"file": ("mp_doc.pdf", raw_pdf, "application/pdf")})
+        self.assertEqual(post_ok.status_code, 201, post_ok.text)
+        self.assertEqual(post_ok.json()["file"]["name"], "mp_doc.pdf")
+
+        # New: generate_vault_qr_code returns inline PNG image + share URLs
+        qr_rpc = self._rpc(
+            self.client_a,
+            ta["token"],
+            {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "generate_vault_qr_code", "arguments": {"file_id": up_b64["file"]["id"], "ttl_hours": 12}}},
+        )
+        self.assertEqual(qr_rpc.status_code, 200, qr_rpc.text)
+        qr_res = qr_rpc.json()["result"]
+        self.assertFalse(qr_res["isError"], qr_res)
+        self.assertIn("/api/share/v/", qr_res["structuredContent"]["share_url"])
+        self.assertIn("/api/share/v/", qr_res["structuredContent"]["qr_share_url"])
+        img_blocks = [b for b in qr_res["content"] if b.get("type") == "image"]
+        self.assertEqual(len(img_blocks), 1)
+        self.assertEqual(img_blocks[0]["mimeType"], "image/png")
+        qr_png = base64.b64decode(img_blocks[0]["data"])
+        self.assertTrue(qr_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
         # Isolation: user B cannot see or touch user A's files
         rb_list = self._rpc(
             self.client_b,
@@ -257,7 +386,9 @@ class TestRemoteMCP(unittest.TestCase):
                             init = await session.initialize()
                             self.assertEqual(init.server_info.name, "filelock-cloud")
                             tools = await session.list_tools()
-                            self.assertEqual(len(tools.tools), 15)
+                            self.assertEqual(len(tools.tools), 18)
+                            sdk_up = next(t for t in tools.tools if t.name == "upload_vault_file")
+                            self.assertEqual((sdk_up.meta or {}).get("openai/fileParams"), ["file"])
                             res = await session.call_tool(
                                 "create_vault_file_from_text",
                                 {"name": "interop.md", "content": "Official MCP client OK"},
