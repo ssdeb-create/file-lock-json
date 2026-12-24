@@ -59,6 +59,7 @@ from file_lock import (
 )
 from mailer import EmailConfigError, EmailDeliveryError, EmailService
 import ai_sorter
+import mcp_oauth
 import remote_mcp
 import scanner_bridge
 from vault_service import MAX_VAULT_FILE_BYTES, VaultError, VaultService
@@ -5648,6 +5649,31 @@ async def api_mcp_endpoint(request):
     return await remote_mcp.handle_mcp_request(_sys.modules[__name__], request)
 
 
+async def oauth_protected_resource_metadata(request):
+    import sys as _sys
+    return await mcp_oauth.handle_protected_resource_metadata(_sys.modules[__name__], request)
+
+
+async def oauth_authorization_server_metadata(request):
+    import sys as _sys
+    return await mcp_oauth.handle_authorization_server_metadata(_sys.modules[__name__], request)
+
+
+async def oauth_register_endpoint(request):
+    import sys as _sys
+    return await mcp_oauth.handle_register(_sys.modules[__name__], request)
+
+
+async def oauth_authorize_endpoint(request):
+    import sys as _sys
+    return await mcp_oauth.handle_authorize(_sys.modules[__name__], request)
+
+
+async def oauth_token_endpoint(request):
+    import sys as _sys
+    return await mcp_oauth.handle_token(_sys.modules[__name__], request)
+
+
 routes = [
     Route("/", home, methods=["GET"]),
     Route("/verify-email", verify_email_redirect, methods=["GET"]),
@@ -5724,6 +5750,12 @@ routes = [
     Route("/api/mcp/tokens", api_mcp_create_token, methods=["POST"]),
     Route("/api/mcp/tokens/{token_id}", api_mcp_revoke_token, methods=["DELETE"]),
     Route("/mcp", api_mcp_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
+    Route("/.well-known/oauth-protected-resource", oauth_protected_resource_metadata, methods=["GET", "OPTIONS"]),
+    Route("/.well-known/oauth-protected-resource/mcp", oauth_protected_resource_metadata, methods=["GET", "OPTIONS"]),
+    Route("/.well-known/oauth-authorization-server", oauth_authorization_server_metadata, methods=["GET", "OPTIONS"]),
+    Route("/oauth/register", oauth_register_endpoint, methods=["POST", "OPTIONS"]),
+    Route("/oauth/authorize", oauth_authorize_endpoint, methods=["GET", "POST"]),
+    Route("/oauth/token", oauth_token_endpoint, methods=["POST", "OPTIONS"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
 
@@ -5791,7 +5823,15 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         if hostname not in _ALLOWED_HOSTNAMES:
             return JSONResponse({"error": "Blocked untrusted Host header."}, status_code=403)
 
-        if path == "/mcp":
+        if path in (
+            "/mcp",
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+            "/oauth/register",
+            "/oauth/authorize",
+            "/oauth/token",
+        ):
             return await call_next(request)
 
         origin = request.headers.get("origin", "").strip()

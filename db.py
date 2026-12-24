@@ -474,6 +474,43 @@ class Database:
                 )
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_user ON mcp_tokens(user_id)",
+                f"""
+                CREATE TABLE IF NOT EXISTS oauth_clients (
+                    client_id TEXT PRIMARY KEY,
+                    client_name TEXT NOT NULL,
+                    redirect_uris_json TEXT NOT NULL,
+                    auth_method TEXT NOT NULL DEFAULT 'none',
+                    client_secret_hash TEXT,
+                    created_at {double_type} NOT NULL
+                )
+                """,
+                f"""
+                CREATE TABLE IF NOT EXISTS oauth_codes (
+                    code_hash TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    redirect_uri TEXT NOT NULL,
+                    code_challenge TEXT NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'mcp',
+                    resource TEXT,
+                    expires_at {double_type} NOT NULL,
+                    used {bool_type} NOT NULL DEFAULT {bool_false}
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_oauth_codes_exp ON oauth_codes(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    mcp_token_id TEXT NOT NULL REFERENCES mcp_tokens(id) ON DELETE CASCADE,
+                    scope TEXT NOT NULL DEFAULT 'mcp',
+                    created_at {double_type} NOT NULL,
+                    expires_at {double_type} NOT NULL,
+                    revoked {bool_type} NOT NULL DEFAULT {bool_false}
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_oauth_rt_exp ON oauth_refresh_tokens(expires_at)",
             ]
 
             with self.connection() as conn:

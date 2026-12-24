@@ -703,21 +703,29 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             headers=headers,
         )
 
+    from mcp_oauth import oauth_base_url
+    rm_url = f"{oauth_base_url(app_mod, request)}/.well-known/oauth-protected-resource/mcp"
     auth_hdr = request.headers.get("authorization", "").strip()
     token = ""
     if auth_hdr.lower().startswith("bearer "):
         token = auth_hdr[7:].strip()
     if not token:
-        headers = {**MCP_CORS_HEADERS, "WWW-Authenticate": 'Bearer realm="filelock-mcp"'}
+        headers = {
+            **MCP_CORS_HEADERS,
+            "WWW-Authenticate": f'Bearer realm="filelock-mcp", resource_metadata="{rm_url}"',
+        }
         return JSONResponse(
-            _jsonrpc_error(None, -32001, "Missing Bearer MCP token. Create one in File Studio -> AI Connectors."),
+            _jsonrpc_error(None, -32001, "Missing Bearer MCP token. Authorize via OAuth or create one in File Studio -> AI Connectors."),
             status_code=401,
             headers=headers,
         )
 
     user = await run_in_threadpool(app_mod.AUTH_SERVICE.get_user_by_mcp_token, token)
     if not user:
-        headers = {**MCP_CORS_HEADERS, "WWW-Authenticate": 'Bearer realm="filelock-mcp", error="invalid_token"'}
+        headers = {
+            **MCP_CORS_HEADERS,
+            "WWW-Authenticate": f'Bearer realm="filelock-mcp", error="invalid_token", resource_metadata="{rm_url}"',
+        }
         return JSONResponse(
             _jsonrpc_error(None, -32001, "Invalid or revoked MCP token."),
             status_code=401,
