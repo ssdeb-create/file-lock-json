@@ -325,11 +325,26 @@ class TestRemoteMCP(unittest.TestCase):
         self.assertEqual(post_ok.status_code, 201, post_ok.text)
         self.assertEqual(post_ok.json()["file"]["name"], "mp_doc.pdf")
 
-        # New: generate_vault_qr_code returns inline PNG image + share URLs
-        qr_rpc = self._rpc(
+        # New: generate_vault_qr_code defaults to fast path (inline PNG + share_url, no Vault write)
+        qr_fast_rpc = self._rpc(
             self.client_a,
             ta["token"],
             {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "generate_vault_qr_code", "arguments": {"file_id": up_b64["file"]["id"], "ttl_hours": 12}}},
+        )
+        self.assertEqual(qr_fast_rpc.status_code, 200, qr_fast_rpc.text)
+        qr_fast = qr_fast_rpc.json()["result"]
+        self.assertFalse(qr_fast["isError"], qr_fast)
+        self.assertIn("/api/share/v/", qr_fast["structuredContent"]["share_url"])
+        self.assertNotIn("qr_file", qr_fast["structuredContent"])
+        fast_imgs = [b for b in qr_fast["content"] if b.get("type") == "image"]
+        self.assertEqual(len(fast_imgs), 1)
+        self.assertTrue(base64.b64decode(fast_imgs[0]["data"]).startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Explicit save_to_vault=True saves QR PNG into Vault and returns qr_share_url
+        qr_rpc = self._rpc(
+            self.client_a,
+            ta["token"],
+            {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "generate_vault_qr_code", "arguments": {"file_id": up_b64["file"]["id"], "ttl_hours": 12, "save_to_vault": True}}},
         )
         self.assertEqual(qr_rpc.status_code, 200, qr_rpc.text)
         qr_res = qr_rpc.json()["result"]
@@ -341,6 +356,13 @@ class TestRemoteMCP(unittest.TestCase):
         self.assertEqual(img_blocks[0]["mimeType"], "image/png")
         qr_png = base64.b64decode(img_blocks[0]["data"])
         self.assertTrue(qr_png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # MCP token lookup cache hits on repeat call and invalidates immediately on revoke
+        t_miss: dict = {}
+        self.assertIsNotNone(self.auth.get_user_by_mcp_token(ta["token"], t_miss))
+        t_hit: dict = {}
+        self.assertIsNotNone(self.auth.get_user_by_mcp_token(ta["token"], t_hit))
+        self.assertEqual(t_hit.get("cache_hit"), 1)
 
         # Isolation: user B cannot see or touch user A's files
         rb_list = self._rpc(

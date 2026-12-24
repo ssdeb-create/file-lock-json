@@ -150,6 +150,9 @@ class AuthRetentionService:
         self._session_cache_lock = threading.Lock()
         # Maps token_hash -> (cache_exp_monotonic, session_exp_epoch, user_dict)
         self._session_cache: dict[str, tuple[float, float, dict[str, Any]]] = {}
+        self._mcp_token_cache_lock = threading.Lock()
+        # Maps token_hash -> (cache_exp_monotonic, token_id, user_dict)
+        self._mcp_token_cache: dict[str, tuple[float, str, dict[str, Any]]] = {}
         if self._master_secret_bytes:
             self._pw_key = _derive_subkey(self._master_secret_bytes, b"lfc-password-enc-v1")
             self._file_key = _derive_subkey(self._master_secret_bytes, b"lfc-retained-file-enc-v1")
@@ -420,6 +423,10 @@ class AuthRetentionService:
             stale_keys = [k for k, v in self._session_cache.items() if v[2].get("id") == user_id]
             for k in stale_keys:
                 self._session_cache.pop(k, None)
+        with self._mcp_token_cache_lock:
+            stale_mcp = [k for k, v in self._mcp_token_cache.items() if v[2].get("id") == user_id]
+            for k in stale_mcp:
+                self._mcp_token_cache.pop(k, None)
 
     def authenticate_login(
         self,
@@ -657,13 +664,36 @@ class AuthRetentionService:
             "UPDATE mcp_tokens SET revoked = ? WHERE id = ? AND user_id = ? AND revoked = ?",
             (True, token_id, user_id, False),
         )
+        with self._mcp_token_cache_lock:
+            stale = [k for k, v in self._mcp_token_cache.items() if v[1] == token_id]
+            for k in stale:
+                self._mcp_token_cache.pop(k, None)
         return rc > 0
 
-    def get_user_by_mcp_token(self, raw_token: str) -> dict[str, Any] | None:
+    def get_user_by_mcp_token(
+        self,
+        raw_token: str,
+        timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        t_start = time.perf_counter()
         tok = (raw_token or "").strip()
         if not tok.startswith("lfc_mcp_") or len(tok) < 24 or not self.is_ready():
             return None
         th = self._hash_token(tok)
+        mono_now = time.monotonic()
+
+        if SESSION_CACHE_TTL_SECONDS > 0:
+            with self._mcp_token_cache_lock:
+                cached = self._mcp_token_cache.get(th)
+                if cached is not None:
+                    cache_exp_mono, _tid, cached_user = cached
+                    if cache_exp_mono > mono_now:
+                        if timings is not None:
+                            timings["cache_hit"] = 1
+                            timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
+                        return dict(cached_user)
+                    self._mcp_token_cache.pop(th, None)
+
         row = self.db.fetchone(
             """
             SELECT t.id AS token_id, t.last_used_at, t.revoked, u.id, u.email, u.is_verified, u.created_at
@@ -675,20 +705,45 @@ class AuthRetentionService:
             (th,),
         )
         if not row or bool(row.get("revoked")) or not bool(row.get("is_verified")):
+            if timings is not None:
+                timings["cache_hit"] = 0
+                timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
             return None
+
         now = time.time()
         last_used = row.get("last_used_at")
-        if last_used is None or (now - float(last_used)) >= 60.0:
-            try:
-                self.db.execute("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?", (now, row["token_id"]))
-            except Exception:
-                pass
-        return {
+        token_id = row["token_id"]
+        if last_used is None or (now - float(last_used)) >= 300.0:
+            def _touch() -> None:
+                try:
+                    self.db.execute("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?", (now, token_id))
+                except Exception:
+                    pass
+
+            if self.db.backend == "postgres":
+                threading.Thread(target=_touch, name="mcp-touch-last-used", daemon=True).start()
+            else:
+                _touch()
+
+        user_obj = {
             "id": row["id"],
             "email": row["email"],
             "is_verified": bool(row["is_verified"]),
             "created_at": float(row["created_at"]),
         }
+        if SESSION_CACHE_TTL_SECONDS > 0:
+            with self._mcp_token_cache_lock:
+                if len(self._mcp_token_cache) > 1024:
+                    exp_keys = [k for k, v in self._mcp_token_cache.items() if v[0] <= mono_now]
+                    for k in exp_keys:
+                        self._mcp_token_cache.pop(k, None)
+                    if len(self._mcp_token_cache) > 1024:
+                        self._mcp_token_cache.clear()
+                self._mcp_token_cache[th] = (mono_now + SESSION_CACHE_TTL_SECONDS, str(token_id), dict(user_obj))
+        if timings is not None:
+            timings["cache_hit"] = 0
+            timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
+        return dict(user_obj)
 
     def send_forgot_password(self, raw_email: str, base_url: str) -> dict[str, Any]:
         self._require_ready()

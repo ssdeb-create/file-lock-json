@@ -432,6 +432,7 @@ class VaultService:
         auto_sort: bool = True,
         check_duplicates: bool = True,
         existing_folders: list[dict[str, Any]] | None = None,
+        skip_extract: bool = False,
     ) -> dict[str, Any]:
         """
         Optimized single-pass ingestion:
@@ -452,7 +453,13 @@ class VaultService:
         file_size = len(data)
         content_hash = hashlib.sha256(data).hexdigest()
 
-        folders_cache = list(existing_folders) if existing_folders is not None else self.list_folders(user_id)
+        need_folders = bool(auto_sort or target_folder_id or new_folder_name or check_duplicates or not skip_extract)
+        if existing_folders is not None:
+            folders_cache = list(existing_folders)
+        elif need_folders:
+            folders_cache = self.list_folders(user_id)
+        else:
+            folders_cache = []
         folders_by_id = {f["id"]: f for f in folders_cache}
         folders_by_lower = {f["name"].strip().lower(): f for f in folders_cache}
 
@@ -527,67 +534,73 @@ class VaultService:
                 confidence = 1.0
                 engine = "sha256"
 
-        # Single extraction pass (never twice!)
-        te0 = time.perf_counter()
-        extracted = ai_sorter.extract_file_content(
-            clean_name,
-            mime,
-            data,
-            max_chars=6000 if (auto_sort and not folder_obj) else 2500,
-        )
-        t_extract = (time.perf_counter() - te0) * 1000.0
-
-        if not folder_obj and auto_sort:
-            tc0 = time.perf_counter()
-            decision = ai_sorter.classify_file(
+        # Single extraction pass (skipped on fast-path uploads when classification isn't needed)
+        raw_excerpt_for_cache = ""
+        excerpt_enc: bytes | None = None
+        if skip_extract and not (not folder_obj and auto_sort):
+            t_extract = 0.0
+        else:
+            te0 = time.perf_counter()
+            extracted = ai_sorter.extract_file_content(
                 clean_name,
                 mime,
-                file_size,
-                extracted["excerpt"],
-                folders_cache,
-                image_data_url=extracted["image_data_url"],
+                data,
+                max_chars=6000 if (auto_sort and not folder_obj) else 2500,
             )
-            t_classify = (time.perf_counter() - tc0) * 1000.0
-            clean_fname = _safe_folder_name(decision["folder"])
-            existing_f = folders_by_lower.get(clean_fname.lower())
-            if existing_f:
-                folder_obj = existing_f
-            else:
-                now_f = time.time()
-                pending_new_folder = {
-                    "id": secrets.token_urlsafe(12),
-                    "name": clean_fname,
-                    "description": str(decision.get("folderDescription") or "")[:240],
-                    "color": secrets.choice(ALLOWED_COLORS),
-                    "created_by_ai": bool(decision.get("isNewFolder", True)),
-                    "parent_id": None,
-                    "created_at": now_f,
-                    "updated_at": now_f,
-                }
-                folder_obj = pending_new_folder
-                created_folder = True
-            summary = decision.get("summary") or ""
-            key_points = decision.get("keyPoints") or []
-            tags = decision.get("tags") or []
-            reason = decision.get("reason") or ""
-            confidence = decision.get("confidence")
-            engine = decision.get("engine") or "local-smart"
-        else:
-            s_out, kp_out, tag_out = ai_sorter._extractive_summary(clean_name, mime, extracted["excerpt"], max_summary_len=210)
-            summary = s_out
-            key_points = kp_out
-            tags = tag_out
+            t_extract = (time.perf_counter() - te0) * 1000.0
 
-        # Release extracted buffers early, saving encrypted excerpt for instant Re-sort/Summarize
-        raw_excerpt_for_cache = extracted["excerpt"][:4000]
-        del extracted
+            if not folder_obj and auto_sort:
+                tc0 = time.perf_counter()
+                decision = ai_sorter.classify_file(
+                    clean_name,
+                    mime,
+                    file_size,
+                    extracted["excerpt"],
+                    folders_cache,
+                    image_data_url=extracted["image_data_url"],
+                )
+                t_classify = (time.perf_counter() - tc0) * 1000.0
+                clean_fname = _safe_folder_name(decision["folder"])
+                existing_f = folders_by_lower.get(clean_fname.lower())
+                if existing_f:
+                    folder_obj = existing_f
+                else:
+                    now_f = time.time()
+                    pending_new_folder = {
+                        "id": secrets.token_urlsafe(12),
+                        "name": clean_fname,
+                        "description": str(decision.get("folderDescription") or "")[:240],
+                        "color": secrets.choice(ALLOWED_COLORS),
+                        "created_by_ai": bool(decision.get("isNewFolder", True)),
+                        "parent_id": None,
+                        "created_at": now_f,
+                        "updated_at": now_f,
+                    }
+                    folder_obj = pending_new_folder
+                    created_folder = True
+                summary = decision.get("summary") or ""
+                key_points = decision.get("keyPoints") or []
+                tags = decision.get("tags") or []
+                reason = decision.get("reason") or ""
+                confidence = decision.get("confidence")
+                engine = decision.get("engine") or "local-smart"
+            else:
+                s_out, kp_out, tag_out = ai_sorter._extractive_summary(clean_name, mime, extracted["excerpt"], max_summary_len=210)
+                summary = s_out
+                key_points = kp_out
+                tags = tag_out
+
+            # Release extracted buffers early, saving encrypted excerpt for instant Re-sort/Summarize
+            raw_excerpt_for_cache = extracted["excerpt"][:4000]
+            del extracted
 
         # Encrypt & upload payload
         tu0 = time.perf_counter()
         file_id = secrets.token_urlsafe(12)
         nonce, ct = self._encrypt(user_id, file_id, data)
         del data
-        excerpt_enc = self._encrypt_excerpt(user_id, file_id, raw_excerpt_for_cache)
+        if raw_excerpt_for_cache:
+            excerpt_enc = self._encrypt_excerpt(user_id, file_id, raw_excerpt_for_cache)
         storage_backend, storage_key, db_blob = self.storage.put_encrypted(user_id, file_id, ct)
         del ct
         t_upload = (time.perf_counter() - tu0) * 1000.0
@@ -1408,8 +1421,11 @@ class VaultService:
         user_id: str,
         vault_file_id: str,
         ttl_hours: int = SHARE_LINK_DEFAULT_TTL_HOURS,
+        *,
+        verify_file: bool = True,
     ) -> dict[str, Any]:
-        self.get_file_row(user_id, vault_file_id)
+        if verify_file:
+            self.get_file_row(user_id, vault_file_id)
         raw_token = secrets.token_urlsafe(32)
         tok_hash = _hash_token(raw_token)
         sid = secrets.token_urlsafe(12)

@@ -347,7 +347,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "generate_vault_qr_code",
         "description": (
             "Generate a scannable Share Link QR code PNG for a Vault file. Creates an expiring download link "
-            "(1-168 hours), optionally saves the QR PNG into Vault, and returns the PNG inline as an image block."
+            "(1-168 hours) and returns the PNG inline as an image block. Set `save_to_vault=true` only if the user "
+            "explicitly wants the QR PNG saved in Vault (defaults to false for speed)."
         ),
         "inputSchema": {
             "type": "object",
@@ -355,7 +356,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "file_id": {"type": "string"},
                 "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 168, "default": 24},
                 "scale": {"type": "integer", "minimum": 4, "maximum": 14, "default": 8},
-                "save_to_vault": {"type": "boolean", "default": True},
+                "save_to_vault": {"type": "boolean", "default": False},
             },
             "required": ["file_id"],
             "additionalProperties": False,
@@ -415,6 +416,7 @@ def _save_job_output_to_vault(
         target_folder_id=folder_id,
         auto_sort=False,
         check_duplicates=False,
+        skip_extract=True,
     )
     return {
         "file": ingested["file"],
@@ -913,6 +915,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             mime=raw_mime,
         )
         mime = raw_mime or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        auto_sort = bool(args.get("auto_sort", False))
         ingested = vault.ingest_file(
             uid,
             fname,
@@ -921,8 +924,9 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             source="mcp-upload",
             target_folder_id=args.get("folder_id") or None,
             new_folder_name=args.get("new_folder_name") or None,
-            auto_sort=bool(args.get("auto_sort", False)),
+            auto_sort=auto_sort,
             check_duplicates=False,
+            skip_extract=not auto_sort,
         )
         return {"file": ingested["file"], "folder_name": ingested.get("folder_name"), "bytes_uploaded": len(data)}, []
 
@@ -958,7 +962,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
         meta = vault.get_file_row(uid, fid)
         ttl = max(1, min(168, int(args.get("ttl_hours", 24))))
         scale = max(4, min(14, int(args.get("scale", 8))))
-        info = vault.create_share_link(uid, fid, ttl)
+        info = vault.create_share_link(uid, fid, ttl, verify_file=False)
         share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
         qr = segno.make(share_url, error="m")
         buf = io.BytesIO()
@@ -973,7 +977,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             "expires_at": info["expires_at"],
             "qr_bytes": len(png_bytes),
         }
-        if bool(args.get("save_to_vault", True)):
+        if bool(args.get("save_to_vault", False)):
             stem = Path(sanitize_filename(meta["name"])).stem or "file"
             qr_name = f"{stem}_qr.png"
             ing = vault.ingest_file(
@@ -985,8 +989,9 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 target_folder_id=meta.get("folder_id"),
                 auto_sort=False,
                 check_duplicates=False,
+                skip_extract=True,
             )
-            qr_share = vault.create_share_link(uid, ing["file"]["id"], ttl)
+            qr_share = vault.create_share_link(uid, ing["file"]["id"], ttl, verify_file=False)
             out["qr_file"] = ing["file"]
             out["qr_share_url"] = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(qr_share['token'], safe='')}"
         extra_blocks = [{"type": "image", "data": png_b64, "mimeType": "image/png"}]
@@ -1137,7 +1142,10 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             headers=headers,
         )
 
-    user = await run_in_threadpool(app_mod.AUTH_SERVICE.get_user_by_mcp_token, token)
+    t_req = time.perf_counter()
+    auth_timings: dict[str, Any] = {}
+    user = await run_in_threadpool(app_mod.AUTH_SERVICE.get_user_by_mcp_token, token, auth_timings)
+    auth_ms = (time.perf_counter() - t_req) * 1000.0
     if not user:
         headers = {
             **MCP_CORS_HEADERS,
@@ -1176,10 +1184,12 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
     base_url = app_mod._get_base_url(request)
     mcp_base_url = oauth_base_url(app_mod, request)
     negotiated_ver = request.headers.get("mcp-protocol-version") or None
+    cache_hit = int(auth_timings.get("cache_hit", 0))
 
     if isinstance(payload, list):
         if not payload:
             return JSONResponse(_jsonrpc_error(None, -32600, "Empty batch."), status_code=400, headers=MCP_CORS_HEADERS)
+        t_exec = time.perf_counter()
         responses: list[dict[str, Any]] = []
         for item in payload:
             resp, ver = await _handle_single_rpc(app_mod, user, base_url, mcp_base_url, item)
@@ -1187,6 +1197,13 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
                 negotiated_ver = ver
             if resp is not None:
                 responses.append(resp)
+        exec_ms = (time.perf_counter() - t_exec) * 1000.0
+        total_ms = (time.perf_counter() - t_req) * 1000.0
+        print(
+            f"[MCP] batch={len(payload)} auth_ms={auth_ms:.1f} cache={cache_hit} "
+            f"exec_ms={exec_ms:.1f} total_ms={total_ms:.1f}",
+            flush=True,
+        )
         resp_headers = dict(MCP_CORS_HEADERS)
         if negotiated_ver in SUPPORTED_PROTOCOL_VERSIONS:
             resp_headers["MCP-Protocol-Version"] = negotiated_ver
@@ -1194,7 +1211,20 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             return Response(status_code=202, headers=resp_headers)
         return JSONResponse(responses, headers=resp_headers)
 
+    t_exec = time.perf_counter()
     resp, ver = await _handle_single_rpc(app_mod, user, base_url, mcp_base_url, payload)
+    exec_ms = (time.perf_counter() - t_exec) * 1000.0
+    total_ms = (time.perf_counter() - t_req) * 1000.0
+    rpc_method = str(payload.get("method") or "") if isinstance(payload, dict) else ""
+    if rpc_method and not rpc_method.startswith("notifications/"):
+        rpc_params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else {}
+        tool_name = str(rpc_params.get("name") or "-") if rpc_method == "tools/call" else "-"
+        is_err = bool(isinstance(resp, dict) and (resp.get("error") or (resp.get("result") or {}).get("isError")))
+        print(
+            f"[MCP] method={rpc_method} tool={tool_name} auth_ms={auth_ms:.1f} cache={cache_hit} "
+            f"exec_ms={exec_ms:.1f} total_ms={total_ms:.1f} status={'err' if is_err else 'ok'}",
+            flush=True,
+        )
     if ver:
         negotiated_ver = ver
     resp_headers = dict(MCP_CORS_HEADERS)
@@ -1283,6 +1313,7 @@ async def handle_mcp_ticket_upload(app_mod: Any, request: Any) -> Response:
     fname = sanitize_filename(str(ctx["name"]))
     mime = mime_hint if mime_hint and mime_hint != "application/octet-stream" else (mimetypes.guess_type(fname)[0] or "application/octet-stream")
     try:
+        t_up = time.perf_counter()
         ingested = await run_in_threadpool(
             lambda: app_mod.VAULT_SERVICE.ingest_file(
                 str(ctx["uid"]),
@@ -1294,8 +1325,10 @@ async def handle_mcp_ticket_upload(app_mod: Any, request: Any) -> Response:
                 new_folder_name=ctx.get("new_folder_name") or None,
                 auto_sort=False,
                 check_duplicates=False,
+                skip_extract=True,
             )
         )
+        print(f"[MCP_UPLOAD] status=201 bytes={len(data)} total_ms={(time.perf_counter() - t_up) * 1000.0:.1f}", flush=True)
         return JSONResponse(
             {"uploaded": True, "file": ingested["file"], "bytes_uploaded": len(data)},
             status_code=201,
