@@ -150,10 +150,19 @@ class TestRemoteMCP(unittest.TestCase):
         self.assertEqual(init_r.status_code, 200, init_r.text)
         self.assertEqual(init_r.headers.get("mcp-protocol-version"), "2025-06-18")
 
+        # server/discover returns valid MCP discovery payload instead of -32601 error
+        disc_r = self._rpc(self.client_a, ta["token"], {"jsonrpc": "2.0", "id": 100, "method": "server/discover"})
+        self.assertEqual(disc_r.status_code, 200, disc_r.text)
+        disc = disc_r.json()["result"]
+        self.assertEqual(disc["resultType"], "complete")
+        self.assertIn("2025-06-18", disc["supportedVersions"])
+        self.assertEqual(disc["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "filelock-cloud")
+        self.assertEqual(disc["ttlMs"], 300000)
+
         tl = self._rpc(self.client_a, ta["token"], {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         tools = tl["result"]["tools"]
         names = {t["name"] for t in tools}
-        self.assertEqual(len(names), 18)
+        self.assertEqual(len(names), 19)
         for t in tools:
             self.assertNotIn("lock", t["name"].replace("digilocker", ""))
             self.assertNotIn("delete", t["name"])
@@ -357,6 +366,76 @@ class TestRemoteMCP(unittest.TestCase):
         qr_png = base64.b64decode(img_blocks[0]["data"])
         self.assertTrue(qr_png.startswith(b"\x89PNG\r\n\x1a\n"))
 
+        # New: process_vault_file single-call pipeline (openai/fileParams -> convert -> compress -> QR)
+        proc_tool = next(t for t in tools if t["name"] == "process_vault_file")
+        self.assertEqual(proc_tool.get("_meta", {}).get("openai/fileParams"), ["file"])
+        with patch.object(
+            remote_mcp,
+            "_fetch_safe_https_bytes",
+            return_value=(_make_png_bytes(), "image/png", ""),
+        ):
+            pipe_rpc = self._rpc(
+                self.client_a,
+                ta["token"],
+                {
+                    "jsonrpc": "2.0",
+                    "id": 19,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "process_vault_file",
+                        "arguments": {
+                            "file": {
+                                "download_url": "https://files.oaiusercontent.com/pipe?sig=PIPE_SECRET",
+                                "file_id": "file_pipe_1",
+                                "file_name": "combo.png",
+                                "mime_type": "image/png",
+                            },
+                            "name": "combo_final",
+                            "convert_to": "pdf",
+                            "compress_target": "50KB",
+                            "generate_qr": True,
+                            "ttl_hours": 12,
+                        },
+                    },
+                },
+            )
+            self.assertEqual(pipe_rpc.status_code, 200, pipe_rpc.text)
+            pipe_res = pipe_rpc.json()["result"]
+            self.assertFalse(pipe_res["isError"], pipe_res)
+            pipe_sc = pipe_res["structuredContent"]
+            self.assertEqual(pipe_sc["file"]["name"], "combo_final.pdf")
+            self.assertEqual(pipe_sc["steps_executed"], ["upload", "convert:pdf", "compress:50KB", "qr"])
+            self.assertNotIn("source_file", pipe_sc)
+            self.assertNotIn("PIPE_SECRET", json.dumps(pipe_res))
+            self.assertIn("/api/share/v/", pipe_sc["share_url"])
+            pipe_imgs = [b for b in pipe_res["content"] if b.get("type") == "image"]
+            self.assertEqual(len(pipe_imgs), 1)
+            self.assertTrue(base64.b64decode(pipe_imgs[0]["data"]).startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Existing file_id with compress_first + share_link only (no redundant copy)
+        existing_pipe = call_a(
+            "process_vault_file",
+            {"file_id": up_png["id"], "compress_preset": "light", "convert_to": "pdf", "order": "compress_first", "create_share_link": True},
+        )
+        self.assertEqual(existing_pipe["steps_executed"], ["compress:light", "convert:pdf", "share_link"])
+        self.assertTrue(existing_pipe["file"]["name"].endswith(".pdf"))
+        self.assertIn("/api/share/v/", existing_pipe["share_url"])
+
+        conflict_pipe = self._rpc(
+            self.client_a,
+            ta["token"],
+            {
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "process_vault_file",
+                    "arguments": {"file_id": up_png["id"], "content_base64": base64.b64encode(raw_pdf).decode("ascii")},
+                },
+            },
+        ).json()["result"]
+        self.assertTrue(conflict_pipe["isError"])
+
         # MCP token lookup cache hits on repeat call and invalidates immediately on revoke
         t_miss: dict = {}
         self.assertIsNotNone(self.auth.get_user_by_mcp_token(ta["token"], t_miss))
@@ -408,9 +487,11 @@ class TestRemoteMCP(unittest.TestCase):
                             init = await session.initialize()
                             self.assertEqual(init.server_info.name, "filelock-cloud")
                             tools = await session.list_tools()
-                            self.assertEqual(len(tools.tools), 18)
+                            self.assertEqual(len(tools.tools), 19)
                             sdk_up = next(t for t in tools.tools if t.name == "upload_vault_file")
                             self.assertEqual((sdk_up.meta or {}).get("openai/fileParams"), ["file"])
+                            sdk_pipe = next(t for t in tools.tools if t.name == "process_vault_file")
+                            self.assertEqual((sdk_pipe.meta or {}).get("openai/fileParams"), ["file"])
                             res = await session.call_tool(
                                 "create_vault_file_from_text",
                                 {"name": "interop.md", "content": "Official MCP client OK"},
