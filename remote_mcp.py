@@ -52,7 +52,14 @@ MAX_TEXT_CREATE_BYTES = 5 * 1024 * 1024
 MAX_MCP_BASE64_BYTES = 10 * 1024 * 1024
 MAX_MCP_URL_FETCH_BYTES = 15 * 1024 * 1024
 MAX_MCP_UPLOAD_TICKET_BYTES = 25 * 1024 * 1024
+MAX_MCP_EXPORT_BYTES = 25 * 1024 * 1024
+MAX_MCP_EXPORT_TOTAL_BYTES = 150 * 1024 * 1024
+MAX_MCP_EXPORT_TTL_SECONDS = 24 * 3600
+DEFAULT_MCP_EXPORT_TTL_SECONDS = 3600
 MAX_MCP_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+_EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,32}$")
+_EXPORT_META: dict[str, tuple[float, int, str]] = {}
+_EXPORT_LOCK = threading.Lock()
 _USED_UPLOAD_JTIS: dict[str, float] = {}
 _USED_UPLOAD_LOCK = threading.Lock()
 SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgGbB]{0,2})\s*$")
@@ -75,15 +82,14 @@ SERVER_INFO = {
 }
 
 SERVER_INSTRUCTIONS = (
-    "Remote password-free MCP connector scoped strictly to the authenticated user's File Studio / "
-    "file-lock Vault and 7-day history. Password lock/unlock and permanent deletion are excluded "
-    "for security. When the user asks for 2 or more steps in one request (e.g., upload an attached "
-    "file + convert/compress + share link or QR code), prefer a single call to `process_vault_file` "
-    "to avoid extra round trips. Otherwise upload first with `upload_vault_file` (passing the "
-    "attached ChatGPT `file` object via `openai/fileParams`, or `content_base64` / HTTPS `source_url`) "
-    "or `create_vault_upload_url` (single-use PUT/POST URL up to 25 MB). Use `generate_vault_qr_code` "
-    "to create a scannable Share Link QR code PNG (returned inline as an image block + expiring download URL). "
-    "All file outputs are saved back into the user's encrypted Vault."
+    "Remote password-free MCP connector for File Studio / file-lock. Default workflow for attached or "
+    "external files is stateless **input -> process -> export output**: call `process_vault_file` "
+    "(passing the attached ChatGPT `file` object via `openai/fileParams`, `content_base64`, or HTTPS "
+    "`source_url`) to convert, compress, and/or generate a QR code WITHOUT saving to the user's Vault. "
+    "Always give the user the returned `download_url` as a clickable Markdown download link so they can "
+    "download the processed file directly in ChatGPT. Only set `save_to_vault=true` (or use "
+    "`upload_vault_file` / Vault tools) when the user explicitly asks to store or manage files in their "
+    "file-lock Vault. Password lock/unlock and permanent deletion are excluded for security."
 )
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -364,13 +370,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "process_vault_file",
-        "title": "Upload, convert, compress & share in one call",
+        "title": "Process file and export download link",
         "description": (
-            "All-in-one fast path: accepts either an existing Vault `file_id` OR a newly attached file "
-            "(`file` via openai/fileParams, `content_base64`, or HTTPS `source_url`), optionally converts "
-            "and/or compresses it in memory (no intermediate Vault round trips), saves the final result to "
-            "the Vault, and optionally returns an expiring `share_url` and inline QR PNG. Prefer this tool "
-            "whenever the user asks for multiple steps together (e.g. upload + convert + compress + QR)."
+            "Primary stateless input -> process -> export tool. Accepts an attached ChatGPT `file` "
+            "(via openai/fileParams), `content_base64`, HTTPS `source_url`, OR an existing Vault `file_id`, "
+            "optionally converts and/or compresses it in a single pass, and exports a direct temporary HTTPS "
+            "`download_url` + MCP `resource_link` (and optional inline QR PNG) ready to download in ChatGPT. "
+            "Does NOT save to the user's Vault unless `save_to_vault=true` is explicitly requested."
         ),
         "inputSchema": {
             "type": "object",
@@ -400,11 +406,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "compress_target": {"type": "string", "description": "Target max size like '9MB' or '250KB'."},
                 "max_dim": {"type": "integer", "minimum": 128, "maximum": 8000},
                 "order": {"type": "string", "enum": ["convert_first", "compress_first"], "default": "convert_first"},
-                "save_source": {"type": "boolean", "default": False, "description": "If true, also save the unmodified uploaded file in Vault."},
+                "save_to_vault": {"type": "boolean", "default": False, "description": "Defaults to false (temporary download only). Set true only if the user asks to save in their Vault."},
+                "save_source": {"type": "boolean", "default": False, "description": "If true (and save_to_vault=true), also save the unmodified input file in Vault."},
                 "create_share_link": {"type": "boolean", "default": False},
-                "generate_qr": {"type": "boolean", "default": False, "description": "Automatically creates a share link and returns the QR PNG inline."},
+                "generate_qr": {"type": "boolean", "default": False, "description": "Returns a scannable QR PNG inline pointing at the exported download_url."},
                 "save_qr_to_vault": {"type": "boolean", "default": False},
-                "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 168, "default": 24},
+                "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 24, "default": 1},
                 "scale": {"type": "integer", "minimum": 4, "maximum": 14, "default": 8},
                 "folder_id": {"type": "string"},
                 "new_folder_name": {"type": "string"},
@@ -481,6 +488,108 @@ def _save_job_output_to_vault(
         "output_bytes": len(data),
         "note": item.get("note", ""),
     }
+
+
+def _export_secret(app_mod: Any) -> bytes:
+    return hashlib.sha256(app_mod.AUTH_SERVICE._master_secret_bytes + b":mcp_download_export").digest()
+
+
+def _export_dir(app_mod: Any) -> Path:
+    d = Path(app_mod.JOBS_DIR) / "_mcp_exports"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _sign_export_token(app_mod: Any, payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    p_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(_export_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
+    s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{p_b64}.{s_b64}"
+
+
+def _verify_export_token(app_mod: Any, token: str) -> dict[str, Any] | None:
+    try:
+        p_b64, s_b64 = str(token or "").strip().split(".", 1)
+        expected = hmac.new(_export_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
+        expected_b64 = base64.urlsafe_b64encode(expected).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(s_b64, expected_b64):
+            return None
+        padded = p_b64 + "=" * (-len(p_b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if not isinstance(data, dict) or time.time() >= float(data.get("exp", 0)):
+            return None
+        eid = str(data.get("id") or "")
+        if not _EXPORT_ID_RE.match(eid):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _prune_exports_locked(now: float) -> None:
+    expired = [k for k, (exp, _sz, _p) in _EXPORT_META.items() if exp <= now]
+    for k in expired:
+        _, _, path_str = _EXPORT_META.pop(k)
+        try:
+            Path(path_str).unlink(missing_ok=True)
+        except OSError:
+            pass
+    total_sz = sum(sz for _exp, sz, _p in _EXPORT_META.values())
+    if total_sz > MAX_MCP_EXPORT_TOTAL_BYTES:
+        for k, (_exp, sz, path_str) in sorted(_EXPORT_META.items(), key=lambda kv: kv[1][0]):
+            _EXPORT_META.pop(k, None)
+            total_sz -= sz
+            try:
+                Path(path_str).unlink(missing_ok=True)
+            except OSError:
+                pass
+            if total_sz <= MAX_MCP_EXPORT_TOTAL_BYTES:
+                break
+
+
+def _store_ephemeral_export(
+    app_mod: Any,
+    mcp_base_url: str,
+    file_name: str,
+    mime_type: str,
+    data: bytes,
+    *,
+    ttl_seconds: int = DEFAULT_MCP_EXPORT_TTL_SECONDS,
+) -> dict[str, Any]:
+    if len(data) > MAX_MCP_EXPORT_BYTES:
+        raise ValueError(f"Processed output exceeds {MAX_MCP_EXPORT_BYTES // (1024 * 1024)} MB export limit.")
+    safe_name = sanitize_filename(file_name)
+    mime = str(mime_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream")
+    eid = secrets.token_urlsafe(12)
+    exp_dir = _export_dir(app_mod)
+    out_path = exp_dir / f"{eid}.bin"
+    ttl_clamped = max(60, min(MAX_MCP_EXPORT_TTL_SECONDS, int(ttl_seconds)))
+    exp = time.time() + ttl_clamped
+    out_path.write_bytes(data)
+    now = time.time()
+    with _EXPORT_LOCK:
+        _EXPORT_META[eid] = (exp, len(data), str(out_path))
+        _prune_exports_locked(now)
+    tok = _sign_export_token(app_mod, {"id": eid, "name": safe_name, "mime": mime, "exp": exp})
+    url_name = urllib.parse.quote(safe_name, safe="")
+    dl_url = f"{mcp_base_url.rstrip('/')}/mcp-download/{tok}/{url_name}"
+    return {
+        "download_url": dl_url,
+        "filename": safe_name,
+        "mime_type": mime,
+        "size": len(data),
+        "expires_at": exp,
+    }
+
+
+def _make_qr_png_bytes(url: str, *, scale: int = 8) -> bytes:
+    if segno is None:
+        raise ValueError("QR generator (segno) is not installed.")
+    qr = segno.make(url, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="png", scale=scale, border=3)
+    return buf.getvalue()
 
 
 def _upload_ticket_secret(app_mod: Any) -> bytes:
@@ -1087,9 +1196,11 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
         if bool(existing_id) == bool(upload_keys):
             raise ValueError("Provide either file_id OR exactly one of file, content_base64, or source_url.")
 
+        save_to_vault = bool(args.get("save_to_vault", False))
         steps_executed: list[str] = []
         notes: list[str] = []
         source_file_obj: dict[str, Any] | None = None
+        existing_meta: dict[str, Any] | None = None
         target_folder_id = args.get("folder_id") or None
         new_folder_name = (str(args.get("new_folder_name") or "").strip() or None) if not target_folder_id else None
 
@@ -1105,8 +1216,8 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 # Don't let requested output stem override source extension before processing
                 upload_args.pop("name", None)
             fname, mime, data = _resolve_upload_input(upload_args)
-            steps_executed.append("upload")
-            if bool(args.get("save_source", False)):
+            steps_executed.append("input")
+            if save_to_vault and bool(args.get("save_source", False)):
                 ing_src = vault.ingest_file(
                     uid,
                     fname,
@@ -1145,28 +1256,13 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             if want_compress:
                 pipeline.append("compress")
 
-        final_file_obj: dict[str, Any]
-        final_bytes_len = orig_bytes
+        out_bytes: bytes
+        final_name: str
+        final_mime: str
         if not pipeline:
-            if existing_id:
-                final_file_obj = existing_meta
-            elif source_file_obj is not None:
-                final_file_obj = source_file_obj
-            else:
-                final_name = safe_rename_preserving_ext(fname, args.get("name")) if args.get("name") else fname
-                ing = vault.ingest_file(
-                    uid,
-                    final_name,
-                    data,
-                    mime_type=mime,
-                    source="mcp-upload",
-                    target_folder_id=target_folder_id,
-                    new_folder_name=new_folder_name,
-                    auto_sort=False,
-                    check_duplicates=False,
-                    skip_extract=True,
-                )
-                final_file_obj = ing["file"]
+            out_bytes = data
+            final_name = safe_rename_preserving_ext(fname, args.get("name")) if args.get("name") else fname
+            final_mime = mimetypes.guess_type(final_name)[0] or mime or "application/octet-stream"
         else:
             with tempfile.TemporaryDirectory(prefix="lfc_mcp_pipe_") as tmp:
                 jdir = Path(tmp)
@@ -1208,15 +1304,30 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                     last_name = raw_out_name
 
                 out_bytes = cur_src.read_bytes()
-                final_bytes_len = len(out_bytes)
                 final_name = safe_rename_preserving_ext(last_name, args.get("name")) if args.get("name") else sanitize_filename(last_name)
                 final_mime = mimetypes.guess_type(final_name)[0] or "application/octet-stream"
+
+        final_bytes_len = len(out_bytes)
+        ttl_hours = max(1, min(24, int(args.get("ttl_hours", 1))))
+        saved_pct = round(((orig_bytes - final_bytes_len) / orig_bytes) * 100.0, 1) if orig_bytes > 0 else 0.0
+
+        final_file_obj: dict[str, Any] | None = None
+        share_url = ""
+        share_id: str | None = None
+        expires_at: float = 0.0
+
+        if save_to_vault:
+            if not pipeline and existing_meta is not None:
+                final_file_obj = existing_meta
+            elif not pipeline and source_file_obj is not None:
+                final_file_obj = source_file_obj
+            else:
                 ing_final = vault.ingest_file(
                     uid,
                     final_name,
                     out_bytes,
                     mime_type=final_mime,
-                    source="mcp-process",
+                    source="mcp-process" if pipeline else "mcp-upload",
                     target_folder_id=target_folder_id,
                     new_folder_name=new_folder_name,
                     auto_sort=False,
@@ -1224,45 +1335,76 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                     skip_extract=True,
                 )
                 final_file_obj = ing_final["file"]
+            info = vault.create_share_link(uid, str(final_file_obj["id"]), ttl_hours, verify_file=False)
+            share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
+            share_id = info["share_id"]
+            expires_at = float(info["expires_at"])
+        else:
+            export_info = _store_ephemeral_export(
+                app_mod,
+                mcp_base_url,
+                final_name,
+                final_mime,
+                out_bytes,
+                ttl_seconds=ttl_hours * 3600,
+            )
+            share_url = export_info["download_url"]
+            expires_at = float(export_info["expires_at"])
+            steps_executed.append("export")
 
         out_payload: dict[str, Any] = {
-            "file": final_file_obj,
+            "filename": final_name,
+            "mime_type": final_mime,
+            "download_url": share_url,
+            "expires_at": expires_at,
+            "saved_to_vault": save_to_vault,
             "steps_executed": steps_executed,
             "original_bytes": orig_bytes,
             "output_bytes": final_bytes_len,
+            "saved_percent": saved_pct,
         }
+        if share_id:
+            out_payload["share_id"] = share_id
+            out_payload["share_url"] = share_url
         if notes:
             out_payload["notes"] = notes
+        if final_file_obj is not None:
+            out_payload["file"] = final_file_obj
         if source_file_obj is not None:
             out_payload["source_file"] = source_file_obj
 
-        extra_blocks: list[dict[str, Any]] = []
-        ttl = max(1, min(168, int(args.get("ttl_hours", 24))))
+        extra_blocks: list[dict[str, Any]] = [
+            {
+                "type": "resource_link",
+                "uri": share_url,
+                "name": final_name,
+                "mimeType": final_mime,
+                "size": final_bytes_len,
+            }
+        ]
+
         if bool(args.get("generate_qr", False)):
             scale = max(4, min(14, int(args.get("scale", 8))))
-            qr_out, extra_blocks = _build_qr_payload(
-                app_mod,
-                uid,
-                base_url,
-                final_file_obj,
-                ttl_hours=ttl,
-                scale=scale,
-                save_to_vault=bool(args.get("save_qr_to_vault", False)),
-            )
+            qr_bytes = _make_qr_png_bytes(share_url, scale=scale)
             steps_executed.append("qr")
-            out_payload["share_url"] = qr_out["share_url"]
-            out_payload["share_id"] = qr_out["share_id"]
-            out_payload["expires_at"] = qr_out["expires_at"]
-            out_payload["qr_bytes"] = qr_out["qr_bytes"]
-            if "qr_file" in qr_out:
-                out_payload["qr_file"] = qr_out["qr_file"]
-                out_payload["qr_share_url"] = qr_out["qr_share_url"]
-        elif bool(args.get("create_share_link", False)):
-            info = vault.create_share_link(uid, str(final_file_obj["id"]), ttl, verify_file=False)
-            steps_executed.append("share_link")
-            out_payload["share_url"] = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
-            out_payload["share_id"] = info["share_id"]
-            out_payload["expires_at"] = info["expires_at"]
+            out_payload["qr_bytes"] = len(qr_bytes)
+            if save_to_vault and bool(args.get("save_qr_to_vault", False)) and final_file_obj is not None:
+                stem = Path(sanitize_filename(final_name)).stem or "file"
+                ing_qr = vault.ingest_file(
+                    uid,
+                    f"{stem}_qr.png",
+                    qr_bytes,
+                    mime_type="image/png",
+                    source="mcp-qr",
+                    target_folder_id=final_file_obj.get("folder_id"),
+                    auto_sort=False,
+                    check_duplicates=False,
+                    skip_extract=True,
+                )
+                qr_share = vault.create_share_link(uid, ing_qr["file"]["id"], ttl_hours, verify_file=False)
+                out_payload["qr_file"] = ing_qr["file"]
+                out_payload["qr_share_url"] = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(qr_share['token'], safe='')}"
+            extra_blocks.append({"type": "image", "data": base64.b64encode(qr_bytes).decode("ascii"), "mimeType": "image/png"})
 
         return out_payload, extra_blocks
 
@@ -1605,3 +1747,45 @@ async def handle_mcp_ticket_upload(app_mod: Any, request: Any) -> Response:
         )
     except Exception as exc:
         return JSONResponse({"error": f"Upload failed: {exc}"}, status_code=400, headers=upload_cors)
+
+
+async def handle_mcp_export_download(app_mod: Any, request: Any) -> Response:
+    dl_cors = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Accept",
+        "Cache-Control": "private, no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+    }
+    method = request.method.upper()
+    if method == "OPTIONS":
+        return Response(status_code=204, headers=dl_cors)
+
+    token = request.path_params.get("token", "")
+    ctx = _verify_export_token(app_mod, token)
+    if not ctx:
+        return JSONResponse({"error": "Invalid or expired download link."}, status_code=404, headers=dl_cors)
+
+    eid = str(ctx["id"])
+    exp_path = _export_dir(app_mod) / f"{eid}.bin"
+    if not exp_path.is_file():
+        return JSONResponse({"error": "Download link expired or file no longer available."}, status_code=404, headers=dl_cors)
+
+    raw_name = sanitize_filename(str(ctx.get("name") or "download.bin"))
+    ascii_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", raw_name).strip() or "download.bin"
+    utf8_name = urllib.parse.quote(raw_name, safe="")
+    mime = str(ctx.get("mime") or mimetypes.guess_type(raw_name)[0] or "application/octet-stream")
+    size = exp_path.stat().st_size
+    headers = {
+        **dl_cors,
+        "Content-Type": mime,
+        "Content-Length": str(size),
+        "Content-Disposition": f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}',
+        "Accept-Ranges": "none",
+    }
+    if method == "HEAD":
+        return Response(status_code=200, headers=headers)
+    data = await run_in_threadpool(exp_path.read_bytes)
+    print(f"[MCP_DOWNLOAD] status=200 bytes={len(data)}", flush=True)
+    return Response(content=data, status_code=200, headers=headers)

@@ -362,7 +362,8 @@ class TestRemoteMCP(unittest.TestCase):
         qr_png = base64.b64decode(img_blocks[0]["data"])
         self.assertTrue(qr_png.startswith(b"\x89PNG\r\n\x1a\n"))
 
-        # New: process_vault_file single-call pipeline (openai/fileParams -> convert -> compress -> QR)
+        # New: process_vault_file defaults to stateless input -> process -> export (NO Vault save!)
+        before_count = call_a("list_vault_files", {})["count"]
         proc_tool = next(t for t in tools if t["name"] == "process_vault_file")
         self.assertEqual(proc_tool.get("_meta", {}).get("openai/fileParams"), ["file"])
         with patch.object(
@@ -390,7 +391,7 @@ class TestRemoteMCP(unittest.TestCase):
                             "convert_to": "pdf",
                             "compress_target": "50KB",
                             "generate_qr": True,
-                            "ttl_hours": 12,
+                            "ttl_hours": 1,
                         },
                     },
                 },
@@ -399,23 +400,53 @@ class TestRemoteMCP(unittest.TestCase):
             pipe_res = pipe_rpc.json()["result"]
             self.assertFalse(pipe_res["isError"], pipe_res)
             pipe_sc = pipe_res["structuredContent"]
-            self.assertEqual(pipe_sc["file"]["name"], "combo_final.pdf")
-            self.assertEqual(pipe_sc["steps_executed"], ["upload", "convert:pdf", "compress:50KB", "qr"])
+            self.assertFalse(pipe_sc["saved_to_vault"])
+            self.assertEqual(pipe_sc["filename"], "combo_final.pdf")
+            self.assertEqual(pipe_sc["steps_executed"], ["input", "convert:pdf", "compress:50KB", "export", "qr"])
+            self.assertNotIn("file", pipe_sc)
             self.assertNotIn("source_file", pipe_sc)
             self.assertNotIn("PIPE_SECRET", json.dumps(pipe_res))
-            self.assertIn("/api/share/v/", pipe_sc["share_url"])
+            self.assertIn("/mcp-download/", pipe_sc["download_url"])
+
+            # Verify Vault was NOT polluted!
+            after_count = call_a("list_vault_files", {})["count"]
+            self.assertEqual(after_count, before_count)
+
+            # Verify resource_link + inline QR image block
+            rlinks = [b for b in pipe_res["content"] if b.get("type") == "resource_link"]
+            self.assertEqual(len(rlinks), 1)
+            self.assertEqual(rlinks[0]["uri"], pipe_sc["download_url"])
+            self.assertEqual(rlinks[0]["name"], "combo_final.pdf")
             pipe_imgs = [b for b in pipe_res["content"] if b.get("type") == "image"]
             self.assertEqual(len(pipe_imgs), 1)
             self.assertTrue(base64.b64decode(pipe_imgs[0]["data"]).startswith(b"\x89PNG\r\n\x1a\n"))
 
-        # Existing file_id with compress_first + share_link only (no redundant copy)
+            # Verify HEAD & GET on ephemeral download URL return valid PDF attachment
+            dl_path = "/" + pipe_sc["download_url"].split("://", 1)[1].split("/", 1)[1]
+            dl_head = self.client_a.head(dl_path)
+            self.assertEqual(dl_head.status_code, 200)
+            self.assertIn("attachment", dl_head.headers.get("content-disposition", ""))
+            dl_get = self.client_a.get(dl_path)
+            self.assertEqual(dl_get.status_code, 200)
+            self.assertTrue(dl_get.content.startswith(b"%PDF-"))
+            bad_dl = self.client_a.get("/mcp-download/bad.sig/combo_final.pdf")
+            self.assertEqual(bad_dl.status_code, 404)
+
+        # Existing file_id with compress_first + explicit save_to_vault=True returns Vault file + share download_url
         existing_pipe = call_a(
             "process_vault_file",
-            {"file_id": up_png["id"], "compress_preset": "light", "convert_to": "pdf", "order": "compress_first", "create_share_link": True},
+            {
+                "file_id": up_png["id"],
+                "compress_preset": "light",
+                "convert_to": "pdf",
+                "order": "compress_first",
+                "save_to_vault": True,
+            },
         )
-        self.assertEqual(existing_pipe["steps_executed"], ["compress:light", "convert:pdf", "share_link"])
+        self.assertTrue(existing_pipe["saved_to_vault"])
+        self.assertEqual(existing_pipe["steps_executed"], ["compress:light", "convert:pdf"])
         self.assertTrue(existing_pipe["file"]["name"].endswith(".pdf"))
-        self.assertIn("/api/share/v/", existing_pipe["share_url"])
+        self.assertIn("/api/share/v/", existing_pipe["download_url"])
 
         conflict_pipe = self._rpc(
             self.client_a,

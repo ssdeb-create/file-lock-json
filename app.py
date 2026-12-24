@@ -5654,6 +5654,11 @@ async def api_mcp_ticket_upload(request):
     return await remote_mcp.handle_mcp_ticket_upload(_sys.modules[__name__], request)
 
 
+async def api_mcp_export_download(request):
+    import sys as _sys
+    return await remote_mcp.handle_mcp_export_download(_sys.modules[__name__], request)
+
+
 async def oauth_protected_resource_metadata(request):
     import sys as _sys
     return await mcp_oauth.handle_protected_resource_metadata(_sys.modules[__name__], request)
@@ -5756,6 +5761,7 @@ routes = [
     Route("/api/mcp/tokens/{token_id}", api_mcp_revoke_token, methods=["DELETE"]),
     Route("/mcp", api_mcp_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
     Route("/mcp-upload/{ticket}", api_mcp_ticket_upload, methods=["PUT", "POST", "OPTIONS"]),
+    Route("/mcp-download/{token}/{filename}", api_mcp_export_download, methods=["GET", "HEAD", "OPTIONS"]),
     Route("/.well-known/oauth-protected-resource", oauth_protected_resource_metadata, methods=["GET", "OPTIONS"]),
     Route("/.well-known/oauth-protected-resource/mcp", oauth_protected_resource_metadata, methods=["GET", "OPTIONS"]),
     Route("/.well-known/oauth-authorization-server", oauth_authorization_server_metadata, methods=["GET", "OPTIONS"]),
@@ -5829,7 +5835,7 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         if hostname not in _ALLOWED_HOSTNAMES:
             return JSONResponse({"error": "Blocked untrusted Host header."}, status_code=403)
 
-        if path.startswith("/mcp-upload/") or path in (
+        if path.startswith("/mcp-upload/") or path.startswith("/mcp-download/") or path in (
             "/mcp",
             "/.well-known/oauth-protected-resource",
             "/.well-known/oauth-protected-resource/mcp",
