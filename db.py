@@ -461,6 +461,19 @@ class Database:
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_vault_share_links_file ON vault_share_links(vault_file_id)",
                 "CREATE INDEX IF NOT EXISTS idx_vault_share_links_exp ON vault_share_links(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS mcp_tokens (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    token_prefix TEXT NOT NULL,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    created_at {double_type} NOT NULL,
+                    last_used_at {double_type},
+                    revoked {bool_type} NOT NULL DEFAULT {bool_false}
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_user ON mcp_tokens(user_id)",
             ]
 
             with self.connection() as conn:

@@ -39,6 +39,7 @@
   const openAuthBtn = document.getElementById("openAuthBtn");
   const jumpHistoryBtn = document.getElementById("jumpHistoryBtn");
   const openChangePwBtn = document.getElementById("openChangePwBtn");
+  const openMcpBtn = document.getElementById("openMcpBtn");
   const logoutBtn = document.getElementById("logoutBtn");
   const vaultSidebarGroup = document.getElementById("vaultSidebarGroup");
   const toolsWorkspaceMain = document.getElementById("toolsWorkspaceMain");
@@ -259,6 +260,22 @@
   const ufPwToggle = document.getElementById("ufPwToggle");
   const ufSubmitBtn = document.getElementById("ufSubmitBtn");
 
+  const mcpDialog = document.getElementById("mcpDialog");
+  const mcpCloseBtn = document.getElementById("mcpCloseBtn");
+  const mcpUrlInput = document.getElementById("mcpUrlInput");
+  const mcpCopyUrlBtn = document.getElementById("mcpCopyUrlBtn");
+  const mcpNoticeBox = document.getElementById("mcpNoticeBox");
+  const mcpErrorBox = document.getElementById("mcpErrorBox");
+  const mcpCreateForm = document.getElementById("mcpCreateForm");
+  const mcpLabelInput = document.getElementById("mcpLabelInput");
+  const mcpCreateBtn = document.getElementById("mcpCreateBtn");
+  const mcpNewTokenBox = document.getElementById("mcpNewTokenBox");
+  const mcpNewTokenInput = document.getElementById("mcpNewTokenInput");
+  const mcpCopyTokenBtn = document.getElementById("mcpCopyTokenBtn");
+  const mcpCopyJsonBtn = document.getElementById("mcpCopyJsonBtn");
+  const mcpJsonPreview = document.getElementById("mcpJsonPreview");
+  const mcpTokensList = document.getElementById("mcpTokensList");
+
   const historyCard = document.getElementById("historyCard");
   const refreshHistoryBtn = document.getElementById("refreshHistoryBtn");
   const historyEmpty = document.getElementById("historyEmpty");
@@ -392,6 +409,7 @@
       openAuthBtn.classList.add("hidden");
       jumpHistoryBtn.classList.remove("hidden");
       openChangePwBtn.classList.remove("hidden");
+      if (openMcpBtn) openMcpBtn.classList.remove("hidden");
       logoutBtn.classList.remove("hidden");
       if (vaultSidebarGroup) vaultSidebarGroup.classList.remove("hidden");
       historyCard.classList.remove("hidden");
@@ -408,6 +426,7 @@
       openAuthBtn.classList.toggle("hidden", !isGuestActive);
       jumpHistoryBtn.classList.add("hidden");
       openChangePwBtn.classList.add("hidden");
+      if (openMcpBtn) openMcpBtn.classList.add("hidden");
       logoutBtn.classList.add("hidden");
       if (vaultSidebarGroup) vaultSidebarGroup.classList.add("hidden");
       vaultFilesQueue = [];
@@ -3021,6 +3040,144 @@
     checkPasswordChecklist("", cpwRules);
     changePwDialog.showModal();
   });
+
+  function showMcpMsg(el, msg) {
+    if (mcpNoticeBox) mcpNoticeBox.classList.add("hidden");
+    if (mcpErrorBox) mcpErrorBox.classList.add("hidden");
+    if (el) {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  async function copyTextHelper(text, btnEl, okLabel = "Copied!") {
+    try {
+      await navigator.clipboard.writeText(text);
+      const orig = btnEl.textContent;
+      btnEl.textContent = okLabel;
+      setTimeout(() => { btnEl.textContent = orig; }, 1600);
+    } catch {
+      showMcpMsg(mcpErrorBox, "Clipboard blocked — select and copy the text manually.");
+    }
+  }
+
+  async function refreshMcpTokens() {
+    if (!mcpTokensList) return;
+    mcpTokensList.replaceChildren();
+    const { res, data } = await apiJson("/api/mcp/tokens", { method: "GET" });
+    if (!res.ok) {
+      showMcpMsg(mcpErrorBox, data.error || "Could not load MCP tokens.");
+      return;
+    }
+    if (data.mcp_url && mcpUrlInput) mcpUrlInput.value = data.mcp_url;
+    const tokens = data.tokens || [];
+    if (!tokens.length) {
+      const li = document.createElement("li");
+      li.className = "history-empty";
+      li.textContent = "No active tokens yet. Generate one above to connect an LLM app.";
+      mcpTokensList.appendChild(li);
+      return;
+    }
+    tokens.forEach((tok) => {
+      const li = document.createElement("li");
+      li.className = "mcp-token-row";
+      const info = document.createElement("div");
+      const nameEl = document.createElement("strong");
+      nameEl.textContent = tok.label;
+      const metaEl = document.createElement("div");
+      metaEl.className = "result-sub";
+      const last = tok.last_used_at ? `Last used ${fmtDateTime(tok.last_used_at)}` : "Never used";
+      metaEl.textContent = `${tok.token_prefix}… · Created ${fmtDateTime(tok.created_at)} · ${last}`;
+      info.appendChild(nameEl);
+      info.appendChild(metaEl);
+
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "del-small-btn";
+      revBtn.textContent = "Revoke";
+      revBtn.addEventListener("click", async () => {
+        revBtn.disabled = true;
+        const { res: r2, data: d2 } = await apiJson(`/api/mcp/tokens/${encodeURIComponent(tok.id)}`, { method: "DELETE" });
+        if (!r2.ok) {
+          showMcpMsg(mcpErrorBox, d2.error || "Could not revoke token.");
+          revBtn.disabled = false;
+          return;
+        }
+        showMcpMsg(mcpNoticeBox, `Revoked token "${tok.label}".`);
+        refreshMcpTokens();
+      });
+      li.appendChild(info);
+      li.appendChild(revBtn);
+      mcpTokensList.appendChild(li);
+    });
+  }
+
+  if (openMcpBtn && mcpDialog) {
+    openMcpBtn.addEventListener("click", () => {
+      if (mcpNoticeBox) mcpNoticeBox.classList.add("hidden");
+      if (mcpErrorBox) mcpErrorBox.classList.add("hidden");
+      if (mcpNewTokenBox) mcpNewTokenBox.classList.add("hidden");
+      if (mcpNewTokenInput) mcpNewTokenInput.value = "";
+      if (mcpLabelInput) mcpLabelInput.value = "";
+      mcpDialog.showModal();
+      refreshMcpTokens();
+    });
+  }
+  if (mcpCloseBtn && mcpDialog) {
+    mcpCloseBtn.addEventListener("click", () => mcpDialog.close());
+  }
+  if (mcpCopyUrlBtn && mcpUrlInput) {
+    mcpCopyUrlBtn.addEventListener("click", () => copyTextHelper(mcpUrlInput.value, mcpCopyUrlBtn));
+  }
+  if (mcpCopyTokenBtn && mcpNewTokenInput) {
+    mcpCopyTokenBtn.addEventListener("click", () => copyTextHelper(mcpNewTokenInput.value, mcpCopyTokenBtn));
+  }
+  if (mcpCopyJsonBtn && mcpJsonPreview) {
+    mcpCopyJsonBtn.addEventListener("click", () => copyTextHelper(mcpJsonPreview.textContent, mcpCopyJsonBtn));
+  }
+  if (mcpCreateForm) {
+    mcpCreateForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const label = (mcpLabelInput?.value || "").trim() || "MCP Client";
+      mcpCreateBtn.disabled = true;
+      mcpCreateBtn.textContent = "Generating...";
+      try {
+        const { res, data } = await apiJson("/api/mcp/tokens", {
+          method: "POST",
+          body: JSON.stringify({ label }),
+        });
+        if (!res.ok) {
+          showMcpMsg(mcpErrorBox, data.error || "Could not create token.");
+          return;
+        }
+        const endpoint = mcpUrlInput?.value || "https://file-lock-json-sg.onrender.com/mcp";
+        const snippet = JSON.stringify(
+          {
+            mcpServers: {
+              "filelock-cloud": {
+                type: "streamableHttp",
+                url: endpoint,
+                headers: {
+                  Authorization: `Bearer ${data.token}`,
+                },
+              },
+            },
+          },
+          null,
+          2
+        );
+        if (mcpNewTokenInput) mcpNewTokenInput.value = data.token;
+        if (mcpJsonPreview) mcpJsonPreview.textContent = snippet;
+        if (mcpNewTokenBox) mcpNewTokenBox.classList.remove("hidden");
+        if (mcpLabelInput) mcpLabelInput.value = "";
+        showMcpMsg(mcpNoticeBox, `Token "${data.label}" created. Copy it now — it will not be shown again.`);
+        refreshMcpTokens();
+      } finally {
+        mcpCreateBtn.disabled = false;
+        mcpCreateBtn.textContent = "Generate token";
+      }
+    });
+  }
 
   closeChangePwBtn.addEventListener("click", () => changePwDialog.close());
 

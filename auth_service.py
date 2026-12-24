@@ -599,6 +599,97 @@ class AuthRetentionService:
         except Exception:
             return None
 
+    def create_mcp_token(self, user_id: str, label: str = "MCP Client") -> dict[str, Any]:
+        self._require_ready()
+        clean_label = re.sub(r"[\x00-\x1f\x7f]", "", str(label or "MCP Client")).strip()[:64] or "MCP Client"
+        active_row = self.db.fetchone(
+            "SELECT COUNT(*) AS cnt FROM mcp_tokens WHERE user_id = ? AND revoked = ?",
+            (user_id, False),
+        )
+        if active_row and int(active_row["cnt"]) >= 10:
+            raise AuthError("Maximum of 10 active MCP tokens reached. Revoke an unused token first.", status_code=400)
+        raw_token = f"lfc_mcp_{secrets.token_urlsafe(32)}"
+        token_hash = self._hash_token(raw_token)
+        token_prefix = raw_token[:16]
+        tid = secrets.token_urlsafe(12)
+        now = time.time()
+        self.db.execute(
+            """
+            INSERT INTO mcp_tokens (id, user_id, label, token_prefix, token_hash, created_at, last_used_at, revoked)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tid, user_id, clean_label, token_prefix, token_hash, now, None, False),
+        )
+        return {
+            "id": tid,
+            "label": clean_label,
+            "token_prefix": token_prefix,
+            "token": raw_token,
+            "created_at": now,
+            "last_used_at": None,
+        }
+
+    def list_mcp_tokens(self, user_id: str) -> list[dict[str, Any]]:
+        self._require_ready()
+        rows = self.db.fetchall(
+            """
+            SELECT id, label, token_prefix, created_at, last_used_at
+            FROM mcp_tokens
+            WHERE user_id = ? AND revoked = ?
+            ORDER BY created_at DESC
+            """,
+            (user_id, False),
+        )
+        return [
+            {
+                "id": r["id"],
+                "label": r["label"],
+                "token_prefix": r["token_prefix"],
+                "created_at": float(r["created_at"]),
+                "last_used_at": float(r["last_used_at"]) if r.get("last_used_at") is not None else None,
+            }
+            for r in rows
+        ]
+
+    def revoke_mcp_token(self, user_id: str, token_id: str) -> bool:
+        self._require_ready()
+        rc = self.db.execute(
+            "UPDATE mcp_tokens SET revoked = ? WHERE id = ? AND user_id = ? AND revoked = ?",
+            (True, token_id, user_id, False),
+        )
+        return rc > 0
+
+    def get_user_by_mcp_token(self, raw_token: str) -> dict[str, Any] | None:
+        tok = (raw_token or "").strip()
+        if not tok.startswith("lfc_mcp_") or len(tok) < 24 or not self.is_ready():
+            return None
+        th = self._hash_token(tok)
+        row = self.db.fetchone(
+            """
+            SELECT t.id AS token_id, t.last_used_at, t.revoked, u.id, u.email, u.is_verified, u.created_at
+            FROM mcp_tokens t
+            JOIN users u ON u.id = t.user_id
+            WHERE t.token_hash = ?
+            LIMIT 1
+            """,
+            (th,),
+        )
+        if not row or bool(row.get("revoked")) or not bool(row.get("is_verified")):
+            return None
+        now = time.time()
+        last_used = row.get("last_used_at")
+        if last_used is None or (now - float(last_used)) >= 60.0:
+            try:
+                self.db.execute("UPDATE mcp_tokens SET last_used_at = ? WHERE id = ?", (now, row["token_id"]))
+            except Exception:
+                pass
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "is_verified": bool(row["is_verified"]),
+            "created_at": float(row["created_at"]),
+        }
+
     def send_forgot_password(self, raw_email: str, base_url: str) -> dict[str, Any]:
         self._require_ready()
         email = normalize_email(raw_email)

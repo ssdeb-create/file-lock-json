@@ -59,6 +59,7 @@ from file_lock import (
 )
 from mailer import EmailConfigError, EmailDeliveryError, EmailService
 import ai_sorter
+import remote_mcp
 import scanner_bridge
 from vault_service import MAX_VAULT_FILE_BYTES, VaultError, VaultService
 
@@ -5598,6 +5599,55 @@ async def api_download(request):
     )
 
 
+async def api_mcp_list_tokens(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        tokens = await run_in_threadpool(AUTH_SERVICE.list_mcp_tokens, user["id"])
+        mcp_url = f"{_get_base_url(request).rstrip('/')}/mcp"
+        # Prefer direct backend URL when running behind Vercel proxy so Streamable HTTP avoids proxy timeouts
+        if "vercel.app" in mcp_url.lower():
+            mcp_url = "https://file-lock-json-sg.onrender.com/mcp"
+        return JSONResponse({"mcp_url": mcp_url, "tokens": tokens})
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+
+
+async def api_mcp_create_token(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    client_ip = _get_client_ip(request)
+    if not _check_rate_limit(client_ip, "mcp_token_create", 20, 300.0):
+        return JSONResponse({"error": "Too many token requests. Please wait a moment."}, status_code=429)
+    try:
+        body = await request.json()
+        label = str(body.get("label", "MCP Client"))
+        tok = await run_in_threadpool(AUTH_SERVICE.create_mcp_token, user["id"], label)
+        return JSONResponse(tok)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception as exc:
+        return JSONResponse({"error": f"Could not create MCP token: {exc}"}, status_code=400)
+
+
+async def api_mcp_revoke_token(request):
+    user = await run_in_threadpool(_get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    token_id = request.path_params["token_id"]
+    revoked = await run_in_threadpool(AUTH_SERVICE.revoke_mcp_token, user["id"], token_id)
+    if not revoked:
+        return JSONResponse({"error": "MCP token not found."}, status_code=404)
+    return JSONResponse({"revoked": True})
+
+
+async def api_mcp_endpoint(request):
+    import sys as _sys
+    return await remote_mcp.handle_mcp_request(_sys.modules[__name__], request)
+
+
 routes = [
     Route("/", home, methods=["GET"]),
     Route("/verify-email", verify_email_redirect, methods=["GET"]),
@@ -5670,6 +5720,10 @@ routes = [
     Route("/api/local-scanner/scan", api_local_scanner_scan, methods=["POST"]),
     Route("/api/markdown", api_markdown, methods=["POST"]),
     Route("/api/download/{job_id}/{filename}", api_download, methods=["GET"]),
+    Route("/api/mcp/tokens", api_mcp_list_tokens, methods=["GET"]),
+    Route("/api/mcp/tokens", api_mcp_create_token, methods=["POST"]),
+    Route("/api/mcp/tokens/{token_id}", api_mcp_revoke_token, methods=["DELETE"]),
+    Route("/mcp", api_mcp_endpoint, methods=["GET", "POST", "DELETE", "OPTIONS"]),
     Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
 ]
 
@@ -5736,6 +5790,9 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         hostname = _extract_hostname(host_hdr)
         if hostname not in _ALLOWED_HOSTNAMES:
             return JSONResponse({"error": "Blocked untrusted Host header."}, status_code=403)
+
+        if path == "/mcp":
+            return await call_next(request)
 
         origin = request.headers.get("origin", "").strip()
         is_direct_cors = _is_direct_cors_path(path)

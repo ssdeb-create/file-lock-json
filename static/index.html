@@ -7,7 +7,7 @@
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
   <title>File Studio — Convert, Optimize &amp; Organize Documents</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261224-digilocker1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261224-mcp1" />
 </head>
 <body>
   <header class="topbar">
@@ -35,6 +35,7 @@
         <button id="openAuthBtn" class="ghost-btn hidden" type="button">Sign In / Sign Up</button>
         <button id="jumpHistoryBtn" class="ghost-btn hidden" type="button">Activity</button>
         <button id="openChangePwBtn" class="ghost-btn hidden" type="button">Password</button>
+        <button id="openMcpBtn" class="ghost-btn hidden" type="button">AI Connectors</button>
         <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign out</button>
         <button id="openUnlockBtn" class="ghost-btn" type="button">Unlock file</button>
         <button id="infoBtn" class="ghost-btn" type="button">Privacy</button>
@@ -1473,8 +1474,57 @@
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261224-digilocker1"></script>
+  <dialog id="mcpDialog" class="info-dialog vdl-dialog">
+    <div class="dialog-head">
+      <div>
+        <h3>AI Connectors (Remote MCP)</h3>
+        <p class="subtitle-dark mt-4">Connect Cherry Studio, Claude, Cursor, VS Code, or ChatGPT to your encrypted Vault.</p>
+      </div>
+      <button id="mcpCloseBtn" class="text-btn" type="button">Close</button>
+    </div>
+    <div class="dialog-body">
+      <p class="helper-note mt-0">
+        Strictly scoped to <strong>your own account</strong>. Exposes Vault listing, search, summarize, re-sort, convert, compress, expand, merge, Markdown, DigiLocker checks, and temporary share links — <strong>never</strong> password locking/unlocking or permanent deletion.
+      </p>
+      <div class="opt-field mt-12">
+        <label for="mcpUrlInput">Remote Streamable HTTP Endpoint</label>
+        <div class="inline-action-row mt-4">
+          <input id="mcpUrlInput" class="text-input" type="text" readonly value="https://file-lock-json-sg.onrender.com/mcp" />
+          <button id="mcpCopyUrlBtn" type="button" class="ghost-dark-btn">Copy URL</button>
+        </div>
+      </div>
+      <div id="mcpNoticeBox" class="alert-success hidden" role="status"></div>
+      <div id="mcpErrorBox" class="alert-error hidden" role="alert"></div>
+
+      <form id="mcpCreateForm" class="inline-action-row mt-12">
+        <input id="mcpLabelInput" class="text-input" type="text" maxlength="64" placeholder="Token label (e.g. Cherry Studio)" />
+        <button id="mcpCreateBtn" type="submit" class="primary-btn compact-btn">Generate token</button>
+      </form>
+
+      <div id="mcpNewTokenBox" class="mcp-token-box hidden">
+        <strong>Copy your token now (shown only once):</strong>
+        <div class="inline-action-row mt-4">
+          <input id="mcpNewTokenInput" class="text-input" type="text" readonly />
+          <button id="mcpCopyTokenBtn" type="button" class="ghost-dark-btn">Copy token</button>
+        </div>
+        <div class="mcp-snippet-wrap mt-8">
+          <div class="md-preview-head">
+            <span>Cherry Studio / Streamable HTTP JSON config</span>
+            <button id="mcpCopyJsonBtn" type="button" class="ghost-dark-btn">Copy JSON</button>
+          </div>
+          <pre id="mcpJsonPreview" class="md-preview-code"></pre>
+        </div>
+      </div>
+
+      <div class="mt-16">
+        <strong>Active tokens</strong>
+        <ul id="mcpTokensList" class="mcp-tokens-list mt-8"></ul>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=20261224-mcp1"></script>
   <script src="/static/scanner.js?v=20261222-android1"></script>
-  <script src="/static/vault.js?v=20261224-digilocker1"></script>
+  <script src="/static/vault.js?v=20261224-mcp1"></script>
 </body>
 </html>

@@ -34,6 +34,10 @@
       "destination": "https://file-lock-json-sg.onrender.com/api/scanner-bridge/:path*"
     },
     {
+      "source": "/api/mcp/:path*",
+      "destination": "https://file-lock-json-sg.onrender.com/api/mcp/:path*"
+    },
+    {
       "source": "/api/health",
       "destination": "https://file-lock-json-sg.onrender.com/api/health"
     },
