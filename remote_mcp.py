@@ -1301,23 +1301,6 @@ async def _handle_single_rpc(
     if not isinstance(method, str):
         return _jsonrpc_error(msg_id, -32600, "Missing method."), None
 
-    if method == "server/discover":
-        return (
-            _jsonrpc_result(
-                msg_id,
-                {
-                    "resultType": "complete",
-                    "supportedVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "_meta": {"io.modelcontextprotocol/serverInfo": SERVER_INFO},
-                    "instructions": SERVER_INSTRUCTIONS,
-                    "ttlMs": 300000,
-                    "cacheScope": "private",
-                },
-            ),
-            None,
-        )
-
     if method == "initialize":
         ver = _negotiate_version(params.get("protocolVersion"))
         return (

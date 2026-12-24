@@ -150,14 +150,10 @@ class TestRemoteMCP(unittest.TestCase):
         self.assertEqual(init_r.status_code, 200, init_r.text)
         self.assertEqual(init_r.headers.get("mcp-protocol-version"), "2025-06-18")
 
-        # server/discover returns valid MCP discovery payload instead of -32601 error
+        # server/discover returns -32601 so clients fall back cleanly to initialize
         disc_r = self._rpc(self.client_a, ta["token"], {"jsonrpc": "2.0", "id": 100, "method": "server/discover"})
         self.assertEqual(disc_r.status_code, 200, disc_r.text)
-        disc = disc_r.json()["result"]
-        self.assertEqual(disc["resultType"], "complete")
-        self.assertIn("2025-06-18", disc["supportedVersions"])
-        self.assertEqual(disc["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "filelock-cloud")
-        self.assertEqual(disc["ttlMs"], 300000)
+        self.assertEqual(disc_r.json()["error"]["code"], -32601)
 
         tl = self._rpc(self.client_a, ta["token"], {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         tools = tl["result"]["tools"]
