@@ -158,7 +158,7 @@ class TestRemoteMCP(unittest.TestCase):
         tl = self._rpc(self.client_a, ta["token"], {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()
         tools = tl["result"]["tools"]
         names = {t["name"] for t in tools}
-        self.assertEqual(len(names), 19)
+        self.assertEqual(len(names), 29)
         for t in tools:
             self.assertNotIn("lock", t["name"].replace("digilocker", ""))
             self.assertNotIn("delete", t["name"])
@@ -463,6 +463,74 @@ class TestRemoteMCP(unittest.TestCase):
         ).json()["result"]
         self.assertTrue(conflict_pipe["isError"])
 
+        # New: rename_file (stateless extension-preserving rename)
+        ren_stateless = call_a(
+            "rename_file",
+            {"new_name": "syllabus_final", "content_base64": base64.b64encode(raw_pdf).decode("ascii")},
+        )
+        self.assertFalse(ren_stateless["saved_to_vault"])
+        self.assertEqual(ren_stateless["filename"], "syllabus_final.pdf")
+        self.assertIn("/mcp-download/", ren_stateless["download_url"])
+
+        # New: scan_to_pdf (stateless image -> cleaned PDF)
+        scan_out = call_a(
+            "scan_to_pdf",
+            {"name": "clean_scan", "content_base64": base64.b64encode(_make_png_bytes()).decode("ascii"), "filter_mode": "grayscale"},
+        )
+        self.assertFalse(scan_out["saved_to_vault"])
+        self.assertEqual(scan_out["filename"], "clean_scan.pdf")
+        self.assertIn("/mcp-download/", scan_out["download_url"])
+
+        # New: process_vault_file expand + markdown (stateless)
+        exp_out = call_a(
+            "process_vault_file",
+            {"file_id": up_png["id"], "expand_preset": "moderate", "name": "expanded_badge"},
+        )
+        self.assertFalse(exp_out["saved_to_vault"])
+        self.assertIn("expand:moderate", exp_out["steps_executed"])
+
+        md_out = call_a(
+            "process_vault_file",
+            {"file_id": up_pdf["id"], "to_markdown": True, "markdown_preset": "clean"},
+        )
+        self.assertFalse(md_out["saved_to_vault"])
+        self.assertIn("Quarterly Tax Invoice", md_out["markdown"])
+        self.assertTrue(md_out["filename"].endswith(".md"))
+
+        # New: merge_vault_files stateless export
+        mrg_exp = call_a("merge_vault_files", {"file_ids": [conv["file"]["id"], up_pdf["id"]], "to": "pdf", "save_to_vault": False, "name": "MergedExp"})
+        self.assertFalse(mrg_exp["saved_to_vault"])
+        self.assertEqual(mrg_exp["filename"], "MergedExp.pdf")
+        self.assertIn("/mcp-download/", mrg_exp["download_url"])
+
+        # New: export_vault_zip
+        zip_out = call_a("export_vault_zip", {"file_ids": [up_png["id"], up_pdf["id"]], "zip_name": "bundle"})
+        self.assertEqual(zip_out["filename"], "bundle.zip")
+        z_path = "/" + zip_out["download_url"].split("://", 1)[1].split("/", 1)[1]
+        self.assertEqual(self.client_a.get(z_path).status_code, 200)
+
+        # New: manage_vault_folder (create -> update -> remove_folder preserving files)
+        f_new = call_a("manage_vault_folder", {"action": "create", "name": "TempFolder"})["folder"]
+        f_upd = call_a("manage_vault_folder", {"action": "update", "folder_id": f_new["id"], "name": "RenamedFolder"})["folder"]
+        self.assertEqual(f_upd["name"], "RenamedFolder")
+        f_rm = call_a("manage_vault_folder", {"action": "remove_folder", "folder_id": f_new["id"]})
+        self.assertTrue(f_rm["files_preserved"])
+
+        # New: update_vault_file_flags (star + soft trash + restore)
+        flagged = call_a("update_vault_file_flags", {"file_id": up_png["id"], "starred": True, "trashed": True})["file"]
+        self.assertTrue(flagged["starred"])
+        self.assertTrue(flagged["trashed"])
+        restored = call_a("update_vault_file_flags", {"file_id": up_png["id"], "trashed": False})["file"]
+        self.assertFalse(restored["trashed"])
+
+        # New: scan_vault_duplicates & revoke_vault_share_link & email_vault_share_link
+        dup_res = call_a("scan_vault_duplicates", {})
+        self.assertIn("checked", dup_res)
+        em_res = call_a("email_vault_share_link", {"file_id": up_pdf["id"], "recipient": "colleague@example.com"})
+        self.assertTrue(em_res["sent"])
+        rev_sh = call_a("revoke_vault_share_link", {"share_id": em_res["share_id"]})
+        self.assertTrue(rev_sh["revoked"])
+
         # MCP token lookup cache hits on repeat call and invalidates immediately on revoke
         t_miss: dict = {}
         self.assertIsNotNone(self.auth.get_user_by_mcp_token(ta["token"], t_miss))
@@ -514,7 +582,7 @@ class TestRemoteMCP(unittest.TestCase):
                             init = await session.initialize()
                             self.assertEqual(init.server_info.name, "filelock-cloud")
                             tools = await session.list_tools()
-                            self.assertEqual(len(tools.tools), 19)
+                            self.assertEqual(len(tools.tools), 29)
                             sdk_up = next(t for t in tools.tools if t.name == "upload_vault_file")
                             self.assertEqual((sdk_up.meta or {}).get("openai/fileParams"), ["file"])
                             sdk_pipe = next(t for t in tools.tools if t.name == "process_vault_file")
