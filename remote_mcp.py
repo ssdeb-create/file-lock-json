@@ -206,6 +206,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "target": {"type": "string", "description": "Target max size like '9MB' or '250KB'."},
                 "quality": {"type": "integer", "minimum": 10, "maximum": 95},
                 "max_dim": {"type": "integer", "minimum": 128, "maximum": 8000},
+                "allow_rasterize": {"type": "boolean", "default": False, "description": "If false (default), preserves crisp selectable PDF text/fonts instead of rasterizing pages."},
                 "name": {"type": "string"},
             },
             "required": ["file_id"],
@@ -409,6 +410,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "compress_preset": {"type": "string", "enum": ["light", "balanced", "maximum", "custom"]},
                 "compress_target": {"type": "string", "description": "Target max size like '9MB' or '250KB'."},
                 "max_dim": {"type": "integer", "minimum": 128, "maximum": 8000},
+                "allow_rasterize": {"type": "boolean", "default": False, "description": "If false (default), preserves crisp selectable PDF text/fonts instead of rasterizing pages."},
                 "expand_preset": {"type": "string", "enum": ["moderate", "high", "maximum", "custom"]},
                 "expand_target": {"type": "string", "description": "Target expanded size like '500KB' or '2MB'."},
                 "expand_match": {"type": "string", "enum": ["exact", "at_least"], "default": "exact"},
@@ -1259,7 +1261,8 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 cmode = "target_size" if target_b is not None else "preset"
                 preset = str(args.get("preset", "balanced"))
                 res = app_mod._compress_sync(
-                    [src], "mcp", jdir, cmode, preset, args.get("quality"), args.get("max_dim"), target_b
+                    [src], "mcp", jdir, cmode, preset, args.get("quality"), args.get("max_dim"), target_b,
+                    allow_rasterize=bool(args.get("allow_rasterize", False)),
                 )
                 src_label = "mcp-compress"
             else:
@@ -1598,7 +1601,10 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                         comp_q = int(args["quality"]) if args.get("quality") is not None else None
                         if comp_q is not None:
                             comp_q = max(10, min(95, comp_q))
-                        res = app_mod._compress_sync([cur_src], "mcp", step_dir, cmode, preset, comp_q, args.get("max_dim"), target_b)
+                        res = app_mod._compress_sync(
+                            [cur_src], "mcp", step_dir, cmode, preset, comp_q, args.get("max_dim"), target_b,
+                            allow_rasterize=bool(args.get("allow_rasterize", False)),
+                        )
                         steps_executed.append(f"compress:{compress_target_raw or preset}")
                     elif step == "expand":
                         target_b = _parse_size_bytes(expand_target_raw) if expand_target_raw else None
@@ -2245,14 +2251,16 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             return Response(status_code=202, headers=resp_headers)
         return JSONResponse(responses, headers=resp_headers)
 
+    rpc_method = str(payload.get("method") or "") if isinstance(payload, dict) else ""
+    rpc_params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else {}
+    tool_name = str(rpc_params.get("name") or "-") if rpc_method == "tools/call" else "-"
+    if rpc_method == "tools/call":
+        print(f"[MCP_START] tool={tool_name}", flush=True)
     t_exec = time.perf_counter()
     resp, ver = await _handle_single_rpc(app_mod, user, base_url, mcp_base_url, payload)
     exec_ms = (time.perf_counter() - t_exec) * 1000.0
     total_ms = (time.perf_counter() - t_req) * 1000.0
-    rpc_method = str(payload.get("method") or "") if isinstance(payload, dict) else ""
     if rpc_method and not rpc_method.startswith("notifications/"):
-        rpc_params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else {}
-        tool_name = str(rpc_params.get("name") or "-") if rpc_method == "tools/call" else "-"
         is_err = bool(isinstance(resp, dict) and (resp.get("error") or (resp.get("result") or {}).get("isError")))
         print(
             f"[MCP] method={rpc_method} tool={tool_name} auth_ms={auth_ms:.1f} cache={cache_hit} "

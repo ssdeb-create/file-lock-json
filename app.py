@@ -826,6 +826,8 @@ def compress_to_target_size(
     out_path: Path,
     target_bytes: int,
     work_dir: Path | None = None,
+    *,
+    allow_rasterize: bool = False,
 ) -> tuple[int, int, str]:
     ext = src_path.suffix.lower().lstrip(".")
     orig_size = src_path.stat().st_size
@@ -998,14 +1000,45 @@ def compress_to_target_size(
         return orig_size, len(best_overall), f"Reached smallest possible PNG ({_fmt_kb(len(best_overall))}) for target {_fmt_kb(target_bytes)}"
 
     if ext == "pdf":
-        src_bytes = src_path.read_bytes()
+        tmp_dir = work_dir or out_path.parent
         ratio = target_bytes / float(max(1, orig_size))
-        best_bytes: bytes | None = None
+        best_path: Path | None = None
         best_size = orig_size
 
-        def run_pdf_rewrite(thresh: int, dpi_t: int, q: int, *, finalize: bool = False) -> bytes:
-            nonlocal best_bytes, best_size
-            d = pymupdf.open(stream=src_bytes, filetype="pdf")
+        def _cleanup_path(p: Path | None) -> None:
+            if p is not None and p != best_path and p != src_path and p != out_path:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        # Detect whether PDF contains real selectable text so we never silently destroy fonts via rasterization
+        has_selectable_text = False
+        is_encrypted_pdf = False
+        check_doc = pymupdf.open(src_path)
+        try:
+            is_encrypted_pdf = bool(check_doc.is_encrypted)
+            n_pages = len(check_doc)
+            if n_pages > 0 and not is_encrypted_pdf:
+                step_p = max(1, n_pages // 8)
+                sample_chars = 0
+                for pi in range(0, n_pages, step_p):
+                    sample_chars += len((check_doc[pi].get_text("text") or "").strip())
+                    if sample_chars >= 80:
+                        has_selectable_text = True
+                        break
+        finally:
+            check_doc.close()
+            pymupdf.TOOLS.store_shrink(100)
+
+        if is_encrypted_pdf:
+            shutil.copy2(src_path, out_path)
+            return orig_size, orig_size, "Password-protected PDF cannot be recompressed; unlock first."
+
+        def run_pdf_rewrite(thresh: int, dpi_t: int, q: int, tag: str, *, finalize: bool = False) -> tuple[int, Path]:
+            nonlocal best_path, best_size
+            cand = tmp_dir / f"_{src_path.stem}_{tag}.pdf"
+            d = pymupdf.open(src_path)
             try:
                 d.rewrite_images(dpi_threshold=thresh, dpi_target=dpi_t, quality=q)
                 if finalize:
@@ -1013,17 +1046,21 @@ def compress_to_target_size(
                         d.subset_fonts()
                     except Exception:
                         pass
-                    out_b = d.tobytes(garbage=4, deflate=True, clean=True)
+                    d.save(cand, garbage=4, deflate=True, clean=True)
                 else:
-                    out_b = d.tobytes(garbage=2, deflate=True, clean=False)
+                    d.save(cand, garbage=2, deflate=True, clean=False)
             finally:
                 d.close()
-            if len(out_b) < best_size:
-                best_size = len(out_b)
-                best_bytes = out_b
-            return out_b
+                pymupdf.TOOLS.store_shrink(100)
+            sz = cand.stat().st_size
+            if sz < best_size:
+                prev_best = best_path
+                best_size = sz
+                best_path = cand
+                _cleanup_path(prev_best)
+            return sz, cand
 
-        # Stage 1: preserve selectable text & vectors; binary-search tiers instead of scanning all 6+1
+        # Stage 1: preserve selectable text & crisp vector fonts; binary-search tiers on disk (low RAM)
         tiers = [
             (200, 160, 84),
             (160, 130, 72),
@@ -1033,56 +1070,95 @@ def compress_to_target_size(
             (72, 48, 22),
         ]
         fit_t_idx: int | None = None
-        fit_t_bytes: bytes = b""
+        fit_t_path: Path | None = None
         if ratio < 0.35:
-            # Check lowest Stage 1 tier first to skip doomed high-DPI probes
             th_l, dt_l, q_l = tiers[-1]
-            low_b = run_pdf_rewrite(th_l, dt_l, q_l, finalize=False)
-            if len(low_b) <= target_bytes:
+            low_sz, low_p = run_pdf_rewrite(th_l, dt_l, q_l, "rw_low", finalize=False)
+            if low_sz <= target_bytes:
                 fit_t_idx = len(tiers) - 1
-                fit_t_bytes = low_b
+                fit_t_path = low_p
                 lo_t, hi_t = 0, len(tiers) - 2
                 while lo_t <= hi_t:
                     mid_t = (lo_t + hi_t) // 2
                     th, dt, q = tiers[mid_t]
-                    trial_b = run_pdf_rewrite(th, dt, q, finalize=False)
-                    if len(trial_b) <= target_bytes:
+                    trial_sz, trial_p = run_pdf_rewrite(th, dt, q, f"rw_{mid_t}", finalize=False)
+                    if trial_sz <= target_bytes:
+                        prev_fit = fit_t_path
                         fit_t_idx = mid_t
-                        fit_t_bytes = trial_b
+                        fit_t_path = trial_p
+                        _cleanup_path(prev_fit)
                         hi_t = mid_t - 1
                     else:
+                        _cleanup_path(trial_p)
                         lo_t = mid_t + 1
+            else:
+                _cleanup_path(low_p)
         else:
             lo_t, hi_t = 0, len(tiers) - 1
             while lo_t <= hi_t:
                 mid_t = (lo_t + hi_t) // 2
                 th, dt, q = tiers[mid_t]
-                trial_b = run_pdf_rewrite(th, dt, q, finalize=False)
-                if len(trial_b) <= target_bytes:
+                trial_sz, trial_p = run_pdf_rewrite(th, dt, q, f"rw_{mid_t}", finalize=False)
+                if trial_sz <= target_bytes:
+                    prev_fit = fit_t_path
                     fit_t_idx = mid_t
-                    fit_t_bytes = trial_b
+                    fit_t_path = trial_p
+                    _cleanup_path(prev_fit)
                     hi_t = mid_t - 1
                 else:
+                    _cleanup_path(trial_p)
                     lo_t = mid_t + 1
 
-        if fit_t_idx is not None:
+        if fit_t_idx is not None and fit_t_path is not None:
             th, dt, q = tiers[fit_t_idx]
-            final_b = fit_t_bytes
+            chosen_p = fit_t_path
+            chosen_sz = fit_t_path.stat().st_size
             try:
-                fin_cand = run_pdf_rewrite(th, dt, q, finalize=True)
-                if len(fin_cand) <= target_bytes and len(fin_cand) <= len(final_b):
-                    final_b = fin_cand
+                fin_sz, fin_p = run_pdf_rewrite(th, dt, q, "rw_fin", finalize=True)
+                if fin_sz <= target_bytes and fin_sz <= chosen_sz:
+                    chosen_p = fin_p
+                    chosen_sz = fin_sz
+                else:
+                    _cleanup_path(fin_p)
             except Exception:
                 pass
-            out_path.write_bytes(final_b)
-            return orig_size, len(final_b), f"Hit target <= {_fmt_kb(target_bytes)} (q={q}, {dt} DPI)"
+            shutil.copy2(chosen_p, out_path)
+            _cleanup_path(fit_t_path)
+            _cleanup_path(best_path)
+            return orig_size, chosen_sz, f"Hit target <= {_fmt_kb(target_bytes)} (q={q}, {dt} DPI, text preserved)"
 
-        # Stage 2: fast C-encoded JPEG rasterization fallback with binary search (single open src_doc)
-        rast_tiers = [(120, 58), (96, 46), (78, 34), (62, 26), (48, 20), (36, 16)]
-        src_doc = pymupdf.open(stream=src_bytes, filetype="pdf")
+        # Finalize best text-preserving candidate (subset fonts + clean streams) once
+        if has_selectable_text and not allow_rasterize:
+            th_l, dt_l, q_l = tiers[-1]
+            try:
+                run_pdf_rewrite(th_l, dt_l, q_l, "rw_fin_best", finalize=True)
+            except Exception:
+                pass
+            if best_path is not None and best_size < orig_size:
+                shutil.copy2(best_path, out_path)
+                final_sz = best_size
+                best_p_rm = best_path
+                best_path = None
+                _cleanup_path(best_p_rm)
+                if final_sz <= target_bytes:
+                    return orig_size, final_sz, f"Hit target <= {_fmt_kb(target_bytes)} (text preserved)"
+                return (
+                    orig_size,
+                    final_sz,
+                    f"Preserved crisp selectable text ({_fmt_kb(final_sz)} minimum without rasterizing fonts; "
+                    f"target {_fmt_kb(target_bytes)} requires allow_rasterize=true)",
+                )
+            shutil.copy2(src_path, out_path)
+            return orig_size, orig_size, f"Preserved crisp selectable text (structural minimum {_fmt_kb(orig_size)})"
+
+        # Stage 2: only for scanned/image-only PDFs OR explicit allow_rasterize=True.
+        # Keeps a readable floor (>= 84 DPI, q=42) and writes directly to disk with store_shrink(100) to avoid OOM.
+        rast_tiers = [(144, 68), (120, 58), (96, 48), (84, 42)]
+        src_doc = pymupdf.open(src_path)
         try:
-            def run_pdf_rast(rdpi: int, rq: int) -> bytes:
-                nonlocal best_bytes, best_size
+            def run_pdf_rast(rdpi: int, rq: int, tag: str) -> tuple[int, Path]:
+                nonlocal best_path, best_size
+                cand = tmp_dir / f"_{src_path.stem}_{tag}.pdf"
                 dst_doc = pymupdf.open()
                 try:
                     zoom = rdpi / 72.0
@@ -1090,43 +1166,66 @@ def compress_to_target_size(
                     for pg in src_doc:
                         pix = pg.get_pixmap(matrix=mat, alpha=False, colorspace=pymupdf.csRGB)
                         jb = pix.tobytes("jpeg", jpg_quality=rq)
+                        del pix
                         new_pg = dst_doc.new_page(width=pg.rect.width, height=pg.rect.height)
                         new_pg.insert_image(new_pg.rect, stream=jb)
-                    out_b = dst_doc.tobytes(garbage=3, deflate=True)
+                        del jb
+                        pymupdf.TOOLS.store_shrink(100)
+                    dst_doc.save(cand, garbage=3, deflate=True)
                 finally:
                     dst_doc.close()
-                if len(out_b) < best_size:
-                    best_size = len(out_b)
-                    best_bytes = out_b
-                return out_b
+                    pymupdf.TOOLS.store_shrink(100)
+                sz = cand.stat().st_size
+                if sz < best_size:
+                    prev_best = best_path
+                    best_size = sz
+                    best_path = cand
+                    _cleanup_path(prev_best)
+                return sz, cand
 
             fit_r_idx: int | None = None
-            fit_r_bytes: bytes = b""
-            low_r_b = run_pdf_rast(*rast_tiers[-1])
-            if len(low_r_b) <= target_bytes:
+            fit_r_path: Path | None = None
+            low_r_sz, low_r_p = run_pdf_rast(*rast_tiers[-1], "rast_low")
+            if low_r_sz <= target_bytes:
                 fit_r_idx = len(rast_tiers) - 1
-                fit_r_bytes = low_r_b
+                fit_r_path = low_r_p
                 lo_r, hi_r = 0, len(rast_tiers) - 2
                 while lo_r <= hi_r:
                     mid_r = (lo_r + hi_r) // 2
-                    trial_r = run_pdf_rast(*rast_tiers[mid_r])
-                    if len(trial_r) <= target_bytes:
+                    trial_r_sz, trial_r_p = run_pdf_rast(*rast_tiers[mid_r], f"rast_{mid_r}")
+                    if trial_r_sz <= target_bytes:
+                        prev_fit = fit_r_path
                         fit_r_idx = mid_r
-                        fit_r_bytes = trial_r
+                        fit_r_path = trial_r_p
+                        _cleanup_path(prev_fit)
                         hi_r = mid_r - 1
                     else:
+                        _cleanup_path(trial_r_p)
                         lo_r = mid_r + 1
+            else:
+                _cleanup_path(low_r_p)
         finally:
             src_doc.close()
+            pymupdf.TOOLS.store_shrink(100)
 
-        if fit_r_idx is not None:
+        if fit_r_idx is not None and fit_r_path is not None:
             rdpi, rq = rast_tiers[fit_r_idx]
-            out_path.write_bytes(fit_r_bytes)
-            return orig_size, len(fit_r_bytes), f"Hit target <= {_fmt_kb(target_bytes)} (rasterized {rdpi} DPI, q={rq})"
+            final_r_sz = fit_r_path.stat().st_size
+            shutil.copy2(fit_r_path, out_path)
+            _cleanup_path(fit_r_path)
+            if best_path is not None:
+                rm_p = best_path
+                best_path = None
+                _cleanup_path(rm_p)
+            return orig_size, final_r_sz, f"Hit target <= {_fmt_kb(target_bytes)} (rasterized {rdpi} DPI, q={rq})"
 
-        if best_bytes is not None and best_size < orig_size:
-            out_path.write_bytes(best_bytes)
-            return orig_size, best_size, f"Closest achievable PDF ({_fmt_kb(best_size)}) — structural minimum above {_fmt_kb(target_bytes)}"
+        if best_path is not None and best_size < orig_size:
+            shutil.copy2(best_path, out_path)
+            final_sz = best_size
+            rm_p = best_path
+            best_path = None
+            _cleanup_path(rm_p)
+            return orig_size, final_sz, f"Closest readable PDF ({_fmt_kb(final_sz)}) — readable floor above {_fmt_kb(target_bytes)}"
         shutil.copy2(src_path, out_path)
         return orig_size, orig_size, f"Already at PDF structural minimum ({_fmt_kb(orig_size)})"
 
@@ -2204,6 +2303,7 @@ def compress_single_file(
             doc.save(out_path, garbage=4, deflate=True, clean=True)
         finally:
             doc.close()
+            pymupdf.TOOLS.store_shrink(100)
 
         new_size = out_path.stat().st_size
         if new_size >= orig_size:
@@ -2706,6 +2806,7 @@ def _compress_sync(
     custom_quality: int | None,
     max_dim: int | None,
     target_bytes: int | None,
+    allow_rasterize: bool = False,
 ) -> dict[str, Any]:
     out_dir = job_dir / "out"
     items: list[dict[str, Any]] = []
@@ -2715,7 +2816,9 @@ def _compress_sync(
         out_name = f"{src.stem}_compressed{src.suffix.lower()}"
         out_path = out_dir / out_name
         if compress_mode == "target_size" and target_bytes is not None:
-            orig_b, new_b, note = compress_to_target_size(src, out_path, target_bytes=target_bytes, work_dir=job_dir)
+            orig_b, new_b, note = compress_to_target_size(
+                src, out_path, target_bytes=target_bytes, work_dir=job_dir, allow_rasterize=allow_rasterize
+            )
         else:
             orig_b, new_b, note = compress_single_file(
                 src, out_path, preset=preset, custom_quality=custom_quality, max_dim=max_dim, work_dir=job_dir

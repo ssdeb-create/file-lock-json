@@ -534,6 +534,26 @@ class TestRemoteMCP(unittest.TestCase):
         rev_sh = call_a("revoke_vault_share_link", {"share_id": em_res["share_id"]})
         self.assertTrue(rev_sh["revoked"])
 
+        # Compressing a text PDF to an aggressive target MUST preserve selectable text (no silent rasterization!)
+        text_pdf_bytes = _make_pdf_bytes("Recombinant DNA Technology\n" * 80)
+        comp_txt = call_a(
+            "process_vault_file",
+            {
+                "content_base64": base64.b64encode(text_pdf_bytes).decode("ascii"),
+                "compress_target": "1KB",
+                "name": "rdna_crisp",
+            },
+        )
+        comp_txt_path = "/" + comp_txt["download_url"].split("://", 1)[1].split("/", 1)[1]
+        comp_txt_dl = self.client_a.get(comp_txt_path)
+        self.assertEqual(comp_txt_dl.status_code, 200)
+        cdoc = pymupdf.open(stream=comp_txt_dl.content, filetype="pdf")
+        try:
+            extracted_txt = cdoc[0].get_text("text")
+        finally:
+            cdoc.close()
+        self.assertIn("Recombinant DNA Technology", extracted_txt)
+
         # MCP token lookup cache hits on repeat call and invalidates immediately on revoke
         t_miss: dict = {}
         self.assertIsNotNone(self.auth.get_user_by_mcp_token(ta["token"], t_miss))
