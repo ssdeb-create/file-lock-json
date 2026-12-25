@@ -741,6 +741,8 @@ def _compress_image_bytes(
     quality: int,
     max_dim: int,
     png_colors: int | None = None,
+    *,
+    fast: bool = False,
 ) -> bytes:
     with Image.open(io.BytesIO(raw_bytes)) as raw_im:
         im = ImageOps.exif_transpose(raw_im)
@@ -760,26 +762,37 @@ def _compress_image_bytes(
         else:
             rgb = im.convert("RGB")
         subsampling = 0 if preset == "light" else 2
-        rgb.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True, subsampling=subsampling)
+        rgb.save(buf, format="JPEG", quality=quality, optimize=not fast, progressive=not fast, subsampling=subsampling)
     elif ext_l == "png":
+        cl = 3 if fast else 9
         if preset == "light" and png_colors is None:
             work = im.convert("RGBA" if "A" in im.getbands() else "RGB") if im.mode not in ("RGB", "RGBA", "L", "P") else im
-            work.save(buf, format="PNG", optimize=True, compress_level=9)
+            work.save(buf, format="PNG", optimize=not fast, compress_level=cl)
         else:
             colors = png_colors if png_colors is not None else (256 if preset == "balanced" else 128)
             if "A" in im.getbands() or (im.mode == "P" and "transparency" in im.info):
                 q_im = im.convert("RGBA").quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
             else:
                 q_im = im.convert("RGB").quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
-            q_im.save(buf, format="PNG", optimize=True, compress_level=9)
+            q_im.save(buf, format="PNG", optimize=not fast, compress_level=cl)
     else:
         return raw_bytes
 
     return buf.getvalue()
 
 
-def _compress_docx_zip(src_docx: Path, out_docx: Path, preset: str, q: int, dim: int, png_colors: int | None = None) -> int:
-    with zipfile.ZipFile(src_docx, "r") as zin, zipfile.ZipFile(out_docx, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+def _compress_docx_zip(
+    src_docx: Path,
+    out_docx: Path,
+    preset: str,
+    q: int,
+    dim: int,
+    png_colors: int | None = None,
+    *,
+    compress_level: int = 6,
+    fast_media: bool = False,
+) -> int:
+    with zipfile.ZipFile(src_docx, "r") as zin, zipfile.ZipFile(out_docx, "w", zipfile.ZIP_DEFLATED, compresslevel=compress_level) as zout:
         for item in zin.infolist():
             data = zin.read(item.filename)
             if item.filename.startswith("word/media/") and item.filename.lower().endswith((".png", ".jpg", ".jpeg")):
@@ -792,6 +805,7 @@ def _compress_docx_zip(src_docx: Path, out_docx: Path, preset: str, q: int, dim:
                         q,
                         dim,
                         png_colors=png_colors,
+                        fast=fast_media,
                     )
                     if len(c_data) < len(data):
                         data = c_data
@@ -835,45 +849,65 @@ def compress_to_target_size(
             else:
                 base_im.load()
 
-        def encode_jpg(im_obj: Image.Image, q: int) -> bytes:
+        def encode_jpg(im_obj: Image.Image, q: int, *, optimize: bool = False) -> bytes:
             b = io.BytesIO()
-            im_obj.save(b, format="JPEG", quality=q, optimize=True, progressive=True, subsampling=2)
+            im_obj.save(b, format="JPEG", quality=q, optimize=optimize, progressive=optimize, subsampling=2)
             return b.getvalue()
 
         w, h = base_im.size
-        best_overall = encode_jpg(base_im, 20)
         scales = [1.0, 0.85, 0.72, 0.60, 0.48, 0.38, 0.28, 0.20, 0.14, 0.09, 0.06]
-        for scale in scales:
-            if scale == 1.0:
-                cand_im = base_im
-                q_min = 25
-            else:
-                nw = max(32, int(round(w * scale)))
-                nh = max(32, int(round(h * scale)))
-                cand_im = base_im.resize((nw, nh), Image.Resampling.LANCZOS)
-                q_min = 20
+        resized_cache: dict[int, Image.Image] = {0: base_im}
 
-            low_q_bytes = encode_jpg(cand_im, q_min)
-            if len(low_q_bytes) < len(best_overall):
-                best_overall = low_q_bytes
+        def get_scaled(idx: int) -> Image.Image:
+            if idx not in resized_cache:
+                sc = scales[idx]
+                resized_cache[idx] = base_im.resize((max(32, int(round(w * sc))), max(32, int(round(h * sc)))), Image.Resampling.LANCZOS)
+            return resized_cache[idx]
 
-            if len(low_q_bytes) <= target_bytes:
-                lo, hi = q_min, 95
-                best_fit = low_q_bytes
-                best_q = q_min
-                while lo <= hi:
-                    mid = (lo + hi) // 2
-                    trial = encode_jpg(cand_im, mid)
-                    if len(trial) <= target_bytes:
-                        best_fit = trial
-                        best_q = mid
-                        lo = mid + 1
-                    else:
-                        hi = mid - 1
-                out_path.write_bytes(best_fit)
-                dim_note = "original size" if scale == 1.0 else f"{cand_im.size[0]}x{cand_im.size[1]}"
-                return orig_size, len(best_fit), f"Hit target <= {_fmt_kb(target_bytes)} (q={best_q}, {dim_note})"
+        # Binary search highest scale whose min quality meets target_bytes
+        lo_s, hi_s = 0, len(scales) - 1
+        fit_idx: int | None = None
+        fit_low_bytes: bytes = b""
+        best_overall = encode_jpg(get_scaled(hi_s), 20, optimize=False)
+        if len(best_overall) <= target_bytes:
+            fit_idx = hi_s
+            fit_low_bytes = best_overall
+            hi_s -= 1
+            while lo_s <= hi_s:
+                mid_s = (lo_s + hi_s) // 2
+                q_min = 25 if mid_s == 0 else 20
+                trial = encode_jpg(get_scaled(mid_s), q_min, optimize=False)
+                if len(trial) <= target_bytes:
+                    fit_idx = mid_s
+                    fit_low_bytes = trial
+                    hi_s = mid_s - 1
+                else:
+                    lo_s = mid_s + 1
 
+        if fit_idx is not None:
+            cand_im = get_scaled(fit_idx)
+            lo_q, hi_q = (25 if fit_idx == 0 else 20), 95
+            best_fit = fit_low_bytes
+            best_q = lo_q
+            while lo_q <= hi_q:
+                mid_q = (lo_q + hi_q) // 2
+                trial = encode_jpg(cand_im, mid_q, optimize=False)
+                if len(trial) <= target_bytes:
+                    best_fit = trial
+                    best_q = mid_q
+                    lo_q = mid_q + 1
+                else:
+                    hi_q = mid_q - 1
+            opt_fit = encode_jpg(cand_im, best_q, optimize=True)
+            if len(opt_fit) <= target_bytes and len(opt_fit) <= len(best_fit):
+                best_fit = opt_fit
+            out_path.write_bytes(best_fit)
+            dim_note = "original size" if fit_idx == 0 else f"{cand_im.size[0]}x{cand_im.size[1]}"
+            return orig_size, len(best_fit), f"Hit target <= {_fmt_kb(target_bytes)} (q={best_q}, {dim_note})"
+
+        opt_min = encode_jpg(get_scaled(len(scales) - 1), 20, optimize=True)
+        if len(opt_min) < len(best_overall):
+            best_overall = opt_min
         chosen = best_overall if len(best_overall) < orig_size else raw
         out_path.write_bytes(chosen)
         return orig_size, len(chosen), f"Reached smallest possible JPEG ({_fmt_kb(len(chosen))}) for target {_fmt_kb(target_bytes)}"
@@ -883,68 +917,113 @@ def compress_to_target_size(
         with Image.open(io.BytesIO(raw)) as raw_im:
             base_im = ImageOps.exif_transpose(raw_im)
             base_im.load()
+        has_alpha = "A" in base_im.getbands() or (base_im.mode == "P" and "transparency" in base_im.info)
 
-        def encode_png(im_obj: Image.Image, colors: int | None) -> bytes:
+        def encode_png(im_obj: Image.Image, colors: int | None, *, fast: bool = True) -> bytes:
             b = io.BytesIO()
+            cl = 2 if fast else 9
             if colors is None:
-                work = im_obj.convert("RGBA" if "A" in im_obj.getbands() else "RGB") if im_obj.mode not in ("RGB", "RGBA", "L", "P") else im_obj
-                work.save(b, format="PNG", optimize=True, compress_level=9)
+                work = im_obj.convert("RGBA" if has_alpha else "RGB") if im_obj.mode not in ("RGB", "RGBA", "L", "P") else im_obj
+                work.save(b, format="PNG", optimize=not fast, compress_level=cl)
             else:
-                if "A" in im_obj.getbands() or (im_obj.mode == "P" and "transparency" in im_obj.info):
+                if has_alpha:
                     q_im = im_obj.convert("RGBA").quantize(colors=colors, method=Image.Quantize.FASTOCTREE)
                 else:
                     q_im = im_obj.convert("RGB").quantize(colors=colors, method=Image.Quantize.MEDIANCUT)
-                q_im.save(b, format="PNG", optimize=True, compress_level=9)
+                q_im.save(b, format="PNG", optimize=not fast, compress_level=cl)
             return b.getvalue()
 
-        best_overall = raw
-        lossless = encode_png(base_im, None)
-        if len(lossless) < len(best_overall):
-            best_overall = lossless
-        if len(lossless) <= target_bytes:
-            out_path.write_bytes(lossless)
-            return orig_size, len(lossless), f"Lossless hit target <= {_fmt_kb(target_bytes)}"
+        lossless_fast = encode_png(base_im, None, fast=True)
+        if len(lossless_fast) <= target_bytes:
+            lossless_opt = encode_png(base_im, None, fast=False)
+            chosen = lossless_opt if len(lossless_opt) <= target_bytes else lossless_fast
+            out_path.write_bytes(chosen)
+            return orig_size, len(chosen), f"Lossless hit target <= {_fmt_kb(target_bytes)}"
 
         w, h = base_im.size
-        for scale in [1.0, 0.82, 0.68, 0.54, 0.42, 0.30, 0.22, 0.15, 0.10, 0.06]:
-            cand_im = base_im if scale == 1.0 else base_im.resize((max(32, int(round(w * scale))), max(32, int(round(h * scale)))), Image.Resampling.LANCZOS)
-            for cols in (256, 128, 64, 32, 16):
-                trial = encode_png(cand_im, cols)
-                if len(trial) < len(best_overall):
-                    best_overall = trial
-                if len(trial) <= target_bytes:
-                    out_path.write_bytes(trial)
-                    dim_note = "original size" if scale == 1.0 else f"{cand_im.size[0]}x{cand_im.size[1]}"
-                    return orig_size, len(trial), f"Hit target <= {_fmt_kb(target_bytes)} ({cols} colors, {dim_note})"
+        scales = [1.0, 0.82, 0.68, 0.54, 0.42, 0.30, 0.22, 0.15, 0.10, 0.06]
+        col_tiers = [256, 128, 64, 32, 16]
+        resized_cache_png: dict[int, Image.Image] = {0: base_im}
 
+        def get_png_scaled(idx: int) -> Image.Image:
+            if idx not in resized_cache_png:
+                sc = scales[idx]
+                resized_cache_png[idx] = base_im.resize((max(32, int(round(w * sc))), max(32, int(round(h * sc)))), Image.Resampling.LANCZOS)
+            return resized_cache_png[idx]
+
+        # Binary search largest scale whose 16-color fast PNG hits target_bytes
+        smallest_fast = encode_png(get_png_scaled(len(scales) - 1), 16, fast=True)
+        fit_s_idx: int | None = None
+        fit_s_bytes: bytes = smallest_fast
+        if len(smallest_fast) <= target_bytes:
+            fit_s_idx = len(scales) - 1
+            lo_s, hi_s = 0, len(scales) - 2
+            while lo_s <= hi_s:
+                mid_s = (lo_s + hi_s) // 2
+                trial = encode_png(get_png_scaled(mid_s), 16, fast=True)
+                if len(trial) <= target_bytes:
+                    fit_s_idx = mid_s
+                    fit_s_bytes = trial
+                    hi_s = mid_s - 1
+                else:
+                    lo_s = mid_s + 1
+
+        if fit_s_idx is not None:
+            cand_im = get_png_scaled(fit_s_idx)
+            # Binary search highest color count that still fits
+            best_cols = 16
+            best_fit = fit_s_bytes
+            lo_c, hi_c = 0, len(col_tiers) - 2
+            while lo_c <= hi_c:
+                mid_c = (lo_c + hi_c) // 2
+                trial = encode_png(cand_im, col_tiers[mid_c], fast=True)
+                if len(trial) <= target_bytes:
+                    best_cols = col_tiers[mid_c]
+                    best_fit = trial
+                    hi_c = mid_c - 1
+                else:
+                    lo_c = mid_c + 1
+            opt_fit = encode_png(cand_im, best_cols, fast=False)
+            if len(opt_fit) <= target_bytes and len(opt_fit) < len(best_fit):
+                best_fit = opt_fit
+            out_path.write_bytes(best_fit)
+            dim_note = "original size" if fit_s_idx == 0 else f"{cand_im.size[0]}x{cand_im.size[1]}"
+            return orig_size, len(best_fit), f"Hit target <= {_fmt_kb(target_bytes)} ({best_cols} colors, {dim_note})"
+
+        opt_min = encode_png(get_png_scaled(len(scales) - 1), 16, fast=False)
+        best_overall = opt_min if len(opt_min) < len(smallest_fast) else smallest_fast
+        if len(raw) < len(best_overall):
+            best_overall = raw
         out_path.write_bytes(best_overall)
         return orig_size, len(best_overall), f"Reached smallest possible PNG ({_fmt_kb(len(best_overall))}) for target {_fmt_kb(target_bytes)}"
 
     if ext == "pdf":
-        tmp_dir = work_dir or out_path.parent
-        best_path: Path | None = None
+        src_bytes = src_path.read_bytes()
+        ratio = target_bytes / float(max(1, orig_size))
+        best_bytes: bytes | None = None
         best_size = orig_size
 
-        def try_pdf_rewrite(thresh: int, dpi_t: int, q: int, tag: str) -> int:
-            nonlocal best_path, best_size
-            cand = tmp_dir / f"_{src_path.stem}_{tag}.pdf"
-            d = pymupdf.open(src_path)
+        def run_pdf_rewrite(thresh: int, dpi_t: int, q: int, *, finalize: bool = False) -> bytes:
+            nonlocal best_bytes, best_size
+            d = pymupdf.open(stream=src_bytes, filetype="pdf")
             try:
                 d.rewrite_images(dpi_threshold=thresh, dpi_target=dpi_t, quality=q)
-                try:
-                    d.subset_fonts()
-                except Exception:
-                    pass
-                d.save(cand, garbage=4, deflate=True, clean=True)
+                if finalize:
+                    try:
+                        d.subset_fonts()
+                    except Exception:
+                        pass
+                    out_b = d.tobytes(garbage=4, deflate=True, clean=True)
+                else:
+                    out_b = d.tobytes(garbage=2, deflate=True, clean=False)
             finally:
                 d.close()
-            sz = cand.stat().st_size
-            if sz < best_size:
-                best_size = sz
-                best_path = cand
-            return sz
+            if len(out_b) < best_size:
+                best_size = len(out_b)
+                best_bytes = out_b
+            return out_b
 
-        # Stage 1: preserve selectable text & vectors while downsampling/recompressing embedded images
+        # Stage 1: preserve selectable text & vectors; binary-search tiers instead of scanning all 6+1
         tiers = [
             (200, 160, 84),
             (160, 130, 72),
@@ -953,62 +1032,100 @@ def compress_to_target_size(
             (90, 68, 32),
             (72, 48, 22),
         ]
-        prev_tier = None
-        for idx, (th, dt, q) in enumerate(tiers):
-            sz = try_pdf_rewrite(th, dt, q, f"rw_{idx}")
-            if sz <= target_bytes:
-                # Refine once between previous failing tier and this passing tier for better quality
-                if prev_tier is not None:
-                    mid_th = (prev_tier[0] + th) // 2
-                    mid_dt = (prev_tier[1] + dt) // 2
-                    mid_q = (prev_tier[2] + q) // 2
-                    cand_mid = tmp_dir / f"_{src_path.stem}_rw_mid.pdf"
-                    d = pymupdf.open(src_path)
-                    try:
-                        d.rewrite_images(dpi_threshold=mid_th, dpi_target=mid_dt, quality=mid_q)
-                        try:
-                            d.subset_fonts()
-                        except Exception:
-                            pass
-                        d.save(cand_mid, garbage=4, deflate=True, clean=True)
-                    finally:
-                        d.close()
-                    if cand_mid.stat().st_size <= target_bytes:
-                        shutil.copy2(cand_mid, out_path)
-                        return orig_size, cand_mid.stat().st_size, f"Hit target <= {_fmt_kb(target_bytes)} (q={mid_q}, {mid_dt} DPI)"
-                shutil.copy2(tmp_dir / f"_{src_path.stem}_rw_{idx}.pdf", out_path)
-                return orig_size, sz, f"Hit target <= {_fmt_kb(target_bytes)} (q={q}, {dt} DPI)"
-            prev_tier = (th, dt, q)
+        fit_t_idx: int | None = None
+        fit_t_bytes: bytes = b""
+        if ratio < 0.35:
+            # Check lowest Stage 1 tier first to skip doomed high-DPI probes
+            th_l, dt_l, q_l = tiers[-1]
+            low_b = run_pdf_rewrite(th_l, dt_l, q_l, finalize=False)
+            if len(low_b) <= target_bytes:
+                fit_t_idx = len(tiers) - 1
+                fit_t_bytes = low_b
+                lo_t, hi_t = 0, len(tiers) - 2
+                while lo_t <= hi_t:
+                    mid_t = (lo_t + hi_t) // 2
+                    th, dt, q = tiers[mid_t]
+                    trial_b = run_pdf_rewrite(th, dt, q, finalize=False)
+                    if len(trial_b) <= target_bytes:
+                        fit_t_idx = mid_t
+                        fit_t_bytes = trial_b
+                        hi_t = mid_t - 1
+                    else:
+                        lo_t = mid_t + 1
+        else:
+            lo_t, hi_t = 0, len(tiers) - 1
+            while lo_t <= hi_t:
+                mid_t = (lo_t + hi_t) // 2
+                th, dt, q = tiers[mid_t]
+                trial_b = run_pdf_rewrite(th, dt, q, finalize=False)
+                if len(trial_b) <= target_bytes:
+                    fit_t_idx = mid_t
+                    fit_t_bytes = trial_b
+                    hi_t = mid_t - 1
+                else:
+                    lo_t = mid_t + 1
 
-        # Stage 2: fallback page rasterization when vector/uncompressed objects exceed target_bytes
-        for idx, (rdpi, rq) in enumerate([(120, 58), (96, 46), (78, 34), (62, 26), (48, 20), (36, 16)]):
-            cand = tmp_dir / f"_{src_path.stem}_rast_{idx}.pdf"
-            src_doc = pymupdf.open(src_path)
-            dst_doc = pymupdf.open()
+        if fit_t_idx is not None:
+            th, dt, q = tiers[fit_t_idx]
+            final_b = fit_t_bytes
             try:
-                zoom = rdpi / 72.0
-                mat = pymupdf.Matrix(zoom, zoom)
-                for pg in src_doc:
-                    pix = pg.get_pixmap(matrix=mat, alpha=False)
-                    im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                    jb = io.BytesIO()
-                    im.save(jb, format="JPEG", quality=rq, optimize=True, progressive=True)
-                    new_pg = dst_doc.new_page(width=pg.rect.width, height=pg.rect.height)
-                    new_pg.insert_image(new_pg.rect, stream=jb.getvalue())
-                dst_doc.save(cand, garbage=4, deflate=True, clean=True)
-            finally:
-                src_doc.close()
-                dst_doc.close()
-            sz = cand.stat().st_size
-            if sz < best_size:
-                best_size = sz
-                best_path = cand
-            if sz <= target_bytes:
-                shutil.copy2(cand, out_path)
-                return orig_size, sz, f"Hit target <= {_fmt_kb(target_bytes)} (rasterized {rdpi} DPI, q={rq})"
+                fin_cand = run_pdf_rewrite(th, dt, q, finalize=True)
+                if len(fin_cand) <= target_bytes and len(fin_cand) <= len(final_b):
+                    final_b = fin_cand
+            except Exception:
+                pass
+            out_path.write_bytes(final_b)
+            return orig_size, len(final_b), f"Hit target <= {_fmt_kb(target_bytes)} (q={q}, {dt} DPI)"
 
-        if best_path is not None and best_size < orig_size:
-            shutil.copy2(best_path, out_path)
+        # Stage 2: fast C-encoded JPEG rasterization fallback with binary search (single open src_doc)
+        rast_tiers = [(120, 58), (96, 46), (78, 34), (62, 26), (48, 20), (36, 16)]
+        src_doc = pymupdf.open(stream=src_bytes, filetype="pdf")
+        try:
+            def run_pdf_rast(rdpi: int, rq: int) -> bytes:
+                nonlocal best_bytes, best_size
+                dst_doc = pymupdf.open()
+                try:
+                    zoom = rdpi / 72.0
+                    mat = pymupdf.Matrix(zoom, zoom)
+                    for pg in src_doc:
+                        pix = pg.get_pixmap(matrix=mat, alpha=False, colorspace=pymupdf.csRGB)
+                        jb = pix.tobytes("jpeg", jpg_quality=rq)
+                        new_pg = dst_doc.new_page(width=pg.rect.width, height=pg.rect.height)
+                        new_pg.insert_image(new_pg.rect, stream=jb)
+                    out_b = dst_doc.tobytes(garbage=3, deflate=True)
+                finally:
+                    dst_doc.close()
+                if len(out_b) < best_size:
+                    best_size = len(out_b)
+                    best_bytes = out_b
+                return out_b
+
+            fit_r_idx: int | None = None
+            fit_r_bytes: bytes = b""
+            low_r_b = run_pdf_rast(*rast_tiers[-1])
+            if len(low_r_b) <= target_bytes:
+                fit_r_idx = len(rast_tiers) - 1
+                fit_r_bytes = low_r_b
+                lo_r, hi_r = 0, len(rast_tiers) - 2
+                while lo_r <= hi_r:
+                    mid_r = (lo_r + hi_r) // 2
+                    trial_r = run_pdf_rast(*rast_tiers[mid_r])
+                    if len(trial_r) <= target_bytes:
+                        fit_r_idx = mid_r
+                        fit_r_bytes = trial_r
+                        hi_r = mid_r - 1
+                    else:
+                        lo_r = mid_r + 1
+        finally:
+            src_doc.close()
+
+        if fit_r_idx is not None:
+            rdpi, rq = rast_tiers[fit_r_idx]
+            out_path.write_bytes(fit_r_bytes)
+            return orig_size, len(fit_r_bytes), f"Hit target <= {_fmt_kb(target_bytes)} (rasterized {rdpi} DPI, q={rq})"
+
+        if best_bytes is not None and best_size < orig_size:
+            out_path.write_bytes(best_bytes)
             return orig_size, best_size, f"Closest achievable PDF ({_fmt_kb(best_size)}) — structural minimum above {_fmt_kb(target_bytes)}"
         shutil.copy2(src_path, out_path)
         return orig_size, orig_size, f"Already at PDF structural minimum ({_fmt_kb(orig_size)})"
@@ -1031,38 +1148,80 @@ def compress_to_target_size(
             (360, 18, 16),
             (240, 15, 8),
         ]
-        best_out_size = orig_size
-        best_out_file: Path | None = None
         docx_goal = int(target_bytes * 0.90) if ext == "doc" else target_bytes
+        best_dx_size = orig_size
+        best_dx_file: Path | None = None
+        fit_dx_idx: int | None = None
+        fit_dx_file: Path | None = None
 
-        for idx, (dim, q, cols) in enumerate(tiers):
-            cand_docx = tmp_dir / f"_{src_path.stem}_t{idx}.docx"
-            dx_sz = _compress_docx_zip(work_docx, cand_docx, "balanced", q, dim, png_colors=cols)
+        def probe_docx(idx: int, *, fast: bool = True) -> tuple[int, Path]:
+            nonlocal best_dx_size, best_dx_file
+            dim, q, cols = tiers[idx]
+            cand_docx = tmp_dir / f"_{src_path.stem}_t{idx}_{'f' if fast else 'o'}.docx"
+            sz = _compress_docx_zip(
+                work_docx,
+                cand_docx,
+                "balanced",
+                q,
+                dim,
+                png_colors=cols,
+                compress_level=4 if fast else 6,
+                fast_media=fast,
+            )
+            if sz < best_dx_size:
+                best_dx_size = sz
+                best_dx_file = cand_docx
+            return sz, cand_docx
 
-            if ext == "docx":
-                if dx_sz < best_out_size:
-                    best_out_size = dx_sz
-                    best_out_file = cand_docx
-                if dx_sz <= target_bytes:
-                    shutil.copy2(cand_docx, out_path)
-                    return orig_size, dx_sz, f"Hit target <= {_fmt_kb(target_bytes)} (max {dim}px, q={q})"
-            else:
-                if dx_sz <= docx_goal or idx == len(tiers) - 1:
-                    cand_doc = tmp_dir / f"_{src_path.stem}_t{idx}.doc"
-                    word_to_word_or_pdf(cand_docx, cand_doc, "doc")
-                    doc_sz = cand_doc.stat().st_size
-                    if doc_sz < best_out_size:
-                        best_out_size = doc_sz
-                        best_out_file = cand_doc
-                    if doc_sz <= target_bytes:
-                        shutil.copy2(cand_doc, out_path)
-                        return orig_size, doc_sz, f"Hit target <= {_fmt_kb(target_bytes)} (max {dim}px, q={q})"
+        low_sz, low_file = probe_docx(len(tiers) - 1, fast=True)
+        if low_sz <= docx_goal:
+            fit_dx_idx = len(tiers) - 1
+            fit_dx_file = low_file
+            lo_d, hi_d = 0, len(tiers) - 2
+            while lo_d <= hi_d:
+                mid_d = (lo_d + hi_d) // 2
+                sz_m, file_m = probe_docx(mid_d, fast=True)
+                if sz_m <= docx_goal:
+                    fit_dx_idx = mid_d
+                    fit_dx_file = file_m
+                    hi_d = mid_d - 1
+                else:
+                    lo_d = mid_d + 1
 
-        if best_out_file is not None and best_out_size < orig_size:
-            shutil.copy2(best_out_file, out_path)
-            return orig_size, best_out_size, f"Closest achievable {ext.upper()} ({_fmt_kb(best_out_size)}) for target {_fmt_kb(target_bytes)}"
+        if ext == "docx":
+            if fit_dx_idx is not None and fit_dx_file is not None:
+                dim, q, _ = tiers[fit_dx_idx]
+                shutil.copy2(fit_dx_file, out_path)
+                return orig_size, fit_dx_file.stat().st_size, f"Hit target <= {_fmt_kb(target_bytes)} (max {dim}px, q={q})"
+            if best_dx_file is not None and best_dx_size < orig_size:
+                shutil.copy2(best_dx_file, out_path)
+                return orig_size, best_dx_size, f"Closest achievable DOCX ({_fmt_kb(best_dx_size)}) for target {_fmt_kb(target_bytes)}"
+            shutil.copy2(src_path, out_path)
+            return orig_size, orig_size, f"Already at DOCX structural minimum ({_fmt_kb(orig_size)})"
+
+        # For .doc: run LibreOffice ONCE on the chosen compressed DOCX (retry once tighter if needed)
+        chosen_idx = fit_dx_idx if fit_dx_idx is not None else len(tiers) - 1
+        chosen_docx = fit_dx_file if fit_dx_file is not None else (best_dx_file or work_docx)
+        best_doc_size = orig_size
+        best_doc_file: Path | None = None
+        for attempt_idx in (chosen_idx, len(tiers) - 1) if chosen_idx < len(tiers) - 1 else (chosen_idx,):
+            src_dx = chosen_docx if attempt_idx == chosen_idx else probe_docx(attempt_idx, fast=True)[1]
+            cand_doc = tmp_dir / f"_{src_path.stem}_doc_{attempt_idx}.doc"
+            word_to_word_or_pdf(src_dx, cand_doc, "doc")
+            doc_sz = cand_doc.stat().st_size
+            if doc_sz < best_doc_size:
+                best_doc_size = doc_sz
+                best_doc_file = cand_doc
+            if doc_sz <= target_bytes:
+                dim, q, _ = tiers[attempt_idx]
+                shutil.copy2(cand_doc, out_path)
+                return orig_size, doc_sz, f"Hit target <= {_fmt_kb(target_bytes)} (max {dim}px, q={q})"
+
+        if best_doc_file is not None and best_doc_size < orig_size:
+            shutil.copy2(best_doc_file, out_path)
+            return orig_size, best_doc_size, f"Closest achievable DOC ({_fmt_kb(best_doc_size)}) for target {_fmt_kb(target_bytes)}"
         shutil.copy2(src_path, out_path)
-        return orig_size, orig_size, f"Already at {ext.upper()} structural minimum ({_fmt_kb(orig_size)})"
+        return orig_size, orig_size, f"Already at DOC structural minimum ({_fmt_kb(orig_size)})"
 
     raise ValueError(f"Unsupported compression format: .{ext}")
 

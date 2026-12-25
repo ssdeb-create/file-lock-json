@@ -904,11 +904,14 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
         return {"tasks": auth.list_user_history(uid)}
 
     if name == "digilocker_check_vault":
+        from concurrent.futures import ThreadPoolExecutor
+
         overview = vault.get_overview(uid)
         folder_id = args.get("folder_id")
         wanted_ids = set(args.get("file_ids") or [])
-        report = []
+        report: list[dict[str, Any]] = []
         ready_count = 0
+        pdf_probe_indices: list[tuple[int, str]] = []
         for f in overview["files"]:
             if f.get("trashed"):
                 continue
@@ -935,19 +938,35 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                     status = "pdf_locked"
                     reason = "Valid PDF format/size, but password-locked — unlock for DigiLocker preview."
                 elif ext == ".pdf":
-                    try:
-                        _, pt = vault.read_file_bytes(uid, f["id"])
-                        if is_pdf_encrypted(pt):
-                            status = "pdf_locked"
-                            reason = "Valid PDF format/size, but password-locked — unlock for DigiLocker preview."
-                    except Exception:
-                        pass
+                    pdf_probe_indices.append((len(report), f["id"]))
                 rec = {"id": f["id"], "name": fname, "size": sz, "ready": True, "status": status, "reason": reason}
                 ready_count += 1
             report.append(rec)
+
+        deep_check_skipped = False
+        if pdf_probe_indices and (len(pdf_probe_indices) <= 3 or (wanted_ids and len(pdf_probe_indices) <= 6)):
+            def _probe_enc(fid: str) -> bool:
+                try:
+                    _, pt = vault.read_file_bytes(uid, fid)
+                    return is_pdf_encrypted(pt)
+                except Exception:
+                    return False
+
+            with ThreadPoolExecutor(max_workers=min(4, len(pdf_probe_indices))) as pool:
+                results = list(pool.map(lambda p: _probe_enc(p[1]), pdf_probe_indices))
+            for (ridx, _fid), is_enc in zip(pdf_probe_indices, results, strict=True):
+                if is_enc:
+                    report[ridx]["status"] = "pdf_locked"
+                    report[ridx]["reason"] = "Valid PDF format/size, but password-locked — unlock for DigiLocker preview."
+        elif pdf_probe_indices:
+            deep_check_skipped = True
+
+        summary: dict[str, Any] = {"total": len(report), "ready": ready_count, "needs_prep": len(report) - ready_count}
+        if deep_check_skipped:
+            summary["note"] = "Skipped deep PDF encryption scans for bulk listing to keep response fast; pass specific file_ids (<= 6) to inspect."
         return {
             "files": report,
-            "summary": {"total": len(report), "ready": ready_count, "needs_prep": len(report) - ready_count},
+            "summary": summary,
         }
 
     if name == "rename_vault_file":
