@@ -163,6 +163,9 @@ class TestRemoteMCP(unittest.TestCase):
             self.assertNotIn("lock", t["name"].replace("digilocker", ""))
             self.assertNotIn("delete", t["name"])
             self.assertNotIn("password", json.dumps(t["inputSchema"]).lower())
+            ann = t.get("annotations") or {}
+            for hint in ("readOnlyHint", "destructiveHint", "openWorldHint"):
+                self.assertIsInstance(ann.get(hint), bool, f"{t['name']} missing boolean annotation {hint}")
 
         # Upload sample PNG & PDF for user A
         up_png = self.client_a.post(

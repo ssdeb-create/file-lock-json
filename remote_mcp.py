@@ -625,6 +625,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+_READ_ONLY_TOOLS = {
+    "list_vault_folders",
+    "list_vault_files",
+    "list_recent_history",
+    "digilocker_check_vault",
+    "export_vault_zip",
+}
+_DESTRUCTIVE_TOOLS = {
+    "revoke_vault_share_link",
+}
+_OPEN_WORLD_TOOLS = {
+    "email_vault_share_link",
+}
+
+# Ensure every advertised tool explicitly declares all three OpenAI/MCP safety hint booleans.
+for _tool in TOOL_DEFINITIONS:
+    _tname = _tool["name"]
+    _tool["annotations"] = {
+        "readOnlyHint": _tname in _READ_ONLY_TOOLS,
+        "destructiveHint": _tname in _DESTRUCTIVE_TOOLS,
+        "openWorldHint": _tname in _OPEN_WORLD_TOOLS,
+    }
+
 
 def _parse_size_bytes(raw: str) -> int:
     m = SIZE_RE.match(str(raw or ""))
