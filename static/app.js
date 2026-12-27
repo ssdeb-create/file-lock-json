@@ -306,7 +306,6 @@
   const infoBtn = document.getElementById("infoBtn");
   const infoDialog = document.getElementById("infoDialog");
   const closeDialogBtn = document.getElementById("closeDialogBtn");
-  const offlineBadge = document.getElementById("offlineBadge");
 
   const toolHeading = document.getElementById("toolHeading");
   const toolSubheading = document.getElementById("toolSubheading");
@@ -342,13 +341,6 @@
     ? "The local processing service is not running. Start it with your launcher and keep the window open."
     : "Unable to reach the processing service right now. Please wait a moment and try again.";
 
-  function setOfflineBadge(isOffline, text) {
-    offlineBadge.classList.toggle("offline", isOffline);
-    const dot = document.createElement("span");
-    dot.className = "dot";
-    offlineBadge.replaceChildren(dot, document.createTextNode(` ${text}`));
-  }
-
   function authHeaders(extra = {}) {
     const h = { "X-Requested-With": "LocalFileStudio", ...extra };
     if (tabSessionId && tabSessionToken) {
@@ -356,13 +348,6 @@
       h["X-Session-Token"] = tabSessionToken;
     }
     return h;
-  }
-
-  function ticketBadgeText() {
-    if (currentUser) {
-      return "Encrypted · Saved 24h";
-    }
-    return IS_LOCAL_HOST ? "Local · Clears on close" : "Private · Clears on close";
   }
 
   function showAuthError(msg) {
@@ -466,7 +451,6 @@
       if (vaultSidebarGroup) vaultSidebarGroup.classList.remove("hidden");
       historyCard.classList.remove("hidden");
       wipeNowBtn.textContent = "Clear results";
-      setOfflineBadge(false, ticketBadgeText(tabSessionId));
       fetchHistory();
       if (window.LFCVault && typeof window.LFCVault.onAuthChange === "function") {
         window.LFCVault.onAuthChange(currentUser);
@@ -489,7 +473,6 @@
       authGateCard.classList.toggle("hidden", isGuestActive);
       workspaceSection.classList.toggle("hidden", !isGuestActive);
       document.body.classList.toggle("auth-active", !isGuestActive);
-      setOfflineBadge(false, ticketBadgeText(tabSessionId));
       if (window.LFCVault && typeof window.LFCVault.onAuthChange === "function") {
         window.LFCVault.onAuthChange(null);
       }
@@ -1196,9 +1179,7 @@
       ws.addEventListener("message", (ev) => {
         try {
           const msg = JSON.parse(ev.data);
-          if (msg.type === "ticket_live" && tabSessionId) {
-            setOfflineBadge(false, ticketBadgeText(tabSessionId));
-          } else if (msg.type === "ping" && ws.readyState === WebSocket.OPEN) {
+          if (msg.type === "ping" && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: "pong" }));
           }
         } catch {}
@@ -1245,7 +1226,6 @@
       const data = await res.json();
       tabSessionId = data.ticket_id || data.session_id;
       tabSessionToken = data.session_token;
-      setOfflineBadge(false, ticketBadgeText(tabSessionId));
       connectTicketWebSocket();
     })();
     try {
@@ -1485,7 +1465,6 @@
 
   async function checkBackendHealth() {
     if (window.location.protocol === "file:") {
-      setOfflineBadge(true, IS_LOCAL_HOST ? "Service not running" : "Reconnecting...");
       showError(BACKEND_MISSING_MSG);
       return false;
     }
@@ -1501,10 +1480,8 @@
       if (currentUser || guestActive) {
         await ensureSession();
       }
-      setOfflineBadge(false, ticketBadgeText(tabSessionId));
       return true;
     } catch {
-      setOfflineBadge(true, IS_LOCAL_HOST ? "Service stopped" : "Temporarily unavailable");
       return false;
     }
   }

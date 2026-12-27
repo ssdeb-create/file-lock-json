@@ -101,37 +101,6 @@ body {
   flex-wrap: wrap;
 }
 
-.status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border-radius: 999px;
-  font-size: 0.76rem;
-  font-weight: 500;
-  color: var(--muted);
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-}
-
-.status-pill .dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #3d9a7b;
-  flex-shrink: 0;
-}
-
-.status-pill.offline {
-  background: var(--danger-soft);
-  color: var(--danger);
-  border-color: var(--danger-border);
-}
-
-.status-pill.offline .dot {
-  background: var(--danger);
-}
-
 .account-pill {
   display: inline-flex;
   align-items: center;
@@ -257,12 +226,6 @@ body.auth-active .container {
 
   body.auth-active .topbar .subtitle {
     color: rgba(255, 255, 255, 0.7);
-  }
-
-  body.auth-active .topbar .status-pill:not(.offline) {
-    background: var(--primary-soft);
-    border-color: #c5ddd5;
-    color: var(--primary);
   }
 
   body.auth-active .topbar .ghost-btn {
