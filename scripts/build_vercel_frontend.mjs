@@ -74,17 +74,51 @@ if (!indexHtml.includes('name="lfc-backend-url"')) {
 }
 fs.writeFileSync(path.join(distDir, "index.html"), indexHtml, "utf8");
 
+const pagesDir = path.join(root, "pages");
+const sitemapUrls = [
+  { loc: `${siteOrigin}/`, changefreq: "weekly", priority: "1.0" },
+];
+const lastmod = new Date().toISOString().slice(0, 10);
+
+if (fs.existsSync(pagesDir)) {
+  for (const entry of fs.readdirSync(pagesDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".html")) continue;
+    let pageHtml = fs.readFileSync(path.join(pagesDir, entry.name), "utf8");
+    for (const [origName, hashedName] of hashedMap.entries()) {
+      const escaped = origName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      pageHtml = pageHtml.replace(
+        new RegExp(`/static/${escaped}(?:\\?v=[^"'\\s>]+)?`, "g"),
+        `/static/${hashedName}`
+      );
+    }
+    fs.writeFileSync(path.join(distDir, entry.name), pageHtml, "utf8");
+    const slug = path.basename(entry.name, ".html");
+    sitemapUrls.push({
+      loc: `${siteOrigin}/${slug}`,
+      changefreq: "monthly",
+      priority: "0.8",
+    });
+  }
+}
+
 fs.writeFileSync(
   path.join(distDir, "robots.txt"),
   `User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${siteOrigin}/sitemap.xml\n`,
   "utf8"
 );
 
+const sitemapBody = sitemapUrls
+  .map(
+    (u) =>
+      `  <url><loc>${u.loc}</loc><lastmod>${lastmod}</lastmod><changefreq>${u.changefreq}</changefreq><priority>${u.priority}</priority></url>`
+  )
+  .join("\n");
+
 fs.writeFileSync(
   path.join(distDir, "sitemap.xml"),
   `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
-    `  <url><loc>${siteOrigin}/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>\n` +
+    `${sitemapBody}\n` +
     `</urlset>\n`,
   "utf8"
 );

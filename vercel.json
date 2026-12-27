@@ -4,6 +4,8 @@
   "installCommand": "echo skip-npm-install",
   "buildCommand": "node scripts/build_vercel_frontend.mjs",
   "outputDirectory": "dist",
+  "cleanUrls": true,
+  "trailingSlash": false,
   "rewrites": [
     {
       "source": "/api/auth/:path*",
@@ -68,14 +70,14 @@
       ]
     },
     {
-      "source": "/((?!static/|robots\\.txt$|sitemap\\.xml$).*)",
+      "source": "/((?!static/|robots\\.txt$|sitemap\\.xml$|lock-file$|compress-pdf$|convert-pdf$).*)",
       "headers": [
         { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate, max-age=0" },
         { "key": "Pragma", "value": "no-cache" }
       ]
     },
     {
-      "source": "/(robots\\.txt|sitemap\\.xml)",
+      "source": "/(robots\\.txt|sitemap\\.xml|lock-file|compress-pdf|convert-pdf)",
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=3600, stale-while-revalidate=86400" }
       ]
