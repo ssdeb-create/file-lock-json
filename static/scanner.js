@@ -77,6 +77,7 @@
   const scanImportDropZone = document.getElementById("scanImportDropZone");
   const scanImportPickBtn = document.getElementById("scanImportPickBtn");
   const scanPasteBtn = document.getElementById("scanPasteBtn");
+  const scanImportInput = document.getElementById("scanImportInput") || document.getElementById("scanFileInput");
   const scanFileInput = document.getElementById("scanFileInput");
 
   let activeSource = "camera";
@@ -435,7 +436,7 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (err) {
       showErr(err?.message || `Could not download ${fallbackFilename}.`);
     }
@@ -588,73 +589,231 @@
   }
 
   function createStreamDecoder(sourceLabel) {
-    let rawBuf = new Uint8Array(0);
+    let chunks = [];
+    let totalLen = 0;
+    let searchFrom = 0;
+    let pendingKind = ""; // "" | "jpeg" | "png"
     const textDecoder = new TextDecoder("utf-8", { fatal: false });
+
+    function flatten() {
+      if (chunks.length === 0) return new Uint8Array(0);
+      if (chunks.length === 1) return chunks[0];
+      const out = new Uint8Array(totalLen);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        out.set(chunks[i], off);
+        off += chunks[i].length;
+      }
+      chunks = [out];
+      return out;
+    }
+
+    function setBuf(buf) {
+      if (!buf || !buf.length) {
+        chunks = [];
+        totalLen = 0;
+      } else {
+        chunks = [buf];
+        totalLen = buf.length;
+      }
+      searchFrom = 0;
+      pendingKind = "";
+    }
+
+    function parseJpegEnd(buf, start) {
+      if (start + 3 >= buf.length) return -1;
+      if (buf[start] !== 0xff || buf[start + 1] !== 0xd8 || buf[start + 2] !== 0xff) return -2;
+      let pos = start + 2;
+      let sawSos = false;
+      while (pos < buf.length) {
+        if (buf[pos] !== 0xff) {
+          if (!sawSos) return -2;
+          pos += 1;
+          continue;
+        }
+        while (pos < buf.length && buf[pos] === 0xff) pos += 1;
+        if (pos >= buf.length) return -1;
+        const marker = buf[pos++];
+        if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          continue;
+        }
+        if (marker === 0xd9) {
+          return pos;
+        }
+        if (marker === 0xd8) {
+          return -2;
+        }
+        if (pos + 2 > buf.length) return -1;
+        const segLen = (buf[pos] << 8) | buf[pos + 1];
+        if (segLen < 2) return -2;
+        if (pos + segLen > buf.length) return -1;
+        pos += segLen;
+        if (marker === 0xda) {
+          sawSos = true;
+          while (pos < buf.length) {
+            if (buf[pos] !== 0xff) {
+              pos += 1;
+              continue;
+            }
+            if (pos + 1 >= buf.length) return -1;
+            const next = buf[pos + 1];
+            if (next === 0x00 || (next >= 0xd0 && next <= 0xd7)) {
+              pos += 2;
+              continue;
+            }
+            if (next === 0xff) {
+              pos += 1;
+              continue;
+            }
+            break;
+          }
+        }
+      }
+      return -1;
+    }
+
+    function parsePngEnd(buf, start) {
+      if (start + 8 > buf.length) return -1;
+      let pos = start + 8;
+      while (pos < buf.length) {
+        if (pos + 8 > buf.length) return -1;
+        const len = (
+          ((buf[pos] << 24) >>> 0) +
+          (buf[pos + 1] << 16) +
+          (buf[pos + 2] << 8) +
+          buf[pos + 3]
+        ) >>> 0;
+        if (len > MAX_STREAM_BUFFER) return -2;
+        const t0 = buf[pos + 4];
+        const t1 = buf[pos + 5];
+        const t2 = buf[pos + 6];
+        const t3 = buf[pos + 7];
+        const isAlpha = (b) => (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+        if (!isAlpha(t0) || !isAlpha(t1) || !isAlpha(t2) || !isAlpha(t3)) return -2;
+        const end = pos + 12 + len;
+        if (end > buf.length) return -1;
+        if (t0 === 73 && t1 === 69 && t2 === 78 && t3 === 68) { // IEND
+          return len === 0 ? end : -2;
+        }
+        pos = end;
+      }
+      return -1;
+    }
+
+    function emitPrintableText(byteSlice) {
+      if (!byteSlice || !byteSlice.length) return;
+      const txt = textDecoder.decode(byteSlice, { stream: true });
+      if (!txt) return;
+      let printable = 0;
+      for (let i = 0; i < txt.length; i++) {
+        const c = txt.charCodeAt(i);
+        if (c === 9 || c === 10 || c === 13 || (c >= 32 && c <= 126) || c >= 160) printable += 1;
+      }
+      if (printable / txt.length >= 0.75) {
+        streamTextBuffer = (streamTextBuffer + txt).slice(-MAX_TEXT_BUFFER);
+      }
+    }
+
+    function clear() {
+      chunks = [];
+      totalLen = 0;
+      searchFrom = 0;
+      pendingKind = "";
+    }
+
+    function flush() {
+      const tail = textDecoder.decode();
+      if (tail) {
+        streamTextBuffer = (streamTextBuffer + tail).slice(-MAX_TEXT_BUFFER);
+        updateStreamUi();
+      }
+    }
 
     function append(chunk) {
       const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
       if (!bytes.length) return;
       streamTotalBytes += bytes.length;
+      chunks.push(bytes);
+      totalLen += bytes.length;
 
-      const merged = new Uint8Array(rawBuf.length + bytes.length);
-      merged.set(rawBuf, 0);
-      merged.set(bytes, rawBuf.length);
-      rawBuf = merged;
+      let rawBuf = flatten();
       if (rawBuf.length > MAX_STREAM_BUFFER) {
         rawBuf = rawBuf.slice(rawBuf.length - MAX_STREAM_BUFFER);
+        setBuf(rawBuf);
       }
 
-      let foundImage = false;
       const autoImport = !scanStreamAutoToggle || scanStreamAutoToggle.checked;
-
-      // Scan for complete JPEG images
-      while (autoImport) {
-        const jStart = indexOfBytes(rawBuf, JPEG_SOI, 0);
-        if (jStart === -1) break;
-        const jEnd = indexOfBytes(rawBuf, JPEG_EOI, jStart + 128);
-        if (jEnd === -1) break;
-        const imgBytes = rawBuf.slice(jStart, jEnd + 2);
-        rawBuf = rawBuf.slice(jEnd + 2);
-        const fname = `${sourceLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${Date.now()}.jpg`;
-        addPages([{ file: new File([imgBytes], fname, { type: "image/jpeg" }), source: sourceLabel }]);
-        streamImagesImported += 1;
-        foundImage = true;
+      if (!autoImport) {
+        emitPrintableText(bytes);
+        if (rawBuf.length > 16384) setBuf(rawBuf.slice(-1024));
+        updateStreamUi();
+        return;
       }
 
-      // Scan for complete PNG images
-      while (autoImport) {
-        const pStart = indexOfBytes(rawBuf, PNG_SIG, 0);
-        if (pStart === -1) break;
-        const pEnd = indexOfBytes(rawBuf, PNG_IEND, pStart + 64);
-        if (pEnd === -1) break;
-        const imgBytes = rawBuf.slice(pStart, pEnd + PNG_IEND.length);
-        rawBuf = rawBuf.slice(pEnd + PNG_IEND.length);
-        const fname = `${sourceLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${Date.now()}.png`;
-        addPages([{ file: new File([imgBytes], fname, { type: "image/png" }), source: sourceLabel }]);
-        streamImagesImported += 1;
-        foundImage = true;
+      while (rawBuf.length > 0) {
+        const scanStart = Math.max(0, searchFrom);
+        const jStart = indexOfBytes(rawBuf, JPEG_SOI, scanStart);
+        const pStart = indexOfBytes(rawBuf, PNG_SIG, scanStart);
+
+        if (jStart === -1 && pStart === -1) {
+          emitPrintableText(rawBuf.subarray(scanStart));
+          pendingKind = "";
+          if (rawBuf.length > 16384) {
+            setBuf(rawBuf.slice(rawBuf.length - 8));
+          } else {
+            searchFrom = Math.max(0, rawBuf.length - 8);
+          }
+          break;
+        }
+
+        let pickKind = "";
+        let pickStart = -1;
+        if (jStart !== -1 && (pStart === -1 || jStart < pStart)) {
+          pickKind = "jpeg";
+          pickStart = jStart;
+        } else {
+          pickKind = "png";
+          pickStart = pStart;
+        }
+
+        if (pickStart > scanStart) {
+          emitPrintableText(rawBuf.subarray(scanStart, pickStart));
+        }
+
+        const endPos = pickKind === "jpeg" ? parseJpegEnd(rawBuf, pickStart) : parsePngEnd(rawBuf, pickStart);
+        if (endPos === -1) {
+          pendingKind = pickKind;
+          if (pickStart > 0) {
+            rawBuf = rawBuf.slice(pickStart);
+            setBuf(rawBuf);
+            pendingKind = pickKind;
+          }
+          searchFrom = 0;
+          break;
+        }
+        if (endPos === -2) {
+          searchFrom = pickStart + (pickKind === "jpeg" ? 3 : 8);
+          pendingKind = "";
+          continue;
+        }
+
+        const imgBytes = rawBuf.slice(pickStart, endPos);
+        rawBuf = rawBuf.slice(endPos);
+        setBuf(rawBuf);
+        const ext = pickKind === "jpeg" ? "jpg" : "png";
+        const mime = pickKind === "jpeg" ? "image/jpeg" : "image/png";
+        const fname = `${sourceLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_")}_${Date.now()}.${ext}`;
+        const added = Number(addPages([{ file: new File([imgBytes], fname, { type: mime }), source: sourceLabel }]) || 0);
+        streamImagesImported += added;
       }
 
-      // If buffer is not currently inside a binary image header, surface printable text
-      const waitingJpeg = indexOfBytes(rawBuf, JPEG_SOI, 0) !== -1;
-      const waitingPng = indexOfBytes(rawBuf, PNG_SIG, 0) !== -1;
-      if (!foundImage && !waitingJpeg && !waitingPng) {
-        const txt = textDecoder.decode(bytes);
-        let printable = 0;
-        for (let i = 0; i < txt.length; i++) {
-          const c = txt.charCodeAt(i);
-          if (c === 9 || c === 10 || c === 13 || (c >= 32 && c <= 126)) printable += 1;
-        }
-        if (txt.length > 0 && printable / txt.length >= 0.75) {
-          streamTextBuffer = (streamTextBuffer + txt).slice(-MAX_TEXT_BUFFER);
-          // Avoid unbounded binary buffer growth for pure text streams
-          if (rawBuf.length > 16384) rawBuf = rawBuf.slice(-1024);
-        }
+      if (pendingKind && rawBuf.length >= MAX_STREAM_BUFFER) {
+        clear();
       }
       updateStreamUi();
     }
 
-    return { append };
+    return { append, flush, clear };
   }
 
   function renderTextBufferToPage(text, sourceLabel) {
@@ -739,8 +898,16 @@
     "000018f0-0000-1000-8000-00805f9b34fb", // Portable printer/scanner GATT
   ];
 
+  function onBtCharChanged(evt) {
+    const val = evt.target.value;
+    if (val && streamDecoder) {
+      streamDecoder.append(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
+    }
+  }
+
   function disconnectBluetooth() {
     btNotifyChars.forEach((ch) => {
+      try { ch.removeEventListener("characteristicvaluechanged", onBtCharChanged); } catch {}
       try { ch.stopNotifications(); } catch {}
     });
     btNotifyChars = [];
@@ -775,10 +942,10 @@
         });
         btDevice = dev;
         dev.addEventListener("gattserverdisconnected", () => {
+          const dname = dev.name || "Bluetooth device";
+          disconnectBluetooth();
           setPill(scanBtBadge, "Disconnected", "warn");
-          if (scanBtStatus) scanBtStatus.textContent = `${dev.name || "Bluetooth device"} disconnected`;
-          if (scanBtDisconnectBtn) scanBtDisconnectBtn.classList.add("hidden");
-          if (scanBtConnectBtn) scanBtConnectBtn.classList.remove("hidden");
+          if (scanBtStatus) scanBtStatus.textContent = `${dname} disconnected`;
         });
 
         const server = await dev.gatt.connect();
@@ -818,12 +985,7 @@
                 if (ch.properties.notify || ch.properties.indicate) {
                   try {
                     await ch.startNotifications();
-                    ch.addEventListener("characteristicvaluechanged", (evt) => {
-                      const val = evt.target.value;
-                      if (val && streamDecoder) {
-                        streamDecoder.append(new Uint8Array(val.buffer, val.byteOffset, val.byteLength));
-                      }
-                    });
+                    ch.addEventListener("characteristicvaluechanged", onBtCharChanged);
                     btNotifyChars.push(ch);
                     subscribedCount += 1;
                   } catch {}
@@ -939,6 +1101,8 @@
         usbDevice = ev.device;
         setPill(scanUsbBadge, "Plugged in", "ok");
         if (scanUsbStatus) scanUsbStatus.textContent = `${ev.device.productName || "USB device"} connected`;
+        if (scanUsbDisconnectBtn) scanUsbDisconnectBtn.classList.remove("hidden");
+        if (scanUsbConnectBtn) scanUsbConnectBtn.classList.add("hidden");
         renderUsbDetails(ev.device);
       });
       navigator.usb.addEventListener("disconnect", (ev) => {
@@ -1091,27 +1255,36 @@
     return lower.endsWith(".tmp") || lower.endsWith(".part") || lower.endsWith(".crdownload") || lower.endsWith(".download");
   }
 
+  const folderPendingSizes = new Map();
   async function scanWatchedFolderOnce() {
     if (!folderHandle) return;
+    const handleSnap = folderHandle;
     const newlyFound = [];
     try {
-      for await (const entry of folderHandle.values()) {
+      for await (const entry of handleSnap.values()) {
         if (entry.kind !== "file" || isIgnoredScanFile(entry.name)) continue;
         if (!SCAN_EXTS.has(getExt(entry.name))) continue;
         try {
           const f = await entry.getFile();
           if (!f || f.size === 0) continue;
-          const key = `${entry.name}|${f.size}|${f.lastModified}`;
+          const sig = `${f.size}|${f.lastModified}`;
+          const prevSig = folderPendingSizes.get(entry.name);
+          if (prevSig !== sig) {
+            folderPendingSizes.set(entry.name, sig);
+            continue;
+          }
+          const key = `${entry.name}|${sig}`;
           if (folderSeenKeys.has(key)) continue;
           folderSeenKeys.add(key);
           newlyFound.push({ file: f, source: "Folder" });
         } catch {}
       }
+      if (folderHandle !== handleSnap) return;
       if (newlyFound.length > 0) {
         newlyFound.sort((a, b) => a.file.lastModified - b.file.lastModified);
         addPages(newlyFound);
         if (scanFolderStatus) {
-          scanFolderStatus.textContent = `Watching "${folderHandle.name}" — imported ${newlyFound.length} new file${newlyFound.length === 1 ? "" : "s"}`;
+          scanFolderStatus.textContent = `Watching "${handleSnap.name}" — imported ${newlyFound.length} new file${newlyFound.length === 1 ? "" : "s"}`;
         }
       }
     } catch {
@@ -1125,6 +1298,7 @@
       clearInterval(folderTimer);
       folderTimer = null;
     }
+    folderPendingSizes.clear();
     folderHandle = null;
     setPill(scanFolderBadge, "Off", "");
     if (scanFolderCheckBtn) scanFolderCheckBtn.classList.add("hidden");
@@ -1152,7 +1326,9 @@
         if (scanFolderStopBtn) scanFolderStopBtn.classList.remove("hidden");
         if (scanFolderPickBtn) scanFolderPickBtn.classList.add("hidden");
         await scanWatchedFolderOnce();
-        folderTimer = setInterval(scanWatchedFolderOnce, 3000);
+        if (folderHandle === handle) {
+          folderTimer = setInterval(scanWatchedFolderOnce, 3000);
+        }
       } catch (err) {
         if (err && err.name === "AbortError") return;
         showErr(err?.message || "Could not open folder for watching.");
@@ -1168,21 +1344,30 @@
   }
 
   // --- DRAG & DROP, FILE PICKER, CLIPBOARD PASTE ---
-  if (scanImportPickBtn && scanFileInput) {
+  if (scanImportInput && scanImportInput !== scanFileInput) {
+    scanImportInput.addEventListener("change", () => {
+      clearErr();
+      const files = Array.from(scanImportInput.files || []).map((f) => ({ file: f, source: "Import" }));
+      scanImportInput.value = "";
+      addPages(files);
+    });
+  }
+  if (scanImportPickBtn && scanImportInput) {
     scanImportPickBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      scanFileInput.click();
+      scanImportInput.click();
     });
   }
   if (scanImportDropZone) {
     scanImportDropZone.addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
-      if (scanFileInput) scanFileInput.click();
+      if (scanImportInput) scanImportInput.click();
     });
     scanImportDropZone.addEventListener("keydown", (e) => {
+      if (e.target.closest("button")) return;
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        if (scanFileInput) scanFileInput.click();
+        if (scanImportInput) scanImportInput.click();
       }
     });
     ["dragenter", "dragover"].forEach((ev) => {

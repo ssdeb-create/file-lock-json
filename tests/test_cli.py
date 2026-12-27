@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import io
 import json
 import os
 import subprocess
@@ -158,7 +157,7 @@ class TestFileLockCLI(unittest.TestCase):
         bad_txt = dl_dir / "notes.txt"
         bad_txt.write_text("hello", encoding="utf-8")
         pdf = make_pdf(dl_dir / "invoice_tax_2026.pdf", "Tax invoice receipt payment GST total 1000")
-        run_cli("lock", str(pdf), "--password", "pw1234", "--delete-original")
+        run_cli("lock", str(pdf), "--password", "pw123456", "--delete-original")
 
         chk = run_cli("digilocker-check", str(dl_dir), "--json")
         self.assertEqual(chk.returncode, 0, chk.stderr)
@@ -170,7 +169,7 @@ class TestFileLockCLI(unittest.TestCase):
         self.assertTrue(by_name["invoice_tax_2026_locked.pdf"]["ready"])
 
         # Add a .locked file
-        run_cli("lock", str(dl_dir / "ok.png"), "--password", "pw1234")
+        run_cli("lock", str(dl_dir / "ok.png"), "--password", "pw123456")
         chk2 = run_cli("digilocker-check", str(dl_dir), "--json")
         by_name2 = {f["name"]: f for f in json.loads(chk2.stdout)["files"]}
         self.assertEqual(by_name2["ok.png.locked"]["status"], "locked")
@@ -190,6 +189,55 @@ class TestFileLockCLI(unittest.TestCase):
         moved = json.loads(sr.stdout)["items"][0]
         self.assertFalse((sort_dir / "invoice_2026.pdf").exists())
         self.assertTrue(Path(moved["destination"]).exists())
+
+    def test_p1_cli_out_dot_dir_lock_unlock_sort_recursive_and_allow_rasterize(self) -> None:
+        # 1. Trailing separator forces directory even when folder name has a dot; file -o works on lock
+        png = make_png(self.root / "card.png", (30, 80, 120), (300, 300))
+        dot_dir_arg = str(self.root / "release.v1") + os.sep
+        rc = run_cli("convert", str(png), "--to", "pdf", "--page-size", "letter", "--out", dot_dir_arg, "--json")
+        self.assertEqual(rc.returncode, 0, rc.stderr)
+        pdf_out = Path(json.loads(rc.stdout)["outputs"][0]["output_path"])
+        self.assertEqual(pdf_out.parent.name, "release.v1")
+        with pymupdf.open(str(pdf_out)) as d:
+            self.assertAlmostEqual(d[0].rect.width, 612.0, delta=1.0)
+
+        txt = self.root / "note.txt"
+        txt.write_text("top secret", encoding="utf-8")
+        explicit_lock = self.root / "vault_copy.txt.locked"
+        lk = run_cli("lock", str(txt), "--password", "StrongPw88", "--out", str(explicit_lock), "--json")
+        self.assertEqual(lk.returncode, 0, lk.stderr)
+        self.assertEqual(Path(json.loads(lk.stdout)["outputs"][0]["output_path"]).name, "vault_copy.txt.locked")
+
+        # 2. sort --recursive skips already-sorted topic folders & hidden folders while sorting nested unsorted dumps
+        sroot = self.root / "sorted_tree"
+        (sroot / "Tax & Finance").mkdir(parents=True)
+        (sroot / ".hidden").mkdir(parents=True)
+        (sroot / "inbox" / "2026").mkdir(parents=True)
+        kept = make_pdf(sroot / "Tax & Finance" / "misc_keep.pdf", "Arbitrary document kept inside Tax folder")
+        hidden_f = sroot / ".hidden" / "secret.txt"
+        hidden_f.write_text("hidden", encoding="utf-8")
+        nested_inv = make_pdf(sroot / "inbox" / "2026" / "invoice_99.pdf", "Invoice receipt billing payment GST INR 5000")
+
+        sr = run_cli("sort", str(sroot), "--recursive", "--json")
+        self.assertEqual(sr.returncode, 0, sr.stderr)
+        items = json.loads(sr.stdout)["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["file"], "invoice_99.pdf")
+        self.assertTrue(kept.exists())
+        self.assertTrue(hidden_f.exists())
+        self.assertFalse(nested_inv.exists())
+
+        # 3. compress --allow-rasterize reaches tight target on text PDF & markdown --preset raw works
+        big_pdf = make_pdf(self.root / "dense.pdf", "\n".join(f"Line {i}: dense selectable vector text line" for i in range(60)))
+        comp_ra = run_cli("compress", str(big_pdf), "--target", "2KB", "--allow-rasterize", "--out", dot_dir_arg, "--json")
+        self.assertEqual(comp_ra.returncode, 0, comp_ra.stderr)
+        self.assertTrue(Path(json.loads(comp_ra.stdout)["outputs"][0]["output_path"]).is_file())
+
+        rmd = run_cli("markdown", str(big_pdf), "--preset", "raw", "--out", dot_dir_arg, "--json")
+        self.assertEqual(rmd.returncode, 0, rmd.stderr)
+        md_res = json.loads(rmd.stdout)
+        self.assertEqual(md_res["markdown_metrics"]["preset"], "preserve")
+        self.assertIn("<!-- Page 1 -->", Path(md_res["outputs"][0]["output_path"]).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ COPY --chown=appuser:appgrp remote_mcp.py /app/remote_mcp.py
 COPY --chown=appuser:appgrp mcp_oauth.py /app/mcp_oauth.py
 COPY --chown=appuser:appgrp scanner_bridge.py /app/scanner_bridge.py
 COPY --chown=appuser:appgrp Start-ScannerBridge.bat /app/Start-ScannerBridge.bat
+COPY --chown=appuser:appgrp lfc_core /app/lfc_core
+COPY --chown=appuser:appgrp routes /app/routes
 COPY --chown=appuser:appgrp static /app/static
 
 RUN mkdir -p /app/jobs /app/data && chown -R appuser:appgrp /app/jobs /app/data

@@ -45,7 +45,7 @@ export default async function handler(request: Request): Promise<Response> {
     const res = await fetch(PING_URL, {
       method: "GET",
       headers: { "User-Agent": "NeonKeepAlive/1.0" },
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.timeout(25_000),
     });
     const elapsedMs = Date.now() - started;
     // Drain body cleanly without buffering large responses

@@ -60,25 +60,44 @@ class S3PathStyleClient:
         self.bucket = bucket.strip()
         self.region = (region or "us-east-1").strip()
         self.timeout = timeout
-        self._lock = threading.Lock()
-        self._conn: http.client.HTTPConnection | None = None
+        self._tls = threading.local()
+        self._conns_lock = threading.Lock()
+        self._all_conns: set[http.client.HTTPConnection] = set()
 
     def _get_conn(self) -> http.client.HTTPConnection:
-        if self._conn is not None:
-            return self._conn
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            return conn
         if self.scheme == "https":
-            self._conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
+            conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
         else:
-            self._conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
-        return self._conn
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        self._tls.conn = conn
+        with self._conns_lock:
+            self._all_conns.add(conn)
+        return conn
 
     def _reset_conn(self) -> None:
-        if self._conn is not None:
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            with self._conns_lock:
+                self._all_conns.discard(conn)
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
+            self._tls.conn = None
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._tls.conn = None
 
     def _signed_request(
         self,
@@ -142,32 +161,31 @@ class S3PathStyleClient:
             req_headers["Content-Type"] = content_type
             req_headers["Content-Length"] = str(len(body))
 
-        with self._lock:
-            last_err: Exception | None = None
-            for attempt in range(2):
-                try:
-                    conn = self._get_conn()
-                    conn.request(method, canonical_uri, body=body if method == "PUT" else None, headers=req_headers)
-                    resp = conn.getresponse()
-                    data = resp.read()
-                    status = resp.status
-                    reason = resp.reason
-                    if resp.will_close:
-                        self._reset_conn()
-                    if 200 <= status < 300:
-                        return data
-                    if method == "DELETE" and status == 404:
-                        return b""
-                    detail = data.decode("utf-8", errors="replace")[:300]
-                    raise VaultStorageError(f"Object storage {method} failed (HTTP {status}): {detail or reason}")
-                except VaultStorageError:
-                    raise
-                except (http.client.HTTPException, OSError) as exc:
-                    last_err = exc
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                conn = self._get_conn()
+                conn.request(method, canonical_uri, body=body if method == "PUT" else None, headers=req_headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                status = resp.status
+                reason = resp.reason
+                if resp.will_close:
                     self._reset_conn()
-                    if attempt == 0:
-                        continue
-            raise VaultStorageError(f"Object storage connection failed: {last_err}")
+                if 200 <= status < 300:
+                    return data
+                if method == "DELETE" and status == 404:
+                    return b""
+                detail = data.decode("utf-8", errors="replace")[:300]
+                raise VaultStorageError(f"Object storage {method} failed (HTTP {status}): {detail or reason}")
+            except VaultStorageError:
+                raise
+            except (http.client.HTTPException, OSError) as exc:
+                last_err = exc
+                self._reset_conn()
+                if attempt == 0:
+                    continue
+        raise VaultStorageError(f"Object storage connection failed: {last_err}")
 
     def put_object(self, key: str, data: bytes, content_type: str = "application/octet-stream") -> None:
         self._signed_request("PUT", key, body=data, content_type=content_type)
@@ -257,5 +275,5 @@ class VaultStorageAdapter:
         if storage_backend == "s3" and storage_key and self.s3_client is not None:
             try:
                 self.s3_client.delete_object(storage_key)
-            except VaultStorageError:
-                pass
+            except VaultStorageError as exc:
+                print(f"[VAULT_S3_WARN] Failed to delete S3 object '{storage_key}': {exc}", flush=True)

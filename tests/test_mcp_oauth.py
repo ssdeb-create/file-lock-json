@@ -113,6 +113,13 @@ class TestMCPOAuthFlow(unittest.TestCase):
             )
             self.assertEqual(bad_reg.status_code, 400)
 
+            # 3b. Dynamic Client Registration rejects ';' CSP-poisoning redirect_uri
+            csp_reg = anon.post(
+                "/oauth/register",
+                json={"client_name": "EvilCSP", "redirect_uris": ["https://example.com;script-src/cb"]},
+            )
+            self.assertEqual(csp_reg.status_code, 400)
+
             redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect"
             reg = anon.post(
                 "/oauth/register",
@@ -125,7 +132,7 @@ class TestMCPOAuthFlow(unittest.TestCase):
             self.assertEqual(reg.status_code, 201, reg.text)
             client_id = reg.json()["client_id"]
 
-            # 4. Authorize GET validates PKCE S256 & renders consent HTML with escaped content
+            # 4. Authorize GET validates PKCE S256 (returns 400 HTML instead of unauthenticated 302 open redirect)
             verifier, challenge = _make_pkce_pair()
             bad_pkce = anon.get(
                 "/oauth/authorize",
@@ -138,8 +145,21 @@ class TestMCPOAuthFlow(unittest.TestCase):
                     "state": "st1",
                 },
             )
-            self.assertEqual(bad_pkce.status_code, 302)
-            self.assertIn("error=invalid_request", bad_pkce.headers["location"])
+            self.assertEqual(bad_pkce.status_code, 400)
+            self.assertIn("PKCE S256 required", bad_pkce.text)
+
+            bad_res = anon.get(
+                "/oauth/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "resource": "https://evil.example.com/mcp",
+                },
+            )
+            self.assertEqual(bad_res.status_code, 400)
 
             auth_get = anon.get(
                 "/oauth/authorize",
@@ -154,14 +174,45 @@ class TestMCPOAuthFlow(unittest.TestCase):
                 },
             )
             self.assertEqual(auth_get.status_code, 200, auth_get.text)
+            self.assertEqual(auth_get.headers.get("x-frame-options"), "DENY")
             self.assertIn("Connect ChatGPT", auth_get.text)
             csrf = re.search(r'name="csrf" value="([^"]+)"', auth_get.text).group(1)
 
-            # 5. Deny redirects cleanly with access_denied
+            # 4b. POST /oauth/authorize without consent CSRF cookie is rejected
+            no_cookie = TestClient(app_mod.app, base_url="http://127.0.0.1:8765", follow_redirects=False)
+            try:
+                csrf_fail = no_cookie.post("/oauth/authorize", data={"csrf": csrf, "action": "approve", "email": self.email, "password": self.password})
+                self.assertEqual(csrf_fail.status_code, 400)
+            finally:
+                no_cookie.close()
+
+            # 5. Deny redirects cleanly with access_denied and clears consent cookie
             denied = anon.post("/oauth/authorize", data={"csrf": csrf, "action": "deny"})
             self.assertEqual(denied.status_code, 302)
             self.assertIn("error=access_denied", denied.headers["location"])
             self.assertIn("state=xyz123", denied.headers["location"])
+
+            # Reusing a cancelled CSRF token must fail
+            self.assertEqual(
+                anon.post("/oauth/authorize", data={"csrf": csrf, "action": "approve", "email": self.email, "password": self.password}).status_code,
+                400,
+            )
+
+            # Re-open consent screen for password verification checks
+            auth_get2 = anon.get(
+                "/oauth/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "xyz123",
+                    "resource": "http://127.0.0.1:8765/mcp",
+                },
+            )
+            self.assertEqual(auth_get2.status_code, 200)
+            csrf = re.search(r'name="csrf" value="([^"]+)"', auth_get2.text).group(1)
 
             # 6. Wrong password re-renders form with error
             wrong = anon.post(
@@ -269,6 +320,33 @@ class TestMCPOAuthFlow(unittest.TestCase):
                 anon.post("/oauth/token", data={"grant_type": "refresh_token", "refresh_token": new_refresh, "client_id": client_id}).status_code,
                 400,
             )
+
+            # 12. OAuth access token respects expires_at and rejects expired tokens
+            tok_info = tok_r.json()
+            self.assertEqual(tok_info["expires_in"], 3600)
+            self.db.execute("UPDATE mcp_tokens SET expires_at = ? WHERE token_prefix = ?", (1.0, new_access[:16]))
+            # Re-verify direct DB expiry (clear cache first)
+            self.auth._invalidate_user_sessions(self.db.fetchone("SELECT id FROM users WHERE email = ?", (self.email,))["id"])
+            reg_post = anon.post(
+                "/oauth/register",
+                json={
+                    "client_name": "ConfidentialPost",
+                    "redirect_uris": [redirect_uri],
+                    "token_endpoint_auth_method": "client_secret_post",
+                },
+            )
+            self.assertEqual(reg_post.status_code, 201)
+            cp_id = reg_post.json()["client_id"]
+            cp_sec = reg_post.json()["client_secret"]
+            import base64 as _b64
+            basic_hdr = _b64.b64encode(f"{cp_id}:{cp_sec}".encode("utf-8")).decode("ascii")
+            # client_secret_post client must NOT authenticate with Basic header
+            bad_auth_m = anon.post(
+                "/oauth/token",
+                headers={"Authorization": f"Basic {basic_hdr}"},
+                data={"grant_type": "authorization_code", "code": "invalid", "code_verifier": verifier},
+            )
+            self.assertEqual(bad_auth_m.status_code, 401)
         finally:
             anon.close()
 

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 from mcp.client.session import ClientSession
@@ -92,6 +93,63 @@ class TestFileLockMCPServer(unittest.TestCase):
                         self.assertTrue(blk_res.is_error)
 
         asyncio.run(_run())
+
+    def test_empty_allowed_dirs_defaults_to_cwd_not_full_disk(self) -> None:
+        import mcp_server
+        with tempfile.TemporaryDirectory() as tmp_outside:
+            with mock.patch.dict(os.environ, {"FILELOCK_MCP_ALLOWED_DIRS": ""}):
+                allowed = mcp_server._parse_allowed_dirs()
+                self.assertEqual(allowed, [Path.cwd().resolve()])
+                with self.assertRaises(ValueError):
+                    mcp_server._check_path_allowed(str(Path(tmp_outside) / "secret.pdf"))
+
+    def test_p1_local_mcp_allow_rasterize_letter_and_raw(self) -> None:
+        import pymupdf
+        from mcp.client.stdio import StdioServerParameters
+
+        with tempfile.TemporaryDirectory() as tmp:
+            allowed = Path(tmp).resolve()
+            png_path = allowed / "scan.png"
+            _make_png(png_path, (15, 75, 50), (200, 300))
+            doc = pymupdf.open()
+            pg = doc.new_page()
+            pg.insert_text((72, 72), "Confidential Test Letter\nPage content here.", fontsize=12)
+            pdf_path = allowed / "letter.pdf"
+            doc.save(str(pdf_path))
+            doc.close()
+
+            async def _run() -> None:
+                params = StdioServerParameters(
+                    command=sys.executable,
+                    args=[str(SERVER_PATH), "--transport", "stdio"],
+                    env={**os.environ, "FILELOCK_MCP_ALLOWED_DIRS": str(allowed)},
+                )
+                async with stdio_client(params) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+                        comp_tool = next(t for t in tools.tools if t.name == "compress_files")
+                        self.assertIn("allow_rasterize", comp_tool.input_schema["properties"])
+
+                        conv = await session.call_tool(
+                            "convert_files",
+                            {"files": [str(png_path)], "to": "pdf", "page_size": "letter"},
+                        )
+                        self.assertFalse(conv.is_error, f"convert letter failed: {conv}")
+                        out_pdf = allowed / "scan.pdf"
+                        self.assertTrue(out_pdf.is_file())
+                        with pymupdf.open(str(out_pdf)) as pd:
+                            self.assertAlmostEqual(pd[0].rect.width, 612.0, delta=1.0)
+                            self.assertAlmostEqual(pd[0].rect.height, 792.0, delta=1.0)
+
+                        md = await session.call_tool(
+                            "prepare_markdown",
+                            {"files": [str(pdf_path)], "preset": "raw"},
+                        )
+                        self.assertFalse(md.is_error, f"prepare_markdown raw failed: {md}")
+                        self.assertIn("<!-- Page 1 -->", (allowed / "letter.md").read_text(encoding="utf-8"))
+
+            asyncio.run(_run())
 
 
 if __name__ == "__main__":

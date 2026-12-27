@@ -17,7 +17,7 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 LOCK_MAGIC = b"LFCLCK01"
 LOCK_EXT = ".locked"
 LOCK_MIME = "application/octet-stream"
-MIN_LOCK_PASSWORD_LEN = 4
+MIN_LOCK_PASSWORD_LEN = 8
 MAX_LOCK_PASSWORD_LEN = 128
 DEFAULT_PBKDF2_ITERS = 150_000
 MIN_PBKDF2_ITERS = 50_000
@@ -50,7 +50,7 @@ def sanitize_filename(name: str) -> str:
 
 
 def split_filename_parts(name: str) -> tuple[str, str]:
-    """Splits filename into (stem, preserved_ext), keeping compound `.ext.locked` intact."""
+    """Splits filename into (stem, preserved_ext), keeping compound `.ext.locked` and dotfiles intact."""
     base = Path(str(name or "file").replace("\\", "/")).name.strip()
     if not base:
         return "file", ""
@@ -60,13 +60,15 @@ def split_filename_parts(name: str) -> tuple[str, str]:
         inner_p = Path(inner)
         if inner_p.suffix:
             ext = f"{inner_p.suffix.lower()}{LOCK_EXT}"
-            stem = inner[: -len(inner_p.suffix)].strip(" .") or "file"
+            stem = inner[: -len(inner_p.suffix)].rstrip(" .") or "file"
             return stem, ext
-        stem = inner.strip(" .") or "file"
+        stem = inner.rstrip(" .") or "file"
         return stem, LOCK_EXT
     p = Path(base)
     ext = p.suffix.lower()
-    stem = (base[: -len(p.suffix)] if p.suffix else base).strip(" .") or "file"
+    if not ext:
+        return base.rstrip(" .") or "file", ""
+    stem = base[: -len(p.suffix)].rstrip(" .") or "file"
     return stem, ext
 
 
@@ -137,11 +139,13 @@ def is_locked_container(data: bytes) -> bool:
 
 
 def is_pdf_filename_or_bytes(filename: str, data: bytes) -> bool:
-    return filename.lower().endswith(".pdf") or data[:5] == b"%PDF-"
+    if filename.lower().endswith(".pdf"):
+        return True
+    return data.lstrip()[:5] == b"%PDF-"
 
 
 def is_pdf_encrypted(data: bytes) -> bool:
-    if data[:5] != b"%PDF-":
+    if b"%PDF-" not in data[:1024]:
         return False
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
@@ -294,11 +298,11 @@ def unlock_file_bytes(
         except Exception as exc:
             raise FileLockError("Invalid locked file metadata.", status_code=400, code="corrupt_locked_file") from exc
 
-        if header.get("v") != 1 or header.get("algo") != "AES-256-GCM":
+        if not isinstance(header, dict) or header.get("v") != 1 or header.get("algo") != "AES-256-GCM":
             raise FileLockError("Unsupported locked file version.", status_code=400, code="unsupported_lock_version")
         try:
             iters = int(header.get("iters", 0))
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise FileLockError("Invalid lock parameters.", status_code=400, code="corrupt_locked_file") from exc
         if iters < MIN_PBKDF2_ITERS or iters > MAX_PBKDF2_ITERS:
             raise FileLockError("Unsupported key derivation iteration count.", status_code=400, code="corrupt_locked_file")

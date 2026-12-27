@@ -162,7 +162,7 @@ class AuthAndRetentionTests(unittest.TestCase):
         self.assertEqual(r_ver.status_code, 200, r_ver.text)
         self.assertEqual(r_ver.json()["user"]["email"], "alice.user@example.com")
 
-        # Forgot password emails the exact user password to verified email
+        # Forgot password sends a single-use reset code & link (NEVER plaintext password)
         r_forgot = self.client.post(
             "/api/auth/forgot-password",
             headers=self._headers(),
@@ -171,8 +171,38 @@ class AuthAndRetentionTests(unittest.TestCase):
         self.assertEqual(r_forgot.status_code, 200, r_forgot.text)
         self.assertEqual(len(self.sent_emails), 3)
         self.assertIn("[No-Reply]", self.sent_emails[1]["subject"])
-        self.assertIn(password, self.sent_emails[-1]["text"])
+        reset_mail = self.sent_emails[-1]["text"]
+        self.assertNotIn(password, reset_mail)
         self.assertEqual(self.sent_emails[-1]["to"], "alice.user@example.com")
+        m_reset_tok = re.search(r"/reset-password\?token=([A-Za-z0-9_-]+)", reset_mail)
+        self.assertIsNotNone(m_reset_tok, reset_mail)
+
+        # GET /reset-password redirects cleanly to /?reset_token=...
+        r_reset_redir = self.client.get(f"/reset-password?token={m_reset_tok.group(1)}", follow_redirects=False)
+        self.assertEqual(r_reset_redir.status_code, 302)
+        self.assertIn(f"reset_token={m_reset_tok.group(1)}", r_reset_redir.headers["location"])
+
+        # Complete reset via token (single-use)
+        reset_pw = "Reset#StrongPass2028!"
+        r_reset = self.client.post(
+            "/api/auth/reset-password",
+            headers=self._headers(),
+            json={"token": m_reset_tok.group(1), "new_password": reset_pw},
+        )
+        self.assertEqual(r_reset.status_code, 200, r_reset.text)
+        self.assertTrue(r_reset.json()["authenticated"])
+        # Replaying same reset token fails
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/reset-password",
+                headers=self._headers(),
+                json={"token": m_reset_tok.group(1), "new_password": "Another#StrongPass2029!"},
+            ).status_code,
+            400,
+        )
+        # No plaintext password blob stored in DB
+        urow = self.db.fetchone("SELECT password_enc FROM users WHERE email = ?", ("alice.user@example.com",))
+        self.assertFalse(self.db.from_blob(urow["password_enc"]))
 
     def test_guest_mode_wipes_on_tab_close_and_never_stores_history(self) -> None:
         tab_hdrs = self._create_tab_session()
@@ -444,8 +474,16 @@ class AuthAndRetentionTests(unittest.TestCase):
         self.assertIn("password was changed", pw_alert["subject"].lower())
         self.assertNotIn(new_pw, pw_alert["text"])
 
-        # Old password no longer signs in; new password works; forgot-password sends new password
+        # Old password no longer signs in; new password works; forgot-password sends reset code (no plaintext pw)
+        mcp_tok = self.client.post("/api/mcp/tokens", headers=self._headers(), json={"label": "TestApp"}).json()
+        self.assertIsNotNone(self.auth.get_user_by_mcp_token(mcp_tok["token"]))
+        up_tok = self.client.get("/api/auth/upload-token", headers=self._headers()).json()["upload_token"]
+        self.assertIsNotNone(self.auth.get_user_by_upload_token(up_tok))
+
         self.client.post("/api/auth/logout", headers=self._headers(), json={})
+        # Logout invalidates bound upload token immediately
+        self.assertIsNone(self.auth.get_user_by_upload_token(up_tok))
+
         self.assertEqual(
             self.client.post("/api/auth/login", headers=self._headers(), json={"email": email, "password": old_pw}).status_code,
             401,
@@ -454,11 +492,27 @@ class AuthAndRetentionTests(unittest.TestCase):
             self.client.post("/api/auth/login", headers=self._headers(), json={"email": email, "password": new_pw}).status_code,
             200,
         )
+        # Re-check change_password revokes active MCP tokens too
+        r_ok2 = self.client.post(
+            "/api/auth/change-password",
+            headers=self._headers(),
+            json={"current_password": new_pw, "new_password": "ThirdSecure!Pass2028$"},
+        )
+        self.assertEqual(r_ok2.status_code, 200, r_ok2.text)
+        self.assertIsNone(self.auth.get_user_by_mcp_token(mcp_tok["token"]))
+
         self.assertEqual(
             self.client.post("/api/auth/forgot-password", headers=self._headers(), json={"email": email}).status_code,
             200,
         )
-        self.assertIn(new_pw, self.sent_emails[-1]["text"])
+        self.assertNotIn("ThirdSecure!Pass2028$", self.sent_emails[-1]["text"])
+        reset_code = re.search(r"reset code is:\s*(\d{6})", self.sent_emails[-1]["text"]).group(1)
+        r_res_pw = self.client.post(
+            "/api/auth/reset-password",
+            headers=self._headers(),
+            json={"email": email, "code": reset_code, "new_password": "FourthSecure!Pass2029$"},
+        )
+        self.assertEqual(r_res_pw.status_code, 200, r_res_pw.text)
 
     def test_security_middleware_requires_client_header(self) -> None:
         r_home = self.client.get("/")
@@ -471,6 +525,35 @@ class AuthAndRetentionTests(unittest.TestCase):
         self.assertEqual(r.status_code, 403)
         r_ok = self.client.get("/api/auth/status", headers=self._headers())
         self.assertEqual(r_ok.status_code, 200)
+
+        # Malformed Host header with CSP injection attempt is rejected
+        r_bad_host = self.client.get("/", headers={"Host": "127.0.0.1:8765;evil"})
+        self.assertEqual(r_bad_host.status_code, 403)
+
+    def test_ws_ticket_unauthenticated_close_does_not_arm_reaper(self) -> None:
+        sh = self._create_tab_session()
+        sid = sh["X-Session-Id"]
+        tok = sh["X-Session-Token"]
+        with self.client.websocket_connect("/api/ws/ticket", headers={"host": "127.0.0.1:8765"}) as ws:
+            ws.send_json({"session_id": sid, "session_token": "wrong-token"})
+            close_msg = ws.receive()
+            self.assertEqual(close_msg.get("type"), "websocket.close")
+            self.assertEqual(close_msg.get("code"), 1008)
+        with app_mod._SESSIONS_LOCK:
+            sess = app_mod._SESSIONS.get(sid)
+            self.assertIsNotNone(sess)
+            self.assertIsNone(sess["ws_disconnected_at"])
+            self.assertFalse(sess["wiped"])
+
+        # Authenticated WS connect/disconnect DOES arm reaper normally
+        with self.client.websocket_connect("/api/ws/ticket", headers={"host": "127.0.0.1:8765"}) as ws2:
+            ws2.send_json({"session_id": sid, "session_token": tok})
+            live_msg = ws2.receive_json()
+            self.assertEqual(live_msg.get("type"), "ticket_live")
+        with app_mod._SESSIONS_LOCK:
+            sess = app_mod._SESSIONS.get(sid)
+            self.assertIsNotNone(sess)
+            self.assertIsNotNone(sess["ws_disconnected_at"])
 
 
 if __name__ == "__main__":

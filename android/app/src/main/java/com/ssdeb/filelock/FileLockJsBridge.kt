@@ -56,7 +56,9 @@ class FileLockJsBridge(
         if (raw.isEmpty()) return false
         val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return false
         return uri.scheme.equals("https", ignoreCase = true) &&
-            uri.host.equals(trustedHost, ignoreCase = true)
+            uri.host.equals(trustedHost, ignoreCase = true) &&
+            uri.port == -1 &&
+            uri.userInfo.isNullOrEmpty()
     }
 
     @JavascriptInterface
@@ -153,7 +155,7 @@ class FileLockJsBridge(
 
     @JavascriptInterface
     fun cancelTransfer(transferId: String?) {
-        if (transferId.isNullOrBlank()) return
+        if (!isTrustedOrigin() || transferId.isNullOrBlank()) return
         val session = transfers.remove(transferId) ?: return
         runCatching { session.stream.close() }
         runCatching { session.tempFile.delete() }
@@ -187,7 +189,16 @@ class FileLockJsBridge(
     @JavascriptInterface
     fun openExternalUrl(url: String?): Boolean {
         if (!isTrustedOrigin() || url.isNullOrBlank()) return false
-        return openExternalHandler(url.trim())
+        val trimmed = url.trim()
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (scheme !in setOf("https", "http", "mailto", "tel", "sms", "whatsapp")) return false
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                openExternalHandler(trimmed)
+            }
+        }
+        return true
     }
 
     @JavascriptInterface
@@ -302,19 +313,27 @@ class FileLockJsBridge(
                 try {
                     activity.startActivity(viewIntent)
                 } catch (_: ActivityNotFoundException) {
-                    ioExecutor.execute {
+                    if (!ioExecutor.isShutdown) {
                         runCatching {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                saveViaMediaStore(destFile, session.filename, session.mimeType)
-                                destFile.delete()
-                            } else {
-                                legacyDownloadHandler(destFile, session.filename, session.mimeType)
+                            ioExecutor.execute {
+                                runCatching {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        saveViaMediaStore(destFile, session.filename, session.mimeType)
+                                        destFile.delete()
+                                    } else {
+                                        legacyDownloadHandler(destFile, session.filename, session.mimeType)
+                                    }
+                                }.onSuccess {
+                                    showToast("No viewer app installed — saved to Downloads.")
+                                }.onFailure {
+                                    showToast("No app installed to open this file.")
+                                }
                             }
-                        }.onSuccess {
-                            showToast("No viewer app installed — saved to Downloads.")
                         }.onFailure {
                             showToast("No app installed to open this file.")
                         }
+                    } else {
+                        showToast("No app installed to open this file.")
                     }
                 }
             }
@@ -335,9 +354,22 @@ class FileLockJsBridge(
         }
     }
 
-    fun shutdown() {
-        transfers.keys.toList().forEach { cancelTransfer(it) }
+    fun cleanupOnDestroy() {
+        transfers.keys.toList().forEach { id ->
+            val session = transfers.remove(id) ?: return@forEach
+            runCatching { session.stream.close() }
+            runCatching { session.tempFile.delete() }
+        }
+        // Leave shared/, previews/, and camera/ intact so external apps still reading
+        // FileProvider URIs succeed; cleanupStaleFiles() purges them after STALE_CACHE_MS (30m).
+        runCatching {
+            transfersDir.listFiles()?.forEach { it.delete() }
+        }
         ioExecutor.shutdown()
+    }
+
+    fun shutdown() {
+        cleanupOnDestroy()
     }
 
     companion object {

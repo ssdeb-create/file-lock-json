@@ -55,12 +55,29 @@ DEFAULT_ALLOWED_ORIGINS = {
     "http://127.0.0.1:8766",
     "http://localhost:8766",
 }
-DEFAULT_ORIGIN_PATTERNS = [
-    re.compile(r"^https://file-lock-json(?:-[a-z0-9-]+)?\.vercel\.app$", re.IGNORECASE),
-]
+DEFAULT_ORIGIN_PATTERNS: list[re.Pattern[str]] = []
 
 _ESCL_LOCK = threading.Lock()
 _REGISTERED_ESCL: dict[str, dict[str, Any]] = {}
+_SCAN_EXEC_LOCK = threading.Lock()
+
+
+def _format_wia_error(raw: str) -> str:
+    txt = re.sub(r"[\x00-\x1f\x7f]+", " ", (raw or "")).strip()
+    low = txt.lower()
+    if "0x80210006" in low or "busy" in low:
+        return "Scanner is busy with another scan. Wait a few seconds and try again."
+    if "0x80210015" in low or "offline" in low or "not available" in low:
+        return "Scanner is offline or disconnected. Check power/USB connection and try again."
+    if "0x80210003" in low or "no documents" in low or "paper empty" in low:
+        return "No paper detected in scanner feeder. Load pages and try again."
+    if "0x80210002" in low or "paper jam" in low:
+        return "Scanner reported a paper jam. Clear the feeder and retry."
+    if "0x80210005" in low or "warm" in low:
+        return "Scanner lamp is warming up. Wait a moment and try again."
+    if "no longer connected" in low:
+        return "Selected scanner is no longer connected."
+    return (txt[:220] or "Hardware scan failed. Check that the scanner is powered on and ready.")
 
 
 def _strip_ns(tag: str) -> str:
@@ -96,7 +113,7 @@ def _secure_unlink(path: Path) -> None:
             pass
 
 
-def normalize_escl_base_url(raw_url: str) -> str:
+def normalize_escl_base_url(raw_url: str, *, allow_loopback: bool = True) -> str:
     """Validates and normalizes a user-supplied eSCL/AirScan scanner base URL."""
     cleaned = (raw_url or "").strip()
     if not cleaned:
@@ -110,6 +127,27 @@ def normalize_escl_base_url(raw_url: str) -> str:
         raise ValueError("Scanner URL is missing a hostname or IP address.")
     if parsed.username or parsed.password:
         raise ValueError("Credentials inside scanner URLs are not supported.")
+    host_l = parsed.hostname.lower()
+    if host_l == "169.254.169.254" or host_l == "metadata.google.internal":
+        raise ValueError("Cloud metadata hosts are blocked.")
+    try:
+        ip_obj = ipaddress.ip_address(host_l)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            ip_obj = ip_obj.ipv4_mapped
+        if ip_obj.is_unspecified or ip_obj.is_multicast:
+            raise ValueError("Invalid scanner IP address.")
+        if str(ip_obj) == "169.254.169.254":
+            raise ValueError("Cloud metadata IP is blocked.")
+        if not allow_loopback and ip_obj.is_loopback:
+            raise ValueError("Loopback scanner addresses are blocked over browser requests.")
+        if not allow_loopback and not (ip_obj.is_private or ip_obj.is_link_local):
+            raise ValueError("Browser-triggered eSCL scans only allow local network scanner IPs.")
+    except ValueError as exc:
+        if "blocked" in str(exc).lower() or "invalid" in str(exc).lower() or "only allow" in str(exc).lower():
+            raise
+        if not allow_loopback:
+            if host_l in ("localhost", "localhost.localdomain") or not host_l.endswith(".local"):
+                raise ValueError("Browser-triggered eSCL scans require a local LAN IP or .local mDNS scanner host.") from None
     path = parsed.path or ""
     # Strip trailing /eSCL or /eSCL/ScannerCapabilities if pasted directly
     path = re.sub(r"/eSCL(?:/ScannerCapabilities|/ScanJobs)?/?$", "", path, flags=re.IGNORECASE)
@@ -129,10 +167,7 @@ def _make_ssl_context(allow_insecure_tls: bool) -> ssl.SSLContext | None:
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlparse(newurl)
-        if parsed.scheme.lower() not in ("http", "https"):
-            raise urllib.error.URLError("Blocked redirect to unsupported scheme.")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        raise urllib.error.URLError("Redirects are blocked for scanner requests.")
 
 
 def _open_escl_request(
@@ -327,7 +362,7 @@ for ($i = 1; $i -le $maxPages; $i++) {
     }
   } catch {
     $msg = $_.Exception.Message
-    if ($i -gt 1 -and ($msg -match '0x80210003' -or $msg -match 'no documents' -or $msg -match 'empty' -or $msg -match 'paper')) {
+    if ($i -gt 1 -and ($msg -match '0x80210003' -or $msg -match 'no documents' -or $msg -match 'feeder empty' -or $msg -match 'paper empty') -and ($msg -notmatch '0x80210002' -and $msg -notmatch 'jam')) {
       break
     }
     throw
@@ -350,7 +385,7 @@ if ($files.Count -eq 0) { '[]' } else { @($files) | ConvertTo-Json -Depth 3 -Com
             timeout=180,
         )
         if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.strip() or "Hardware scan failed. Check that the scanner is powered on and ready.")
+            raise RuntimeError(_format_wia_error(proc.stderr or ""))
         raw = (proc.stdout or "").strip()
         items = json.loads(raw) if raw else []
         if isinstance(items, dict):
@@ -530,6 +565,13 @@ def probe_escl(raw_url: str, allow_insecure_tls: bool = False, register: bool = 
                 res_set.add(val)
     resolutions = sorted(res_set) if res_set else [150, 200, 300]
 
+    raw_doc_fmts = {
+        el.text.strip().lower()
+        for el in _find_all_elements(root, "DocumentFormat")
+        if el.text and "/" in el.text
+    }
+    doc_formats = sorted(raw_doc_fmts) if raw_doc_fmts else ["image/jpeg", "image/png"]
+
     info = {
         "id": f"escl:{base_url}",
         "name": name,
@@ -542,6 +584,7 @@ def probe_escl(raw_url: str, allow_insecure_tls: bool = False, register: bool = 
         "sources": sources,
         "color_modes": color_modes,
         "resolutions": resolutions,
+        "document_formats": doc_formats,
     }
     if register:
         with _ESCL_LOCK:
@@ -556,6 +599,7 @@ def scan_escl_pages(
     source: str = "flatbed",
     max_pages: int = 1,
     allow_insecure_tls: bool = False,
+    document_format: str | None = None,
 ) -> list[dict[str, Any]]:
     norm = normalize_escl_base_url(base_url)
     dpi = max(75, min(600, int(dpi)))
@@ -563,34 +607,60 @@ def scan_escl_pages(
     input_source = "Feeder" if source == "adf" else "Platen"
     page_limit = max(1, min(MAX_SCAN_PAGES, int(max_pages if source == "adf" else 1)))
 
-    # Standard eSCL ScanSettings XML (AirScan / Mopria)
-    scan_xml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<scan:ScanSettings xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm" '
-        'xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">'
-        "<pwg:Version>2.63</pwg:Version>"
-        f"<pwg:InputSource>{input_source}</pwg:InputSource>"
-        "<pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>"
-        f"<scan:ColorMode>{escl_color}</scan:ColorMode>"
-        f"<scan:XResolution>{dpi}</scan:XResolution>"
-        f"<scan:YResolution>{dpi}</scan:YResolution>"
-        "</scan:ScanSettings>"
-    ).encode("utf-8")
+    def _build_scan_xml(doc_fmt: str) -> bytes:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<scan:ScanSettings xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm" '
+            'xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03">'
+            "<pwg:Version>2.63</pwg:Version>"
+            f"<pwg:InputSource>{input_source}</pwg:InputSource>"
+            f"<pwg:DocumentFormat>{doc_fmt}</pwg:DocumentFormat>"
+            f"<scan:ColorMode>{escl_color}</scan:ColorMode>"
+            f"<scan:XResolution>{dpi}</scan:XResolution>"
+            f"<scan:YResolution>{dpi}</scan:YResolution>"
+            "</scan:ScanSettings>"
+        ).encode("utf-8")
 
+    preferred_fmt = document_format or ("image/png" if color_mode == "bw" else "image/jpeg")
     job_url = ""
     try:
-        with _open_escl_request(
-            f"{norm}/eSCL/ScanJobs",
-            method="POST",
-            body=scan_xml,
-            headers={"Content-Type": "text/xml; charset=utf-8"},
-            timeout=30.0,
-            allow_insecure_tls=allow_insecure_tls,
-        ) as resp:
-            loc = resp.headers.get("Location", "").strip()
-            if not loc:
-                raise RuntimeError("Scanner accepted scan request but did not return a job location.")
-            job_url = urllib.parse.urljoin(f"{norm}/eSCL/", loc)
+        try:
+            with _open_escl_request(
+                f"{norm}/eSCL/ScanJobs",
+                method="POST",
+                body=_build_scan_xml(preferred_fmt),
+                headers={"Content-Type": "text/xml; charset=utf-8"},
+                timeout=30.0,
+                allow_insecure_tls=allow_insecure_tls,
+            ) as resp:
+                loc = resp.headers.get("Location", "").strip()
+                if not loc:
+                    raise RuntimeError("Scanner accepted scan request but did not return a job location.")
+                job_url = urllib.parse.urljoin(f"{norm}/eSCL/", loc)
+                norm_p = urllib.parse.urlparse(norm)
+                job_p = urllib.parse.urlparse(job_url)
+                if job_p.scheme.lower() != norm_p.scheme.lower() or job_p.netloc.lower() != norm_p.netloc.lower():
+                    raise ValueError("Scanner returned a cross-origin job location; blocked for safety.")
+        except urllib.error.HTTPError as exc:
+            if document_format is None and preferred_fmt == "image/png" and exc.code in (400, 409, 415):
+                with _open_escl_request(
+                    f"{norm}/eSCL/ScanJobs",
+                    method="POST",
+                    body=_build_scan_xml("image/jpeg"),
+                    headers={"Content-Type": "text/xml; charset=utf-8"},
+                    timeout=30.0,
+                    allow_insecure_tls=allow_insecure_tls,
+                ) as resp:
+                    loc = resp.headers.get("Location", "").strip()
+                    if not loc:
+                        raise RuntimeError("Scanner accepted scan request but did not return a job location.") from None
+                    job_url = urllib.parse.urljoin(f"{norm}/eSCL/", loc)
+                    norm_p = urllib.parse.urlparse(norm)
+                    job_p = urllib.parse.urlparse(job_url)
+                    if job_p.scheme.lower() != norm_p.scheme.lower() or job_p.netloc.lower() != norm_p.netloc.lower():
+                        raise ValueError("Scanner returned a cross-origin job location; blocked for safety.") from None
+            else:
+                raise
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"Could not start eSCL scan job (HTTP {exc.code}). Check paper/lid and try again.") from exc
 
@@ -676,28 +746,76 @@ def list_all_devices() -> tuple[list[dict[str, Any]], list[str]]:
 
 def execute_scan(payload: dict[str, Any]) -> list[dict[str, Any]]:
     backend = str(payload.get("backend", "")).strip().lower()
+    if backend not in ("wia", "sane", "escl"):
+        raise ValueError(f"Unsupported scanner backend: {backend or 'none'}.")
     device_id = str(payload.get("device_id", "")).strip()
-    dpi = int(payload.get("dpi", 200) or 200)
-    color_mode = str(payload.get("color_mode", "color")).strip().lower()
-    if color_mode not in ("color", "grayscale", "bw"):
-        color_mode = "color"
-    source = str(payload.get("source", "flatbed")).strip().lower()
-    if source not in ("flatbed", "adf"):
-        source = "flatbed"
-    max_pages = max(1, min(MAX_SCAN_PAGES, int(payload.get("max_pages", 1) or 1)))
 
-    if backend == "wia":
-        return scan_wia_pages(device_id, dpi=dpi, color_mode=color_mode, source=source, max_pages=max_pages)
-    if backend == "sane":
-        return scan_sane_pages(device_id, dpi=dpi, color_mode=color_mode, source=source, max_pages=max_pages)
-    if backend == "escl":
+    raw_dpi = payload.get("dpi", 200)
+    if isinstance(raw_dpi, bool) or raw_dpi in (None, ""):
+        dpi = 200
+    else:
+        try:
+            dpi = int(raw_dpi)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid DPI (must be an integer between 50 and 1200).") from exc
+    if dpi < 50 or dpi > 1200:
+        raise ValueError("DPI must be between 50 and 1200.")
+
+    raw_color = payload.get("color_mode", "color")
+    color_mode = str(raw_color if raw_color not in (None, "") else "color").strip().lower()
+    if color_mode not in ("color", "grayscale", "bw"):
+        raise ValueError(f"Unsupported color_mode '{color_mode}'. Choose 'color', 'grayscale', or 'bw'.")
+
+    raw_source = payload.get("source", "flatbed")
+    source = str(raw_source if raw_source not in (None, "") else "flatbed").strip().lower()
+    if source not in ("flatbed", "adf"):
+        raise ValueError(f"Unsupported source '{source}'. Choose 'flatbed' or 'adf'.")
+
+    raw_pages = payload.get("max_pages", 1)
+    if isinstance(raw_pages, bool) or raw_pages in (None, ""):
+        max_pages = 1
+    else:
+        try:
+            max_pages = int(raw_pages)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid max_pages (must be an integer >= 1).") from exc
+    if max_pages < 1 or max_pages > MAX_SCAN_PAGES:
+        raise ValueError(f"max_pages must be between 1 and {MAX_SCAN_PAGES}.")
+
+    if backend in ("wia", "sane") and not device_id:
+        raise ValueError(f"Missing scanner device_id for {backend.upper()} backend.")
+
+    with _SCAN_EXEC_LOCK:
+        if backend == "wia":
+            return scan_wia_pages(device_id, dpi=dpi, color_mode=color_mode, source=source, max_pages=max_pages)
+        if backend == "sane":
+            return scan_sane_pages(device_id, dpi=dpi, color_mode=color_mode, source=source, max_pages=max_pages)
+
         escl_url = str(payload.get("escl_url", "")).strip()
         allow_insecure = bool(payload.get("allow_insecure_tls", False))
+        doc_fmt: str | None = None
+        reg_key = device_id if device_id.startswith("escl:") else (f"escl:{escl_url}" if escl_url else "")
         if not escl_url and device_id.startswith("escl:"):
             escl_url = device_id[len("escl:") :]
-            with _ESCL_LOCK:
-                if device_id in _REGISTERED_ESCL:
-                    allow_insecure = bool(_REGISTERED_ESCL[device_id].get("allow_insecure_tls", allow_insecure))
+        with _ESCL_LOCK:
+            reg = _REGISTERED_ESCL.get(reg_key)
+            if reg:
+                allow_insecure = bool(reg.get("allow_insecure_tls", allow_insecure))
+                supported_fmts = reg.get("document_formats") or []
+                if color_mode == "bw":
+                    if "image/png" in supported_fmts:
+                        doc_fmt = "image/png"
+                    elif "image/tiff" in supported_fmts:
+                        doc_fmt = "image/tiff"
+                    elif "image/jpeg" in supported_fmts:
+                        doc_fmt = "image/jpeg"
+                else:
+                    if "image/jpeg" in supported_fmts:
+                        doc_fmt = "image/jpeg"
+                    elif "image/png" in supported_fmts:
+                        doc_fmt = "image/png"
+        if not escl_url:
+            raise ValueError("Missing eSCL scanner URL or registered device_id.")
         return scan_escl_pages(
             escl_url,
             dpi=dpi,
@@ -705,19 +823,35 @@ def execute_scan(payload: dict[str, Any]) -> list[dict[str, Any]]:
             source=source,
             max_pages=max_pages,
             allow_insecure_tls=allow_insecure,
+            document_format=doc_fmt,
         )
-    raise ValueError(f"Unsupported scanner backend: {backend or 'none'}.")
 
 
 def _is_loopback_host_header(host_header: str) -> bool:
     h = (host_header or "").strip().lower()
-    if not h:
+    if not h or any(ch.isspace() or ord(ch) < 32 for ch in h) or "@" in h or "/" in h or ";" in h:
         return False
     if h.startswith("["):
         end = h.find("]")
-        hostname = h[1:end] if end != -1 else h
+        if end == -1:
+            return False
+        hostname = h[1:end]
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            port = int(rest[1:])
+            if port < 1 or port > 65535:
+                return False
+    elif ":" in h:
+        hostname, port_s = h.split(":", 1)
+        if not port_s.isdigit():
+            return False
+        port = int(port_s)
+        if port < 1 or port > 65535:
+            return False
     else:
-        hostname = h.split(":", 1)[0]
+        hostname = h
     if hostname == "localhost":
         return True
     try:
@@ -839,8 +973,9 @@ def _make_handler(extra_origins: set[str]):
             path = urllib.parse.urlparse(self.path).path
             if path == "/escl/probe":
                 try:
+                    safe_escl_url = normalize_escl_base_url(str(payload.get("url", "")), allow_loopback=False)
                     info = probe_escl(
-                        str(payload.get("url", "")),
+                        safe_escl_url,
                         allow_insecure_tls=bool(payload.get("allow_insecure_tls", False)),
                         register=bool(payload.get("register", True)),
                     )
@@ -850,13 +985,26 @@ def _make_handler(extra_origins: set[str]):
                 return
             if path == "/scan":
                 try:
+                    if str(payload.get("backend", "")).strip().lower() == "escl":
+                        dev_id = str(payload.get("device_id", "")).strip()
+                        escl_raw = str(payload.get("escl_url", "")).strip() or (
+                            dev_id[5:] if dev_id.startswith("escl:") else ""
+                        )
+                        if escl_raw:
+                            payload = dict(payload)
+                            payload["escl_url"] = normalize_escl_base_url(escl_raw, allow_loopback=False)
                     pages = execute_scan(payload)
                     if not pages:
                         self._send_json(400, {"error": "No pages were returned by the scanner. Place a page on the glass or feeder and try again."}, origin)
                         return
                     self._send_json(200, {"pages": pages}, origin)
-                except Exception as exc:
-                    self._send_json(500, {"error": str(exc)}, origin)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)}, origin)
+                except RuntimeError as exc:
+                    msg = re.sub(r"[\x00-\x1f\x7f]+", " ", str(exc)).strip()[:240]
+                    self._send_json(500, {"error": msg or "Scanner request failed."}, origin)
+                except Exception:
+                    self._send_json(500, {"error": "Scanner request failed."}, origin)
                 return
             self._send_json(404, {"error": "Not found."}, origin)
 

@@ -89,6 +89,7 @@ class Database:
         self._pg_stats = threading.local()
         self._init_lock = threading.Lock()
         self._initialized = False
+        self._sqlite_wal_set = False
 
     def _adapt_sql(self, sql: str) -> str:
         if self.backend == "postgres":
@@ -124,8 +125,10 @@ class Database:
         conn = sqlite3.connect(str(self.sqlite_path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
+        if not self._sqlite_wal_set:
+            conn.execute("PRAGMA journal_mode = WAL")
+            self._sqlite_wal_set = True
         return conn
 
     @staticmethod
@@ -193,22 +196,27 @@ class Database:
                 self._pg_pool_cond.wait(timeout=remaining)
 
         last_exc: Exception | None = None
-        for attempt in range(2):
-            try:
-                conn = self._connect_pg()
-                self._pg_stats.last = {
-                    "reused": False,
-                    "acquire_ms": (time.perf_counter() - t0) * 1000.0,
-                    "idle_s": 0.0,
-                }
-                return conn, False
-            except Exception as exc:
-                last_exc = exc
-                if attempt == 0:
-                    time.sleep(0.35)
-        with self._pg_pool_cond:
-            self._pg_total = max(0, self._pg_total - 1)
-            self._pg_pool_cond.notify()
+        returned_conn = False
+        try:
+            for attempt in range(2):
+                try:
+                    conn = self._connect_pg()
+                    self._pg_stats.last = {
+                        "reused": False,
+                        "acquire_ms": (time.perf_counter() - t0) * 1000.0,
+                        "idle_s": 0.0,
+                    }
+                    returned_conn = True
+                    return conn, False
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(0.35)
+        finally:
+            if not returned_conn:
+                with self._pg_pool_cond:
+                    self._pg_total = max(0, self._pg_total - 1)
+                    self._pg_pool_cond.notify()
         assert last_exc is not None
         raise last_exc
 
@@ -227,7 +235,8 @@ class Database:
             self._pg_pool_cond.notify()
 
     def _run_pg_with_retry(self, fn, allow_retry_after_commit: bool = False):
-        for attempt in range(2):
+        max_attempts = max(2, self._pg_pool_max + 1)
+        for attempt in range(max_attempts):
             conn, was_reused = self._checkout_pg_conn()
             discard = False
             in_commit = False
@@ -236,15 +245,16 @@ class Database:
                 in_commit = True
                 conn.commit()
                 return result
-            except Exception as exc:
+            except BaseException as exc:
                 try:
                     conn.rollback()
                 except Exception:
                     discard = True
-                if self._is_pg_conn_broken(conn) or self._is_pg_disconnect_error(exc):
+                if not isinstance(exc, Exception) or self._is_pg_conn_broken(conn) or self._is_pg_disconnect_error(exc):
                     discard = True
                 can_retry = (
-                    attempt == 0
+                    isinstance(exc, Exception)
+                    and attempt < (max_attempts - 1)
                     and was_reused
                     and self._is_retryable_pg_error(exc)
                     and (allow_retry_after_commit or not in_commit)
@@ -258,7 +268,27 @@ class Database:
     @contextmanager
     def connection(self) -> Iterator[Any]:
         if self.backend == "postgres":
-            conn, _ = self._checkout_pg_conn()
+            max_attempts = max(2, self._pg_pool_max + 1)
+            conn = None
+            for attempt in range(max_attempts):
+                cand, was_reused = self._checkout_pg_conn()
+                if not was_reused:
+                    conn = cand
+                    break
+                # Probe reused connection before yielding to caller (absorbs Neon scale-to-zero sleeps)
+                try:
+                    pcur = cand.cursor()
+                    pcur.execute("SELECT 1")
+                    pcur.fetchone()
+                    pcur.close()
+                    cand.rollback()
+                    conn = cand
+                    break
+                except Exception as exc:
+                    self._checkin_pg_conn(cand, discard=True)
+                    if attempt >= (max_attempts - 1) or not self._is_retryable_pg_error(exc):
+                        raise
+            assert conn is not None
             discard = False
             try:
                 yield conn
@@ -306,13 +336,29 @@ class Database:
                     id TEXT PRIMARY KEY,
                     email TEXT UNIQUE NOT NULL,
                     password_hash TEXT NOT NULL,
-                    password_enc {blob_type} NOT NULL,
+                    password_enc {blob_type},
                     is_verified {bool_type} NOT NULL DEFAULT {bool_false},
                     verified_at {double_type},
                     created_at {double_type} NOT NULL,
                     updated_at {double_type} NOT NULL
                 )
                 """,
+                f"""
+                CREATE TABLE IF NOT EXISTS password_resets (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    email TEXT NOT NULL,
+                    code_hash TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    expires_at {double_type} NOT NULL,
+                    consumed_at {double_type},
+                    created_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_password_resets_email ON password_resets(email)",
+                "CREATE INDEX IF NOT EXISTS idx_password_resets_token ON password_resets(token_hash)",
+                "CREATE INDEX IF NOT EXISTS idx_password_resets_exp ON password_resets(expires_at)",
                 f"""
                 CREATE TABLE IF NOT EXISTS email_verifications (
                     id TEXT PRIMARY KEY,
@@ -470,10 +516,19 @@ class Database:
                     token_hash TEXT UNIQUE NOT NULL,
                     created_at {double_type} NOT NULL,
                     last_used_at {double_type},
+                    expires_at {double_type},
                     revoked {bool_type} NOT NULL DEFAULT {bool_false}
                 )
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_user ON mcp_tokens(user_id)",
+                "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_exp ON mcp_tokens(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS mcp_upload_jtis (
+                    jti TEXT PRIMARY KEY,
+                    expires_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_mcp_upload_jtis_exp ON mcp_upload_jtis(expires_at)",
                 f"""
                 CREATE TABLE IF NOT EXISTS oauth_clients (
                     client_id TEXT PRIMARY KEY,
@@ -515,16 +570,29 @@ class Database:
 
             with self.connection() as conn:
                 cur = conn.cursor()
+                if self.backend == "postgres":
+                    cur.execute("SELECT pg_advisory_xact_lock(8421077)")
                 for stmt in statements:
                     cur.execute(stmt)
-                # Safe additive migration for encrypted text excerpt cache (instant Re-sort & Summarize)
+                # Safe additive migrations
                 if self.backend == "postgres":
                     cur.execute("ALTER TABLE vault_files ADD COLUMN IF NOT EXISTS cached_excerpt_enc BYTEA")
+                    cur.execute("ALTER TABLE mcp_tokens ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION")
+                    cur.execute("ALTER TABLE users ALTER COLUMN password_enc DROP NOT NULL")
+                    cur.execute("UPDATE users SET password_enc = NULL WHERE password_enc IS NOT NULL")
                 else:
                     cur.execute("PRAGMA table_info(vault_files)")
                     cols = {r[1] for r in cur.fetchall()}
                     if "cached_excerpt_enc" not in cols:
                         cur.execute("ALTER TABLE vault_files ADD COLUMN cached_excerpt_enc BLOB")
+                    cur.execute("PRAGMA table_info(mcp_tokens)")
+                    mcp_cols = {r[1] for r in cur.fetchall()}
+                    if "expires_at" not in mcp_cols:
+                        cur.execute("ALTER TABLE mcp_tokens ADD COLUMN expires_at REAL")
+                    cur.execute(
+                        "UPDATE users SET password_enc = ? WHERE password_enc IS NOT NULL AND length(password_enc) > 0",
+                        (b"",),
+                    )
                 cur.close()
             self._initialized = True
 
@@ -551,7 +619,7 @@ class Database:
         if hasattr(row, "keys"):
             return dict(row)
         cols = [d[0] for d in (cur.description or ())]
-        return dict(zip(cols, row))
+        return dict(zip(cols, row, strict=False))
 
     def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         self.init_schema()

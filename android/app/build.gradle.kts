@@ -24,6 +24,9 @@ val hasReleaseSigning = releaseStoreFilePath != null &&
     releaseKeyAlias != null &&
     releaseKeyPassword != null
 
+val appHost = (System.getenv("ANDROID_APP_HOST")?.trim()?.takeIf { it.isNotEmpty() } ?: "file-lock-json.vercel.app")
+val appUrl = "https://$appHost/"
+
 android {
     namespace = "com.ssdeb.filelock"
     compileSdk = 35
@@ -34,6 +37,9 @@ android {
         targetSdk = 35
         versionCode = (System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 1)
         versionName = (System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0")
+        buildConfigField("String", "APP_HOST", "\"$appHost\"")
+        buildConfigField("String", "APP_URL", "\"$appUrl\"")
+        manifestPlaceholders["appHost"] = appHost
         resourceConfigurations += listOf("en")
     }
 
@@ -53,8 +59,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             signingConfig = if (hasReleaseSigning) signingConfigs.getByName("release") else null
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

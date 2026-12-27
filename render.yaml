@@ -27,7 +27,7 @@ services:
       - key: LFC_ALLOWED_ORIGINS
         value: "https://file-lock-json.vercel.app"
       - key: LFC_ALLOWED_ORIGIN_PATTERNS
-        value: '^https://file-lock-json(?:-[a-z0-9-]+)?\.vercel\.app$'
+        value: ""
       - key: LFC_PUBLIC_BASE_URL
         value: "https://file-lock-json.vercel.app"
       - key: AWS_ENDPOINT_URL_S3

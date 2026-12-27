@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -27,14 +28,43 @@ const siteOrigin = `https://${rawSiteHost}`;
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distStaticDir, { recursive: true });
 
+function hashContent(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex").slice(0, 10);
+}
+
+function minifyCssSafe(cssText) {
+  return cssText
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/[ \t]*([{};:,>])[ \t]*/g, "$1")
+    .replace(/\r?\n+/g, "")
+    .trim();
+}
+
+const hashedMap = new Map();
 for (const entry of fs.readdirSync(staticDir, { withFileTypes: true })) {
+  if (!entry.isFile() || entry.name === "index.html") continue;
   const src = path.join(staticDir, entry.name);
-  if (entry.isFile() && entry.name !== "index.html") {
-    fs.copyFileSync(src, path.join(distStaticDir, entry.name));
+  let buf = fs.readFileSync(src);
+  if (entry.name.endsWith(".css")) {
+    buf = Buffer.from(minifyCssSafe(buf.toString("utf8")), "utf8");
   }
+  const ext = path.extname(entry.name);
+  const stem = path.basename(entry.name, ext);
+  const digest = hashContent(buf);
+  const outName = `${stem}.${digest}${ext}`;
+  fs.writeFileSync(path.join(distStaticDir, outName), buf);
+  hashedMap.set(entry.name, outName);
 }
 
 let indexHtml = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
+for (const [origName, hashedName] of hashedMap.entries()) {
+  const escaped = origName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  indexHtml = indexHtml.replace(
+    new RegExp(`/static/${escaped}(?:\\?v=[^"'\\s>]+)?`, "g"),
+    `/static/${hashedName}`
+  );
+}
+
 const metaTag = `  <meta name="lfc-backend-url" content="${backendUrl}" />\n</head>`;
 if (!indexHtml.includes('name="lfc-backend-url"')) {
   if (!indexHtml.includes("</head>")) {
@@ -59,4 +89,26 @@ fs.writeFileSync(
   "utf8"
 );
 
-console.log(`Built Vercel frontend into dist/ (backend=${backendUrl}, site=${siteOrigin})`);
+const rawFingerprints = (process.env.ANDROID_SHA256_FINGERPRINTS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+if (rawFingerprints.length > 0) {
+  const wkDir = path.join(distDir, ".well-known");
+  fs.mkdirSync(wkDir, { recursive: true });
+  const assetLinks = [
+    {
+      relation: ["delegate_permission/common.handle_all_urls"],
+      target: {
+        namespace: "android_app",
+        package_name: "com.ssdeb.filelock",
+        sha256_cert_fingerprints: rawFingerprints,
+      },
+    },
+  ];
+  fs.writeFileSync(path.join(wkDir, "assetlinks.json"), JSON.stringify(assetLinks, null, 2) + "\n", "utf8");
+}
+
+console.log(
+  `Built Vercel frontend into dist/ (backend=${backendUrl}, site=${siteOrigin}, assets=${hashedMap.size}, assetlinks=${rawFingerprints.length > 0})`
+);

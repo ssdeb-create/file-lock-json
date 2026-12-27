@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import smtplib
 import ssl
 import urllib.error
@@ -90,7 +91,7 @@ class EmailService:
         sender = os.environ.get("LFC_EMAIL_FROM", "").strip()
         if sender and ("no-reply" in sender.lower() or "noreply" in sender.lower()):
             return sender
-        return "no-reply@file-lock-json.onrender.com"
+        return "no-reply@file-lock-json-sg.onrender.com"
 
     @staticmethod
     def _no_reply_footer_text() -> str:
@@ -197,31 +198,42 @@ class EmailService:
         )
         self.send_email(to_email, subject, text_body, html_body)
 
-    def send_password_recovery_email(self, to_email: str, recovered_password: str, login_url: str) -> None:
-        subject = "[No-Reply] Your Local File Studio account password"
+    def send_password_reset_email(
+        self,
+        to_email: str,
+        code: str,
+        reset_url: str,
+        expires_minutes: int = 15,
+    ) -> None:
+        subject = "[No-Reply] Reset your Local File Studio password"
         text_body = (
             f"Hello {to_email},\n\n"
-            "You requested password recovery for your Local File Studio account.\n\n"
-            f"Your password is:\n{recovered_password}\n\n"
-            f"Sign in here: {login_url}\n\n"
-            "Security tip: Delete this email after signing in and never share your password."
+            "You requested a password reset for your Local File Studio account.\n\n"
+            f"Your 6-digit password reset code is: {code}\n"
+            f"This code expires in {expires_minutes} minutes.\n\n"
+            "Or click the one-time link below to choose a new password:\n"
+            f"{reset_url}\n\n"
+            "If you did not request a password reset, you can safely ignore this email — your password has not changed."
             + self._no_reply_footer_text()
         )
         safe_email = html.escape(to_email)
-        safe_pw = html.escape(recovered_password)
-        safe_url = html.escape(login_url, quote=True)
+        safe_code = html.escape(code)
+        safe_url = html.escape(reset_url, quote=True)
         html_body = (
             "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
             "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
-            "<h2 style=\"margin:0 0 12px;\">Account Password Recovery</h2>"
-            f"<p style=\"margin:0 0 12px;color:#334155;\">Here is the password for <strong>{safe_email}</strong>:</p>"
-            "<div style=\"background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:14px;"
-            "font-family:Consolas,monospace;font-size:15px;font-weight:700;word-break:break-all;margin:14px 0;\">"
-            f"{safe_pw}</div>"
+            "<h2 style=\"margin:0 0 12px;\">Reset your Password</h2>"
+            f"<p style=\"margin:0 0 14px;color:#334155;\">Use the one-time code or link below to set a new password for <strong>{safe_email}</strong>.</p>"
+            "<div style=\"background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:16px;"
+            "text-align:center;margin:16px 0;\">"
+            "<div style=\"font-size:12px;color:#1e40af;text-transform:uppercase;letter-spacing:0.06em;\">"
+            "Password Reset Code</div>"
+            f"<div style=\"font-size:30px;font-weight:700;letter-spacing:6px;color:#1d4ed8;margin-top:4px;\">{safe_code}</div>"
+            "</div>"
             "<p style=\"margin:0 0 16px;\">"
             f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2563eb;color:#ffffff;"
-            "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Return to Sign In</a></p>"
-            "<p style=\"margin:0;font-size:12px;color:#64748b;\">For your security, please delete this email once you have signed back in.</p>"
+            "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Reset Password</a></p>"
+            f"<p style=\"margin:0;font-size:12px;color:#64748b;\">Expires in {expires_minutes} minutes and works only once. If you did not request this, ignore this email.</p>"
             + self._no_reply_footer_html()
             + "</div>"
         )
@@ -236,8 +248,10 @@ class EmailService:
         expires_hours: int,
         note: str = "",
     ) -> None:
-        safe_fn = html.escape(filename)
-        safe_sender = html.escape(sender_email)
+        clean_fn = re.sub(r"[\x00-\x1f\x7f]+", " ", str(filename or "file")).strip()[:200] or "file"
+        clean_sender = re.sub(r"[\x00-\x1f\x7f]+", " ", str(sender_email or "")).strip()[:254]
+        safe_fn = html.escape(clean_fn)
+        safe_sender = html.escape(clean_sender)
         safe_url = html.escape(share_url, quote=True)
         safe_note = html.escape(note.strip()) if note.strip() else ""
         note_text = f"\nMessage: {note.strip()}\n" if note.strip() else ""
@@ -246,10 +260,10 @@ class EmailService:
             if safe_note
             else ""
         )
-        subject = f"[File Studio] {sender_email} shared '{filename}' with you"
+        subject = f"[File Studio] {clean_sender} shared '{clean_fn}' with you"
         text_body = (
-            f"{sender_email} shared a file with you using File Studio.\n\n"
-            f"File: {filename}\n"
+            f"{clean_sender} shared a file with you using File Studio.\n\n"
+            f"File: {clean_fn}\n"
             f"Expires in: about {expires_hours} hour{'s' if expires_hours != 1 else ''}\n"
             f"{note_text}\n"
             f"Download link:\n{share_url}\n"
@@ -291,10 +305,15 @@ class EmailService:
                 except json.JSONDecodeError:
                     return {"raw": raw}
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise EmailDeliveryError(f"Email provider HTTP {exc.code}: {detail[:240]}") from exc
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
+            print(f"[MAILER_ERR] HTTP {exc.code}: {detail[:240]}", flush=True)
+            raise EmailDeliveryError(f"Email delivery failed (HTTP {exc.code}).") from exc
         except Exception as exc:
-            raise EmailDeliveryError(f"Email delivery request failed: {exc}") from exc
+            print(f"[MAILER_ERR] Request failed: {exc}", flush=True)
+            raise EmailDeliveryError("Email delivery request failed.") from exc
 
     def _send_via_gmail_webhook(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
         url = os.environ.get("LFC_GMAIL_WEBHOOK_URL", "").strip()
@@ -311,9 +330,11 @@ class EmailService:
         if token:
             payload["token"] = token
         res = self._post_json(url, payload)
-        status = str(res.get("status", "")).lower()
-        if status == "error":
-            raise EmailDeliveryError(str(res.get("message") or "Gmail webhook rejected email."))
+        status = str(res.get("status", "")).strip().lower()
+        if status not in ("ok", "success"):
+            raise EmailDeliveryError(
+                str(res.get("message") or "Gmail webhook returned an unexpected response; email was not confirmed sent.")
+            )
 
     def _send_via_resend(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
         api_key = os.environ.get("LFC_RESEND_API_KEY", "").strip()
@@ -384,4 +405,5 @@ class EmailService:
                         server.login(user, password)
                     server.send_message(msg)
         except Exception as exc:
-            raise EmailDeliveryError(f"SMTP delivery failed: {exc}") from exc
+            print(f"[MAILER_ERR] SMTP delivery failed: {exc}", flush=True)
+            raise EmailDeliveryError("SMTP email delivery failed.") from exc

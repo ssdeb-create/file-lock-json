@@ -8,16 +8,18 @@ Intentionally excludes password lock/unlock tools and permanent deletion tools.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
-import hmac
-import io
+import http.client
 import ipaddress
 import json
 import math
 import mimetypes
 import re
 import secrets
+import shutil
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -28,16 +30,33 @@ from pathlib import Path
 from typing import Any
 
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
-from auth_service import AuthError
-from file_lock import FileLockError, is_pdf_encrypted, safe_rename_preserving_ext, sanitize_filename
+from auth_service import AuthError, normalize_email
+from file_lock import (
+    FileLockError,
+    is_pdf_encrypted,
+    safe_rename_preserving_ext,
+    sanitize_filename,
+)
+from lfc_core.config import runtime
+from lfc_core.digilocker import DIGILOCKER_ALLOWED_EXTS, DIGILOCKER_MAX_BYTES, evaluate_digilocker_bytes
+from lfc_core.imaging import scan_pages_to_pdf_sync
+from lfc_core.jobs import compress_sync, convert_sync, expand_sync, merge_sync
+from lfc_core.markdown import markdown_sync
+from lfc_core.naming import fmt_bytes as _fmt_bytes, make_qr_png_bytes as _make_qr_png_bytes, parse_size_bytes as _parse_size_bytes
+from lfc_core.security import (
+    check_rate_limit,
+    get_base_url,
+    get_client_ip,
+    sign_json_token,
+    validate_scan_upload_content,
+    validate_upload_content,
+    verify_json_token,
+)
+from lfc_core.shred import secure_delete_dir, secure_delete_file
+from mcp_oauth import oauth_base_url
 from vault_service import VaultError
-
-try:
-    import segno
-except Exception:
-    segno = None  # type: ignore[assignment]
 
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-11-25",
@@ -46,23 +65,23 @@ SUPPORTED_PROTOCOL_VERSIONS = (
     "2024-11-05",
 )
 DEFAULT_PROTOCOL_VERSION = "2025-06-18"
-DIGILOCKER_MAX_BYTES = 10 * 1024 * 1024
-DIGILOCKER_ALLOWED_EXTS = {".pdf", ".jpg", ".jpeg", ".png"}
 MAX_TEXT_CREATE_BYTES = 5 * 1024 * 1024
 MAX_MCP_BASE64_BYTES = 10 * 1024 * 1024
 MAX_MCP_URL_FETCH_BYTES = 15 * 1024 * 1024
 MAX_MCP_UPLOAD_TICKET_BYTES = 25 * 1024 * 1024
 MAX_MCP_EXPORT_BYTES = 25 * 1024 * 1024
 MAX_MCP_EXPORT_TOTAL_BYTES = 150 * 1024 * 1024
+MAX_MCP_EXPORT_HARD_BYTES = 300 * 1024 * 1024
 MAX_MCP_EXPORT_TTL_SECONDS = 24 * 3600
 DEFAULT_MCP_EXPORT_TTL_SECONDS = 3600
 MAX_MCP_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+MAX_MCP_BATCH_SIZE = 10
 _EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,32}$")
 _EXPORT_META: dict[str, tuple[float, int, str]] = {}
 _EXPORT_LOCK = threading.Lock()
 _USED_UPLOAD_JTIS: dict[str, float] = {}
+_INFLIGHT_UPLOAD_JTIS: set[str] = set()
 _USED_UPLOAD_LOCK = threading.Lock()
-SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgGbB]{0,2})\s*$")
 
 MCP_CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -73,6 +92,8 @@ MCP_CORS_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
     "Pragma": "no-cache",
     "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
 }
 
 SERVER_INFO = {
@@ -85,13 +106,15 @@ SERVER_INSTRUCTIONS = (
     "Remote password-free MCP connector for File Studio / file-lock. Default workflow for attached or "
     "external files is stateless **input -> process -> export output**: call `process_vault_file` "
     "(passing the attached ChatGPT `file` object via `openai/fileParams`, `content_base64`, or HTTPS "
-    "`source_url`) to rename, convert, compress, expand, convert to Markdown, and/or generate a QR code "
-    "WITHOUT saving to the user's Vault. Use `rename_file` for standalone file renaming, `scan_to_pdf` "
-    "for cleaned scanned PDFs, and `export_vault_zip` to bundle Vault files as a downloadable ZIP. "
+    "`source_url`) to rename, convert, compress (set `allow_rasterize=false` to keep crisp text or `true` "
+    "for scanned PDF target sizes), expand, convert to Markdown (`clean`, `compact`, `preserve`/`raw`), "
+    "and/or generate a QR code WITHOUT saving to the user's Vault. Stateless attachment + temporary export "
+    "parity is also supported on `rename_file`, `scan_to_pdf` (single `file` or `files` array), "
+    "`merge_vault_files` (`files` array or `file_ids`), `vault_file_to_markdown`, and `digilocker_check_vault`. "
     "Always give the user the returned `download_url` as a clickable Markdown download link so they can "
-    "download the output directly in ChatGPT. Only set `save_to_vault=true` (or use Vault management tools) "
-    "when the user explicitly asks to store or organize files in their file-lock Vault. Password lock/unlock, "
-    "permanent deletion, and local PC hardware scanning are intentionally excluded."
+    "download the output directly. Only set `save_to_vault=true` (or use Vault management tools) "
+    "when the user explicitly asks to store or organize files in their file-lock Vault. Password lock/unlock "
+    "(8+ char minimum on Web/CLI), permanent deletion, and local PC hardware scanning are intentionally excluded."
 )
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -121,14 +144,62 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "digilocker_check_vault",
-        "description": "Check Vault files against DigiLocker Drive rules (PDF/JPG/PNG <= 10 MB, no .locked or .zip).",
+        "description": (
+            "Check Vault files OR attached/external files against DigiLocker Drive rules "
+            "(PDF/JPG/PNG <= 10 MB, no .locked or .zip)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "folder_id": {"type": "string"},
                 "file_ids": {"type": "array", "items": {"type": "string"}},
+                "file": {
+                    "type": "object",
+                    "properties": {
+                        "download_url": {"type": "string"},
+                        "file_id": {"type": "string"},
+                        "mime_type": {"type": "string"},
+                        "file_name": {"type": "string"},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["download_url", "file_id"],
+                },
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {
+                                "type": "object",
+                                "properties": {
+                                    "download_url": {"type": "string"},
+                                    "file_id": {"type": "string"},
+                                    "mime_type": {"type": "string"},
+                                    "file_name": {"type": "string"},
+                                    "name": {"type": "string"},
+                                },
+                                "required": ["download_url", "file_id"],
+                            },
+                            "download_url": {"type": "string"},
+                            "file_id": {"type": "string"},
+                            "file_name": {"type": "string"},
+                            "name": {"type": "string"},
+                            "mime_type": {"type": "string"},
+                            "content_base64": {"type": "string"},
+                            "source_url": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "content_base64": {"type": "string"},
+                "source_url": {"type": "string"},
+                "name": {"type": "string"},
+                "mime_type": {"type": "string"},
             },
             "additionalProperties": False,
+        },
+        "_meta": {
+            "openai/fileParams": ["file", "files"],
         },
     },
     {
@@ -223,6 +294,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "preset": {"type": "string", "enum": ["moderate", "high", "maximum", "custom"], "default": "high"},
                 "target": {"type": "string"},
                 "match": {"type": "string", "enum": ["exact", "at_least"], "default": "exact"},
+                "scale": {"type": "number", "minimum": 1.0, "maximum": 4.0},
+                "quality": {"type": "integer", "minimum": 60, "maximum": 100},
+                "pdf_raster_dpi": {"type": "integer", "minimum": 0, "maximum": 400, "default": 0},
+                "preserve_dims": {"type": "boolean", "default": False},
+                "shrink_if_larger": {"type": "boolean", "default": False},
                 "name": {"type": "string"},
             },
             "required": ["file_id"],
@@ -231,39 +307,124 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "merge_vault_files",
-        "description": "Merge 2 or more Vault files into a single output file and save to the Vault.",
+        "description": (
+            "Merge 2 or more Vault `file_ids` OR stateless attached/external `files` into a single output. "
+            "Set `save_to_vault=false` (or omit when using `files`) to get a direct temporary `download_url` + `resource_link`."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file_ids": {"type": "array", "items": {"type": "string"}, "minItems": 2},
+                "files": {
+                    "type": "array",
+                    "minItems": 2,
+                    "description": "Attached file objects or {file|content_base64|source_url, name, mime_type} descriptors.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {
+                                "type": "object",
+                                "properties": {
+                                    "download_url": {"type": "string"},
+                                    "file_id": {"type": "string"},
+                                    "mime_type": {"type": "string"},
+                                    "file_name": {"type": "string"},
+                                    "name": {"type": "string"},
+                                },
+                                "required": ["download_url", "file_id"],
+                            },
+                            "download_url": {"type": "string"},
+                            "file_id": {"type": "string"},
+                            "file_name": {"type": "string"},
+                            "name": {"type": "string"},
+                            "mime_type": {"type": "string"},
+                            "content_base64": {"type": "string"},
+                            "source_url": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
                 "to": {"type": "string", "enum": ["pdf", "jpg", "png", "doc", "docx"], "default": "pdf"},
                 "layout": {"type": "string", "enum": ["vertical", "horizontal", "grid"], "default": "vertical"},
                 "match_scale": {"type": "string", "enum": ["original", "fit_width"], "default": "original"},
                 "gap": {"type": "integer", "minimum": 0, "maximum": 100, "default": 0},
                 "page_size": {"type": "string", "enum": ["fit", "a4", "letter"], "default": "fit"},
                 "page_break": {"type": "boolean", "default": True},
+                "dpi": {"type": "integer", "minimum": 72, "maximum": 400, "default": 200},
                 "name": {"type": "string"},
-                "save_to_vault": {"type": "boolean", "default": True, "description": "If false, exports a temporary download_url + resource_link without saving to Vault."},
+                "save_to_vault": {"type": "boolean", "description": "Defaults to true for Vault file_ids, false for stateless files."},
                 "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 24, "default": 1},
             },
-            "required": ["file_ids"],
             "additionalProperties": False,
+        },
+        "_meta": {
+            "openai/fileParams": ["files"],
         },
     },
     {
         "name": "vault_file_to_markdown",
-        "description": "Convert a Vault PDF/DOC/DOCX to clean Markdown, returning text + token metrics (and optionally saving .md to Vault).",
+        "description": (
+            "Convert Vault PDF/DOC/DOCX (`file_id` or `file_ids`) OR attached/external files to clean Markdown, "
+            "returning text + token metrics (plus optional Vault save or temporary `.md` download link)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "file_id": {"type": "string"},
-                "preset": {"type": "string", "enum": ["clean", "compact", "raw"], "default": "clean"},
+                "file_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                "file": {
+                    "type": "object",
+                    "properties": {
+                        "download_url": {"type": "string"},
+                        "file_id": {"type": "string"},
+                        "mime_type": {"type": "string"},
+                        "file_name": {"type": "string"},
+                        "name": {"type": "string"},
+                    },
+                    "required": ["download_url", "file_id"],
+                },
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {
+                                "type": "object",
+                                "properties": {
+                                    "download_url": {"type": "string"},
+                                    "file_id": {"type": "string"},
+                                    "mime_type": {"type": "string"},
+                                    "file_name": {"type": "string"},
+                                    "name": {"type": "string"},
+                                },
+                                "required": ["download_url", "file_id"],
+                            },
+                            "download_url": {"type": "string"},
+                            "file_id": {"type": "string"},
+                            "file_name": {"type": "string"},
+                            "name": {"type": "string"},
+                            "mime_type": {"type": "string"},
+                            "content_base64": {"type": "string"},
+                            "source_url": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "content_base64": {"type": "string"},
+                "source_url": {"type": "string"},
+                "mime_type": {"type": "string"},
+                "preset": {"type": "string", "enum": ["clean", "compact", "preserve", "raw"], "default": "clean"},
                 "tokenizer": {"type": "string", "default": "o200k_base"},
-                "save_to_vault": {"type": "boolean", "default": True},
+                "combine": {"type": "boolean", "default": False},
+                "save_to_vault": {"type": "boolean"},
+                "ttl_hours": {"type": "integer", "minimum": 1, "maximum": 24, "default": 1},
                 "name": {"type": "string"},
             },
-            "required": ["file_id"],
             "additionalProperties": False,
+        },
+        "_meta": {
+            "openai/fileParams": ["file", "files"],
         },
     },
     {
@@ -414,9 +575,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "expand_preset": {"type": "string", "enum": ["moderate", "high", "maximum", "custom"]},
                 "expand_target": {"type": "string", "description": "Target expanded size like '500KB' or '2MB'."},
                 "expand_match": {"type": "string", "enum": ["exact", "at_least"], "default": "exact"},
+                "expand_scale": {"type": "number", "minimum": 1.0, "maximum": 4.0},
+                "preserve_dims": {"type": "boolean", "default": False},
+                "shrink_if_larger": {"type": "boolean", "default": False},
                 "pdf_raster_dpi": {"type": "integer", "minimum": 0, "maximum": 400, "default": 0},
                 "to_markdown": {"type": "boolean", "default": False},
-                "markdown_preset": {"type": "string", "enum": ["clean", "compact", "raw"], "default": "clean"},
+                "markdown_preset": {"type": "string", "enum": ["clean", "compact", "preserve", "raw"], "default": "clean"},
                 "tokenizer": {"type": "string", "default": "o200k_base"},
                 "order": {"type": "string", "enum": ["convert_first", "compress_first", "expand_first"], "default": "convert_first"},
                 "save_to_vault": {"type": "boolean", "default": False, "description": "Defaults to false (temporary download only). Set true only if the user asks to save in their Vault."},
@@ -480,8 +644,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "scan_to_pdf",
         "title": "Scan images/PDF to cleaned PDF",
         "description": (
-            "Clean, enhance, rotate, and compile image or PDF pages into a scanned PDF. Accepts an attached "
-            "`file` (via openai/fileParams), `content_base64`, HTTPS `source_url`, OR Vault `file_ids`. "
+            "Clean, enhance, rotate, and compile image or PDF pages into a scanned PDF. Accepts attached "
+            "`file` / `files` array (via openai/fileParams), `content_base64`, HTTPS `source_url`, OR Vault `file_ids`. "
             "Defaults to stateless export returning `download_url` + `resource_link` (optional inline QR PNG)."
         ),
         "inputSchema": {
@@ -497,6 +661,35 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "name": {"type": "string"},
                     },
                     "required": ["download_url", "file_id"],
+                },
+                "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Multiple attached file objects or {file|content_base64|source_url, name, mime_type} pages.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": {
+                                "type": "object",
+                                "properties": {
+                                    "download_url": {"type": "string"},
+                                    "file_id": {"type": "string"},
+                                    "mime_type": {"type": "string"},
+                                    "file_name": {"type": "string"},
+                                    "name": {"type": "string"},
+                                },
+                                "required": ["download_url", "file_id"],
+                            },
+                            "download_url": {"type": "string"},
+                            "file_id": {"type": "string"},
+                            "file_name": {"type": "string"},
+                            "name": {"type": "string"},
+                            "mime_type": {"type": "string"},
+                            "content_base64": {"type": "string"},
+                            "source_url": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
                 },
                 "content_base64": {"type": "string"},
                 "source_url": {"type": "string"},
@@ -518,7 +711,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
-        "_meta": {"openai/fileParams": ["file"]},
+        "_meta": {"openai/fileParams": ["file", "files"]},
     },
     {
         "name": "export_vault_zip",
@@ -650,32 +843,75 @@ for _tool in TOOL_DEFINITIONS:
         "openWorldHint": _tname in _OPEN_WORLD_TOOLS,
     }
 
-
-def _parse_size_bytes(raw: str) -> int:
-    m = SIZE_RE.match(str(raw or ""))
-    if not m:
-        raise ValueError(f"Invalid size '{raw}'. Examples: '250KB', '9MB'.")
-    num = float(m.group(1))
-    unit = m.group(2).upper()
-    if not math.isfinite(num) or num <= 0:
-        raise ValueError("Target size must be greater than 0.")
-    mult_map = {"": 1024, "B": 1, "K": 1024, "KB": 1024, "M": 1024 * 1024, "MB": 1024 * 1024}
-    if unit not in mult_map:
-        raise ValueError("Use B, KB, or MB units.")
-    return max(1024, int(round(num * mult_map[unit])))
+_TOOLS_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in TOOL_DEFINITIONS}
 
 
-def _fmt_bytes(n: int) -> str:
-    val = float(max(0, int(n)))
-    for unit in ("B", "KB", "MB", "GB"):
-        if val < 1024.0 or unit == "GB":
-            return f"{int(val)} B" if unit == "B" else f"{val:.2f} {unit}"
-        val /= 1024.0
-    return f"{int(n)} B"
+def _matches_json_type(val: Any, jtype: str) -> bool:
+    if jtype == "null":
+        return val is None
+    if jtype == "boolean":
+        return isinstance(val, bool)
+    if jtype == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if jtype == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if jtype == "string":
+        return isinstance(val, str)
+    if jtype == "array":
+        return isinstance(val, list)
+    if jtype == "object":
+        return isinstance(val, dict)
+    return True
+
+
+def _validate_tool_args(schema: dict[str, Any], value: Any, path: str = "arguments") -> None:
+    expected = schema.get("type")
+    if expected is not None:
+        allowed_types = expected if isinstance(expected, list) else [expected]
+        if not any(_matches_json_type(value, t) for t in allowed_types):
+            raise ValueError(f"{path} must be of type {'/'.join(allowed_types)}.")
+
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{path} must be one of {schema['enum']}.")
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{path} must be a finite number.")
+        if "minimum" in schema and value < schema["minimum"]:
+            raise ValueError(f"{path} must be >= {schema['minimum']}.")
+        if "maximum" in schema and value > schema["maximum"]:
+            raise ValueError(f"{path} must be <= {schema['maximum']}.")
+
+    if isinstance(value, list):
+        if "minItems" in schema and len(value) < int(schema["minItems"]):
+            raise ValueError(f"{path} must contain at least {schema['minItems']} item(s).")
+        max_items = int(schema["maxItems"]) if "maxItems" in schema else 25
+        if len(value) > max_items:
+            raise ValueError(f"{path} must contain at most {max_items} item(s).")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(value):
+                _validate_tool_args(item_schema, item, f"{path}[{idx}]")
+
+    if isinstance(value, dict):
+        props = schema.get("properties") or {}
+        for req_k in schema.get("required") or ():
+            if req_k not in value:
+                raise ValueError(f"Missing required field '{path}.{req_k}'.")
+        if schema.get("additionalProperties") is False:
+            unknown = sorted(k for k in value.keys() if k not in props)
+            if unknown:
+                raise ValueError(f"Unexpected parameter(s) in {path}: {', '.join(unknown)}.")
+        for k, v in value.items():
+            if k in props and isinstance(props[k], dict):
+                _validate_tool_args(props[k], v, f"{path}.{k}")
+
+
+def _unwrap_request(req_or_app: Any, request: Any = None) -> Any:
+    return request if request is not None else req_or_app
 
 
 def _save_job_output_to_vault(
-    app_mod: Any,
     user_id: str,
     out_dir: Path,
     item: dict[str, Any],
@@ -693,7 +929,7 @@ def _save_job_output_to_vault(
     data = fpath.read_bytes()
     final_name = safe_rename_preserving_ext(raw_name, requested_name) if requested_name else sanitize_filename(raw_name)
     mime = mimetypes.guess_type(final_name)[0] or "application/octet-stream"
-    ingested = app_mod.VAULT_SERVICE.ingest_file(
+    ingested = runtime.vault_service.ingest_file(
         user_id,
         final_name,
         data,
@@ -712,66 +948,101 @@ def _save_job_output_to_vault(
     }
 
 
-def _export_secret(app_mod: Any) -> bytes:
-    return hashlib.sha256(app_mod.AUTH_SERVICE._master_secret_bytes + b":mcp_download_export").digest()
+def _export_secret() -> bytes:
+    return hashlib.sha256(runtime.auth_service._master_secret_bytes + b":mcp_download_export").digest()
 
 
-def _export_dir(app_mod: Any) -> Path:
-    d = Path(app_mod.JOBS_DIR) / "_mcp_exports"
+def _export_dir() -> Path:
+    d = Path(runtime.jobs_dir) / "_mcp_exports"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def _sign_export_token(app_mod: Any, payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    p_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    sig = hmac.new(_export_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
-    s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-    return f"{p_b64}.{s_b64}"
+def _sign_export_token(payload: dict[str, Any]) -> str:
+    return sign_json_token(_export_secret(), payload)
 
 
-def _verify_export_token(app_mod: Any, token: str) -> dict[str, Any] | None:
-    try:
-        p_b64, s_b64 = str(token or "").strip().split(".", 1)
-        expected = hmac.new(_export_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
-        expected_b64 = base64.urlsafe_b64encode(expected).decode("ascii").rstrip("=")
-        if not hmac.compare_digest(s_b64, expected_b64):
-            return None
-        padded = p_b64 + "=" * (-len(p_b64) % 4)
-        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-        if not isinstance(data, dict) or time.time() >= float(data.get("exp", 0)):
-            return None
-        eid = str(data.get("id") or "")
-        if not _EXPORT_ID_RE.match(eid):
-            return None
-        return data
-    except Exception:
+def _verify_export_token(token: str) -> dict[str, Any] | None:
+    data = verify_json_token(_export_secret(), token, check_exp=True)
+    if not data:
         return None
+    eid = str(data.get("id") or "")
+    return data if _EXPORT_ID_RE.match(eid) else None
 
 
 def _prune_exports_locked(now: float) -> None:
     expired = [k for k, (exp, _sz, _p) in _EXPORT_META.items() if exp <= now]
     for k in expired:
         _, _, path_str = _EXPORT_META.pop(k)
-        try:
-            Path(path_str).unlink(missing_ok=True)
-        except OSError:
-            pass
+        secure_delete_file(Path(path_str))
     total_sz = sum(sz for _exp, sz, _p in _EXPORT_META.values())
-    if total_sz > MAX_MCP_EXPORT_TOTAL_BYTES:
+    # Protect unexpired exports up to the hard cap during active bursts; only force-evict oldest above hard cap.
+    if total_sz > MAX_MCP_EXPORT_HARD_BYTES:
         for k, (_exp, sz, path_str) in sorted(_EXPORT_META.items(), key=lambda kv: kv[1][0]):
             _EXPORT_META.pop(k, None)
             total_sz -= sz
-            try:
-                Path(path_str).unlink(missing_ok=True)
-            except OSError:
-                pass
+            secure_delete_file(Path(path_str))
             if total_sz <= MAX_MCP_EXPORT_TOTAL_BYTES:
                 break
 
 
+def prune_expired_exports(_app_mod: Any = None) -> int:
+    now = time.time()
+    with _EXPORT_LOCK:
+        before = len(_EXPORT_META)
+        _prune_exports_locked(now)
+        return max(0, before - len(_EXPORT_META))
+
+
+@contextlib.contextmanager
+def _mcp_job_dir(prefix: str = "lfc_mcp_"):
+    d = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield d
+    finally:
+        secure_delete_dir(d)
+
+
+def _register_export_file(
+    mcp_base_url: str,
+    file_name: str,
+    mime_type: str,
+    src_path: Path,
+    size_bytes: int,
+    *,
+    ttl_seconds: int = DEFAULT_MCP_EXPORT_TTL_SECONDS,
+) -> dict[str, Any]:
+    if size_bytes > MAX_MCP_EXPORT_BYTES:
+        raise ValueError(f"Processed output exceeds {MAX_MCP_EXPORT_BYTES // (1024 * 1024)} MB export limit.")
+    safe_name = sanitize_filename(file_name)
+    mime = str(mime_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream")
+    eid = secrets.token_urlsafe(12)
+    exp_dir = _export_dir()
+    out_path = exp_dir / f"{eid}.bin"
+    ttl_clamped = max(60, min(MAX_MCP_EXPORT_TTL_SECONDS, int(ttl_seconds)))
+    exp = time.time() + ttl_clamped
+    try:
+        src_path.replace(out_path)
+    except OSError:
+        shutil.copyfile(src_path, out_path)
+        secure_delete_file(src_path)
+    now = time.time()
+    with _EXPORT_LOCK:
+        _EXPORT_META[eid] = (exp, size_bytes, str(out_path))
+        _prune_exports_locked(now)
+    tok = _sign_export_token({"id": eid, "name": safe_name, "mime": mime, "exp": exp})
+    url_name = urllib.parse.quote(safe_name, safe="")
+    dl_url = f"{mcp_base_url.rstrip('/')}/mcp-download/{tok}/{url_name}"
+    return {
+        "download_url": dl_url,
+        "filename": safe_name,
+        "mime_type": mime,
+        "size": size_bytes,
+        "expires_at": exp,
+    }
+
+
 def _store_ephemeral_export(
-    app_mod: Any,
     mcp_base_url: str,
     file_name: str,
     mime_type: str,
@@ -781,68 +1052,32 @@ def _store_ephemeral_export(
 ) -> dict[str, Any]:
     if len(data) > MAX_MCP_EXPORT_BYTES:
         raise ValueError(f"Processed output exceeds {MAX_MCP_EXPORT_BYTES // (1024 * 1024)} MB export limit.")
-    safe_name = sanitize_filename(file_name)
-    mime = str(mime_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream")
-    eid = secrets.token_urlsafe(12)
-    exp_dir = _export_dir(app_mod)
-    out_path = exp_dir / f"{eid}.bin"
-    ttl_clamped = max(60, min(MAX_MCP_EXPORT_TTL_SECONDS, int(ttl_seconds)))
-    exp = time.time() + ttl_clamped
-    out_path.write_bytes(data)
-    now = time.time()
-    with _EXPORT_LOCK:
-        _EXPORT_META[eid] = (exp, len(data), str(out_path))
-        _prune_exports_locked(now)
-    tok = _sign_export_token(app_mod, {"id": eid, "name": safe_name, "mime": mime, "exp": exp})
-    url_name = urllib.parse.quote(safe_name, safe="")
-    dl_url = f"{mcp_base_url.rstrip('/')}/mcp-download/{tok}/{url_name}"
-    return {
-        "download_url": dl_url,
-        "filename": safe_name,
-        "mime_type": mime,
-        "size": len(data),
-        "expires_at": exp,
-    }
+    exp_dir = _export_dir()
+    tmp_path = exp_dir / f".staging_{secrets.token_hex(8)}.bin"
+    tmp_path.write_bytes(data)
+    return _register_export_file(
+        mcp_base_url,
+        file_name,
+        mime_type,
+        tmp_path,
+        len(data),
+        ttl_seconds=ttl_seconds,
+    )
 
 
-def _make_qr_png_bytes(url: str, *, scale: int = 8) -> bytes:
-    if segno is None:
-        raise ValueError("QR generator (segno) is not installed.")
-    qr = segno.make(url, error="m")
-    buf = io.BytesIO()
-    qr.save(buf, kind="png", scale=scale, border=3)
-    return buf.getvalue()
+def _upload_ticket_secret() -> bytes:
+    return hashlib.sha256(runtime.auth_service._master_secret_bytes + b":mcp_upload_ticket").digest()
 
 
-def _upload_ticket_secret(app_mod: Any) -> bytes:
-    return hashlib.sha256(app_mod.AUTH_SERVICE._master_secret_bytes + b":mcp_upload_ticket").digest()
+def _sign_upload_ticket(payload: dict[str, Any]) -> str:
+    return sign_json_token(_upload_ticket_secret(), payload)
 
 
-def _sign_upload_ticket(app_mod: Any, payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    p_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    sig = hmac.new(_upload_ticket_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
-    s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-    return f"{p_b64}.{s_b64}"
-
-
-def _verify_upload_ticket(app_mod: Any, token: str) -> dict[str, Any] | None:
-    try:
-        p_b64, s_b64 = str(token or "").strip().split(".", 1)
-        expected = hmac.new(_upload_ticket_secret(app_mod), p_b64.encode("ascii"), hashlib.sha256).digest()
-        expected_b64 = base64.urlsafe_b64encode(expected).decode("ascii").rstrip("=")
-        if not hmac.compare_digest(s_b64, expected_b64):
-            return None
-        padded = p_b64 + "=" * (-len(p_b64) % 4)
-        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-        if not isinstance(data, dict) or time.time() >= float(data.get("exp", 0)):
-            return None
-        jti = str(data.get("jti") or "")
-        if not jti:
-            return None
-        return data
-    except Exception:
+def _verify_upload_ticket(token: str) -> dict[str, Any] | None:
+    data = verify_json_token(_upload_ticket_secret(), token, check_exp=True)
+    if not data or not str(data.get("jti") or ""):
         return None
+    return data
 
 
 def _is_public_routable_ip(ip_str: str) -> bool:
@@ -865,25 +1100,33 @@ _MIME_TO_EXT = {
 }
 
 
-def _assert_safe_https_url(url: str, *, label: str = "source_url") -> str:
+def _assert_safe_https_url(url: str, *, label: str = "source_url") -> tuple[str, str, str, int, str]:
     parsed = urllib.parse.urlparse(str(url or "").strip())
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
+    if parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError(f"{label} must be a public https:// URL.")
+    if parsed.port not in (None, 443):
+        raise ValueError(f"{label} must use standard HTTPS port 443.")
     host = parsed.hostname
     if host.lower() in ("localhost", "127.0.0.1", "::1") or host.lower().endswith(".local"):
         raise ValueError(f"{label} host is not allowed.")
-    port = parsed.port or 443
+    port = 443
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError as exc:
         raise ValueError(f"Could not resolve {label} host.") from exc
     if not infos:
         raise ValueError(f"Could not resolve {label} host.")
+    pinned_ip = ""
     for info in infos:
         ip_addr = info[4][0]
         if not _is_public_routable_ip(ip_addr):
             raise ValueError(f"{label} resolves to a non-public IP address (blocked).")
-    return parsed.geturl()
+        if not pinned_ip:
+            pinned_ip = ip_addr
+    req_path = parsed.path or "/"
+    if parsed.query:
+        req_path = f"{req_path}?{parsed.query}"
+    return parsed.geturl(), pinned_ip, host, port, req_path
 
 
 def _parse_content_disposition_filename(header_val: str | None) -> str:
@@ -933,9 +1176,20 @@ def _resolve_upload_filename(
     return fname
 
 
-class _SafeNoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connects TCP strictly to the pre-validated public IP while checking TLS certs against the hostname."""
+
+    def __init__(self, host: str, port: int, pinned_ip: str, timeout: float = 20.0) -> None:
+        super().__init__(host, port=port, timeout=timeout, context=ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+        self._orig_host = host
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._orig_host)
 
 
 def _fetch_safe_https_bytes(
@@ -945,38 +1199,42 @@ def _fetch_safe_https_bytes(
     label: str = "source_url",
 ) -> tuple[bytes, str, str]:
     cur_url = source_url
-    opener = urllib.request.build_opener(_SafeNoRedirect)
     for _ in range(5):
-        safe_url = _assert_safe_https_url(cur_url, label=label)
-        req = urllib.request.Request(safe_url, headers={"User-Agent": "filelock-mcp/1.0"})
+        safe_url, pinned_ip, host, port, req_path = _assert_safe_https_url(cur_url, label=label)
+        conn = _PinnedHTTPSConnection(host, port, pinned_ip, timeout=20.0)
         try:
-            with opener.open(req, timeout=20) as resp:
-                ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip()
-                cd_name = _parse_content_disposition_filename(resp.headers.get("Content-Disposition"))
-                cl_raw = str(resp.headers.get("Content-Length") or "").strip()
-                if cl_raw.isdigit() and int(cl_raw) > max_bytes:
-                    raise ValueError(f"Remote file exceeds {max_bytes // (1024 * 1024)} MB limit.")
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ValueError(f"Remote file exceeds {max_bytes // (1024 * 1024)} MB limit.")
-                    chunks.append(chunk)
-                return b"".join(chunks), ctype, cd_name
-        except urllib.error.HTTPError as exc:
-            if exc.code in (301, 302, 303, 307, 308):
-                loc = exc.headers.get("Location")
+            conn.request("GET", req_path, headers={"Host": host, "User-Agent": "filelock-mcp/1.0"})
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
                 if not loc:
-                    raise ValueError(f"Redirect missing Location header while fetching {label}.") from exc
+                    raise ValueError(f"Redirect missing Location header while fetching {label}.")
                 cur_url = urllib.parse.urljoin(safe_url, loc)
                 continue
-            raise ValueError(f"Failed to download {label} (HTTP {exc.code}).") from exc
-        except urllib.error.URLError as exc:
+            if resp.status >= 400:
+                raise ValueError(f"Failed to download {label} (HTTP {resp.status}).")
+            ctype = str(resp.getheader("Content-Type") or "").split(";", 1)[0].strip()
+            cd_name = _parse_content_disposition_filename(resp.getheader("Content-Disposition"))
+            cl_raw = str(resp.getheader("Content-Length") or "").strip()
+            if cl_raw.isdigit() and int(cl_raw) > max_bytes:
+                raise ValueError(f"Remote file exceeds {max_bytes // (1024 * 1024)} MB limit.")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Remote file exceeds {max_bytes // (1024 * 1024)} MB limit.")
+                chunks.append(chunk)
+            return b"".join(chunks), ctype, cd_name
+        except ValueError:
+            raise
+        except Exception as exc:
             raise ValueError(f"Failed to download {label}.") from exc
+        finally:
+            conn.close()
     raise ValueError(f"Too many redirects while fetching {label}.")
 
 
@@ -1017,7 +1275,20 @@ def _sniff_mime_from_bytes(data: bytes) -> str:
     return ""
 
 
-def _resolve_upload_input(args: dict[str, Any]) -> tuple[str, str, bytes]:
+def _validate_mcp_upload_bytes(fname: str, data: bytes, *, scan_mode: bool = False) -> None:
+    ext = Path(fname).suffix.lower()
+    if scan_mode:
+        validate_scan_upload_content(fname, ext, data)
+    else:
+        validate_upload_content(fname, ext, data)
+
+
+def _resolve_upload_input(
+    args: dict[str, Any],
+    *,
+    scan_mode: bool = False,
+    validate: bool = True,
+) -> tuple[str, str, bytes]:
     file_arg = args.get("file")
     raw_b64 = args.get("content_base64")
     src_url = args.get("source_url")
@@ -1056,12 +1327,31 @@ def _resolve_upload_input(args: dict[str, Any]) -> tuple[str, str, bytes]:
         url_hint=url_hint,
         mime=raw_mime,
     )
+    if validate:
+        _validate_mcp_upload_bytes(fname, data, scan_mode=scan_mode)
     mime = raw_mime or mimetypes.guess_type(fname)[0] or "application/octet-stream"
     return fname, mime, data
 
 
+def _resolve_upload_entry(
+    entry: dict[str, Any],
+    *,
+    scan_mode: bool = False,
+    validate: bool = True,
+) -> tuple[str, str, bytes]:
+    if not isinstance(entry, dict):
+        raise ValueError("Each entry in files must be an object.")
+    if "download_url" in entry and entry.get("file") is None:
+        wrapped = {
+            "file": entry,
+            "name": entry.get("file_name") or entry.get("name"),
+            "mime_type": entry.get("mime_type"),
+        }
+        return _resolve_upload_input(wrapped, scan_mode=scan_mode, validate=validate)
+    return _resolve_upload_input(entry, scan_mode=scan_mode, validate=validate)
+
+
 def _build_qr_payload(
-    app_mod: Any,
     uid: str,
     base_url: str,
     file_meta: dict[str, Any],
@@ -1070,16 +1360,11 @@ def _build_qr_payload(
     scale: int,
     save_to_vault: bool,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    if segno is None:
-        raise ValueError("QR generator (segno) is not installed.")
     fid = str(file_meta["id"])
-    vault = app_mod.VAULT_SERVICE
-    info = vault.create_share_link(uid, fid, ttl_hours, verify_file=False)
+    vault = runtime.vault_service
+    info = vault.create_share_link(uid, fid, ttl_hours, verify_file=True)
     share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
-    qr = segno.make(share_url, error="m")
-    buf = io.BytesIO()
-    qr.save(buf, kind="png", scale=scale, border=3)
-    png_bytes = buf.getvalue()
+    png_bytes = _make_qr_png_bytes(share_url, scale=scale)
     png_b64 = base64.b64encode(png_bytes).decode("ascii")
     out: dict[str, Any] = {
         "file_id": fid,
@@ -1109,10 +1394,10 @@ def _build_qr_payload(
     return out, [{"type": "image", "data": png_b64, "mimeType": "image/png"}]
 
 
-def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_url: str, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     uid = user["id"]
-    vault = app_mod.VAULT_SERVICE
-    auth = app_mod.AUTH_SERVICE
+    vault = runtime.vault_service
+    auth = runtime.auth_service
 
     if name == "list_vault_folders":
         overview = vault.get_overview(uid)
@@ -1148,6 +1433,39 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
 
     if name == "digilocker_check_vault":
         from concurrent.futures import ThreadPoolExecutor
+
+        stateless_entries: list[dict[str, Any]] = []
+        if isinstance(args.get("files"), list) and args.get("files"):
+            stateless_entries.extend(args["files"])
+        if any(args.get(k) not in (None, "") for k in ("file", "content_base64", "source_url")):
+            md_entry = dict(args)
+            md_entry.pop("name", None)
+            stateless_entries.append(md_entry)
+
+        if stateless_entries:
+            if args.get("file_ids") or args.get("folder_id"):
+                raise ValueError("Provide either Vault file_ids/folder_id OR attached files, not both.")
+            report: list[dict[str, Any]] = []
+            ready_count = 0
+            for idx, entry in enumerate(stateless_entries, start=1):
+                fname, _mime, data = _resolve_upload_entry(entry, validate=False)
+                sz = len(data)
+                rec = evaluate_digilocker_bytes(fname, data, sz)
+                rec["index"] = idx
+                if rec["ready"]:
+                    try:
+                        _validate_mcp_upload_bytes(fname, data, scan_mode=False)
+                    except ValueError as exc:
+                        rec["ready"] = False
+                        rec["status"] = "invalid"
+                        rec["reason"] = str(exc)
+                if rec["ready"]:
+                    ready_count += 1
+                report.append(rec)
+            return {
+                "files": report,
+                "summary": {"total": len(report), "ready": ready_count, "needs_prep": len(report) - ready_count},
+            }, []
 
         overview = vault.get_overview(uid)
         folder_id = args.get("folder_id")
@@ -1233,8 +1551,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
 
     if name in ("convert_vault_file", "compress_vault_file", "expand_vault_file"):
         meta, pt = vault.read_file_bytes(uid, str(args["file_id"]))
-        with tempfile.TemporaryDirectory(prefix="lfc_mcp_") as tmp:
-            jdir = Path(tmp)
+        with _mcp_job_dir("lfc_mcp_") as jdir:
             in_dir = jdir / "in"
             out_dir = jdir / "out"
             in_dir.mkdir(parents=True, exist_ok=True)
@@ -1245,7 +1562,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 target_fmt = str(args["to"]).lower()
                 if target_fmt not in {"pdf", "jpg", "png", "doc", "docx"}:
                     raise ValueError(f"Unsupported target format '{target_fmt}'.")
-                res = app_mod._convert_sync(
+                res = convert_sync(
                     [src],
                     "mcp",
                     jdir,
@@ -1260,7 +1577,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 target_b = _parse_size_bytes(args["target"]) if args.get("target") else None
                 cmode = "target_size" if target_b is not None else "preset"
                 preset = str(args.get("preset", "balanced"))
-                res = app_mod._compress_sync(
+                res = compress_sync(
                     [src], "mcp", jdir, cmode, preset, args.get("quality"), args.get("max_dim"), target_b,
                     allow_rasterize=bool(args.get("allow_rasterize", False)),
                 )
@@ -1270,12 +1587,29 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 emode = "exact_size" if target_b is not None else "preset"
                 preset = str(args.get("preset", "high"))
                 match_mode = str(args.get("match", "exact"))
-                res = app_mod._expand_sync(
-                    [src], "mcp", jdir, emode, preset, None, None, 0, target_b, False, False, match_mode
+                exp_scale = float(args["scale"]) if args.get("scale") is not None else None
+                exp_q = int(args["quality"]) if args.get("quality") is not None else None
+                rast_dpi = max(0, min(400, int(args.get("pdf_raster_dpi", 0))))
+                if rast_dpi > 0:
+                    rast_dpi = max(150, rast_dpi)
+                preserve_dims = bool(args.get("preserve_dims", False))
+                shrink_if_larger = bool(args.get("shrink_if_larger", False))
+                res = expand_sync(
+                    [src],
+                    "mcp",
+                    jdir,
+                    emode,
+                    preset,
+                    exp_scale,
+                    exp_q,
+                    rast_dpi,
+                    target_b,
+                    preserve_dims,
+                    shrink_if_larger,
+                    match_mode,
                 )
                 src_label = "mcp-expand"
             return _save_job_output_to_vault(
-                app_mod,
                 uid,
                 out_dir,
                 res["items"][0],
@@ -1286,10 +1620,16 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
 
     if name == "merge_vault_files":
         fids = list(args.get("file_ids") or [])
-        if len(fids) < 2:
-            raise ValueError("merge_vault_files requires at least 2 file_ids.")
-        with tempfile.TemporaryDirectory(prefix="lfc_mcp_") as tmp:
-            jdir = Path(tmp)
+        raw_files = list(args.get("files") or [])
+        if bool(fids) == bool(raw_files):
+            raise ValueError("Provide either file_ids (2+ Vault IDs) OR files (2+ attached/external files).")
+        inputs_count = len(fids) if fids else len(raw_files)
+        if inputs_count < 2:
+            raise ValueError("merge_vault_files requires at least 2 input files.")
+        default_save = True if fids else False
+        save_to_vault = bool(args.get("save_to_vault", default_save))
+        merge_dpi = max(72, min(400, int(args.get("dpi", 200))))
+        with _mcp_job_dir("lfc_mcp_") as jdir:
             in_dir = jdir / "in"
             out_dir = jdir / "out"
             in_dir.mkdir(parents=True, exist_ok=True)
@@ -1297,19 +1637,37 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             saved: list[Path] = []
             seen: set[str] = set()
             first_folder: str | None = None
-            for idx, fid in enumerate(fids):
-                meta, pt = vault.read_file_bytes(uid, str(fid))
-                if idx == 0:
-                    first_folder = meta.get("folder_id")
-                cand = sanitize_filename(meta["name"])
-                if cand in seen:
-                    p = Path(cand)
-                    cand = f"{p.stem}_{idx + 1}{p.suffix}"
-                seen.add(cand)
-                dst = in_dir / cand
-                dst.write_bytes(pt)
-                saved.append(dst)
-            res = app_mod._merge_sync(
+            if fids:
+                for idx, fid in enumerate(fids):
+                    meta, pt = vault.read_file_bytes(uid, str(fid))
+                    if idx == 0:
+                        first_folder = meta.get("folder_id")
+                    cand = sanitize_filename(meta["name"])
+                    if cand in seen:
+                        p = Path(cand)
+                        n = 2
+                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                            n += 1
+                        cand = f"{p.stem}_{n}{p.suffix}"
+                    seen.add(cand)
+                    dst = in_dir / cand
+                    dst.write_bytes(pt)
+                    saved.append(dst)
+            else:
+                for _idx, entry in enumerate(raw_files):
+                    fname, _mime, pt = _resolve_upload_entry(entry)
+                    cand = sanitize_filename(fname)
+                    if cand in seen:
+                        p = Path(cand)
+                        n = 2
+                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                            n += 1
+                        cand = f"{p.stem}_{n}{p.suffix}"
+                    seen.add(cand)
+                    dst = in_dir / cand
+                    dst.write_bytes(pt)
+                    saved.append(dst)
+            res = merge_sync(
                 saved,
                 "mcp",
                 jdir,
@@ -1319,10 +1677,10 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 max(0, min(100, int(args.get("gap", 0)))),
                 str(args.get("page_size", "fit")),
                 bool(args.get("page_break", True)),
-                200,
+                merge_dpi,
             )
             item = res["items"][0]
-            if not bool(args.get("save_to_vault", True)):
+            if not save_to_vault:
                 raw_name = str(item.get("output_name") or Path(str(item.get("download_url", ""))).name)
                 fpath = out_dir / raw_name
                 if not fpath.is_file():
@@ -1331,7 +1689,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 final_name = safe_rename_preserving_ext(raw_name, args.get("name")) if args.get("name") else sanitize_filename(raw_name)
                 final_mime = mimetypes.guess_type(final_name)[0] or "application/octet-stream"
                 ttl_h = max(1, min(24, int(args.get("ttl_hours", 1))))
-                exp = _store_ephemeral_export(app_mod, mcp_base_url, final_name, final_mime, out_b, ttl_seconds=ttl_h * 3600)
+                exp = _store_ephemeral_export(mcp_base_url, final_name, final_mime, out_b, ttl_seconds=ttl_h * 3600)
                 return (
                     {
                         "filename": final_name,
@@ -1346,7 +1704,6 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                     [{"type": "resource_link", "uri": exp["download_url"], "name": final_name, "mimeType": final_mime, "size": len(out_b)}],
                 )
             return _save_job_output_to_vault(
-                app_mod,
                 uid,
                 out_dir,
                 item,
@@ -1356,39 +1713,107 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             )
 
     if name == "vault_file_to_markdown":
-        meta, pt = vault.read_file_bytes(uid, str(args["file_id"]))
-        with tempfile.TemporaryDirectory(prefix="lfc_mcp_") as tmp:
-            jdir = Path(tmp)
+        fid_single = str(args.get("file_id") or "").strip()
+        fids = list(args.get("file_ids") or [])
+        if fid_single:
+            fids = [fid_single] + [x for x in fids if x != fid_single]
+        stateless_entries: list[dict[str, Any]] = []
+        if isinstance(args.get("files"), list) and args.get("files"):
+            stateless_entries.extend(args["files"])
+        if any(args.get(k) not in (None, "") for k in ("file", "content_base64", "source_url")):
+            md_entry = dict(args)
+            md_entry.pop("name", None)
+            stateless_entries.append(md_entry)
+
+        if bool(fids) == bool(stateless_entries):
+            raise ValueError("Provide either Vault file_id/file_ids OR attached file/files/content_base64/source_url.")
+
+        md_preset = str(args.get("preset", "clean")).strip().lower()
+        if md_preset == "raw":
+            md_preset = "preserve"
+        combine = bool(args.get("combine", False)) or (len(fids) > 1 or len(stateless_entries) > 1)
+        default_save = True if fids else False
+        save_to_vault = bool(args.get("save_to_vault", default_save))
+
+        with _mcp_job_dir("lfc_mcp_") as jdir:
             in_dir = jdir / "in"
             out_dir = jdir / "out"
             in_dir.mkdir(parents=True, exist_ok=True)
             out_dir.mkdir(parents=True, exist_ok=True)
-            src = in_dir / sanitize_filename(meta["name"])
-            src.write_bytes(pt)
-            res = app_mod._markdown_sync(
-                [src],
+            saved_paths: list[Path] = []
+            seen: set[str] = set()
+            first_folder: str | None = None
+            if fids:
+                for idx, fid in enumerate(fids):
+                    meta, pt = vault.read_file_bytes(uid, str(fid))
+                    if idx == 0:
+                        first_folder = meta.get("folder_id")
+                    cand = sanitize_filename(meta["name"])
+                    if cand in seen:
+                        p = Path(cand)
+                        n = 2
+                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                            n += 1
+                        cand = f"{p.stem}_{n}{p.suffix}"
+                    seen.add(cand)
+                    dst = in_dir / cand
+                    dst.write_bytes(pt)
+                    saved_paths.append(dst)
+            else:
+                for _idx, entry in enumerate(stateless_entries):
+                    fname, _mime, pt = _resolve_upload_entry(entry)
+                    cand = sanitize_filename(fname)
+                    if cand in seen:
+                        p = Path(cand)
+                        n = 2
+                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                            n += 1
+                        cand = f"{p.stem}_{n}{p.suffix}"
+                    seen.add(cand)
+                    dst = in_dir / cand
+                    dst.write_bytes(pt)
+                    saved_paths.append(dst)
+
+            res = markdown_sync(
+                saved_paths,
                 "mcp",
                 jdir,
-                str(args.get("preset", "clean")),
+                md_preset,
                 str(args.get("tokenizer", "o200k_base")),
-                False,
+                combine,
             )
             out: dict[str, Any] = {
                 "markdown": res.get("markdown_preview", ""),
                 "markdown_metrics": res.get("markdown_metrics", {}),
             }
-            if bool(args.get("save_to_vault", True)):
-                saved = _save_job_output_to_vault(
-                    app_mod,
+            item = res["items"][0]
+            raw_out_name = str(item.get("output_name") or Path(str(item.get("download_url", ""))).name)
+            fpath = out_dir / raw_out_name
+            extra_blocks: list[dict[str, Any]] = []
+            if save_to_vault:
+                saved_res = _save_job_output_to_vault(
                     uid,
                     out_dir,
-                    res["items"][0],
+                    item,
                     requested_name=args.get("name"),
-                    folder_id=meta.get("folder_id"),
+                    folder_id=first_folder,
                     source="mcp-markdown",
                 )
-                out["saved_file"] = saved["file"]
-            return out
+                out["saved_file"] = saved_res["file"]
+                out["saved_to_vault"] = True
+            elif fpath.is_file():
+                final_name = safe_rename_preserving_ext(raw_out_name, args.get("name")) if args.get("name") else sanitize_filename(raw_out_name)
+                ttl_h = max(1, min(24, int(args.get("ttl_hours", 1))))
+                out_bytes = fpath.read_bytes()
+                exp = _store_ephemeral_export(mcp_base_url, final_name, "text/markdown", out_bytes, ttl_seconds=ttl_h * 3600)
+                out["filename"] = final_name
+                out["download_url"] = exp["download_url"]
+                out["expires_at"] = exp["expires_at"]
+                out["saved_to_vault"] = False
+                extra_blocks.append(
+                    {"type": "resource_link", "uri": exp["download_url"], "name": final_name, "mimeType": "text/markdown", "size": len(out_bytes)}
+                )
+            return out, extra_blocks
 
     if name == "create_vault_share_link":
         ttl = max(1, min(168, int(args.get("ttl_hours", 24))))
@@ -1442,7 +1867,6 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
         ttl_min = max(1, min(60, int(args.get("ttl_minutes", 15))))
         exp = time.time() + ttl_min * 60
         ticket = _sign_upload_ticket(
-            app_mod,
             {
                 "jti": secrets.token_urlsafe(12),
                 "uid": uid,
@@ -1464,11 +1888,10 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
 
     if name == "generate_vault_qr_code":
         fid = str(args["file_id"])
-        meta = vault.get_file_row(uid, fid)
+        meta = vault.get_file_row(uid, fid, include_trashed=False)
         ttl = max(1, min(168, int(args.get("ttl_hours", 24))))
         scale = max(4, min(14, int(args.get("scale", 8))))
         return _build_qr_payload(
-            app_mod,
             uid,
             base_url,
             meta,
@@ -1577,8 +2000,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             final_name = safe_rename_preserving_ext(fname, args.get("name")) if args.get("name") else fname
             final_mime = mimetypes.guess_type(final_name)[0] or mime or "application/octet-stream"
         else:
-            with tempfile.TemporaryDirectory(prefix="lfc_mcp_pipe_") as tmp:
-                jdir = Path(tmp)
+            with _mcp_job_dir("lfc_mcp_pipe_") as jdir:
                 cur_src = jdir / sanitize_filename(fname)
                 cur_src.write_bytes(data)
                 del data
@@ -1592,7 +2014,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                         dpi = max(72, min(400, int(args.get("dpi", 200))))
                         page_size = str(args.get("page_size", "fit"))
                         conv_q = max(30, min(100, int(args.get("quality", 92))))
-                        res = app_mod._convert_sync([cur_src], "mcp", step_dir, convert_to, False, dpi, page_size, conv_q)
+                        res = convert_sync([cur_src], "mcp", step_dir, convert_to, False, dpi, page_size, conv_q)
                         steps_executed.append(f"convert:{convert_to}")
                     elif step == "compress":
                         target_b = _parse_size_bytes(compress_target_raw) if compress_target_raw else None
@@ -1601,7 +2023,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                         comp_q = int(args["quality"]) if args.get("quality") is not None else None
                         if comp_q is not None:
                             comp_q = max(10, min(95, comp_q))
-                        res = app_mod._compress_sync(
+                        res = compress_sync(
                             [cur_src], "mcp", step_dir, cmode, preset, comp_q, args.get("max_dim"), target_b,
                             allow_rasterize=bool(args.get("allow_rasterize", False)),
                         )
@@ -1611,15 +2033,37 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                         emode = "exact_size" if target_b is not None else "preset"
                         preset = expand_preset or "high"
                         match_mode = str(args.get("expand_match", "exact"))
+                        exp_scale = float(args["expand_scale"]) if args.get("expand_scale") is not None else None
+                        exp_q = int(args["quality"]) if args.get("quality") is not None else None
                         rast_dpi = max(0, min(400, int(args.get("pdf_raster_dpi", 0))))
-                        res = app_mod._expand_sync([cur_src], "mcp", step_dir, emode, preset, None, None, rast_dpi, target_b, False, False, match_mode)
-                        steps_executed.append(f"expand:{expand_target_raw or preset}")
-                    else:
-                        res = app_mod._markdown_sync(
+                        if rast_dpi > 0:
+                            rast_dpi = max(150, rast_dpi)
+                        preserve_dims = bool(args.get("preserve_dims", False))
+                        shrink_if_larger = bool(args.get("shrink_if_larger", False))
+                        res = expand_sync(
                             [cur_src],
                             "mcp",
                             step_dir,
-                            str(args.get("markdown_preset", "clean")),
+                            emode,
+                            preset,
+                            exp_scale,
+                            exp_q,
+                            rast_dpi,
+                            target_b,
+                            preserve_dims,
+                            shrink_if_larger,
+                            match_mode,
+                        )
+                        steps_executed.append(f"expand:{expand_target_raw or preset}")
+                    else:
+                        md_preset = str(args.get("markdown_preset", "clean")).strip().lower()
+                        if md_preset == "raw":
+                            md_preset = "preserve"
+                        res = markdown_sync(
+                            [cur_src],
+                            "mcp",
+                            step_dir,
+                            md_preset,
                             str(args.get("tokenizer", "o200k_base")),
                             False,
                         )
@@ -1636,6 +2080,12 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                         cand_path = step_out / Path(str(item.get("download_url", ""))).name
                     if not cand_path.is_file():
                         raise ValueError(f"Step '{step}' did not produce an output file.")
+                    if step == "convert" and raw_out_name.lower().endswith(".zip") and idx < (len(pipeline) - 1):
+                        raise ValueError(
+                            f"Multi-page conversion produced a page ZIP bundle ('{raw_out_name}'), "
+                            f"which cannot be chained directly into '{pipeline[idx + 1]}'. "
+                            "Run convert_to alone or target 'pdf' before chaining."
+                        )
                     cur_src = cand_path
                     last_name = raw_out_name
 
@@ -1654,6 +2104,8 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
 
         if save_to_vault:
             if not pipeline and existing_meta is not None:
+                if args.get("name"):
+                    existing_meta = vault.update_file(uid, existing_id, name=str(args["name"]))
                 final_file_obj = existing_meta
             elif not pipeline and source_file_obj is not None:
                 final_file_obj = source_file_obj
@@ -1671,13 +2123,12 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                     skip_extract=True,
                 )
                 final_file_obj = ing_final["file"]
-            info = vault.create_share_link(uid, str(final_file_obj["id"]), ttl_hours, verify_file=False)
+            info = vault.create_share_link(uid, str(final_file_obj["id"]), ttl_hours, verify_file=True)
             share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
             share_id = info["share_id"]
             expires_at = float(info["expires_at"])
         else:
             export_info = _store_ephemeral_export(
-                app_mod,
                 mcp_base_url,
                 final_name,
                 final_mime,
@@ -1805,7 +2256,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 },
                 [{"type": "resource_link", "uri": dl_url, "name": final_name, "mimeType": final_mime, "size": len(data)}],
             )
-        exp = _store_ephemeral_export(app_mod, mcp_base_url, final_name, final_mime, data, ttl_seconds=ttl_hours * 3600)
+        exp = _store_ephemeral_export(mcp_base_url, final_name, final_mime, data, ttl_seconds=ttl_hours * 3600)
         return (
             {
                 "old_name": old_name,
@@ -1820,9 +2271,11 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
 
     if name == "scan_to_pdf":
         fids = list(args.get("file_ids") or [])
+        raw_files = list(args.get("files") or [])
         upload_keys = [k for k in ("file", "content_base64", "source_url") if args.get(k) not in (None, "")]
-        if bool(fids) == bool(upload_keys):
-            raise ValueError("Provide either file_ids OR exactly one of file, content_base64, or source_url.")
+        source_modes = sum(1 for x in (bool(fids), bool(raw_files), bool(upload_keys)) if x)
+        if source_modes != 1:
+            raise ValueError("Provide either file_ids, a files array, OR one of file, content_base64, or source_url.")
         page_size = str(args.get("page_size", "a4")).strip().lower()
         if page_size not in {"fit", "a4", "letter"}:
             page_size = "a4"
@@ -1835,8 +2288,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
         src_label = re.sub(r"[^A-Za-z0-9,./+\- ]", "", str(args.get("source_label") or "")).strip()[:60]
         out_stem = str(args.get("name") or f"scan_{time.strftime('%Y%m%d_%H%M%S', time.localtime())}").strip()
 
-        with tempfile.TemporaryDirectory(prefix="lfc_mcp_scan_") as tmp:
-            jdir = Path(tmp)
+        with _mcp_job_dir("lfc_mcp_scan_") as jdir:
             in_dir = jdir / "in"
             out_dir = jdir / "out"
             in_dir.mkdir(parents=True, exist_ok=True)
@@ -1852,7 +2304,24 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                     cand = sanitize_filename(meta["name"])
                     if cand in seen:
                         p = Path(cand)
-                        cand = f"{p.stem}_{idx + 1}{p.suffix}"
+                        n = 2
+                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                            n += 1
+                        cand = f"{p.stem}_{n}{p.suffix}"
+                    seen.add(cand)
+                    dst = in_dir / cand
+                    dst.write_bytes(pt)
+                    saved_paths.append(dst)
+            elif raw_files:
+                for _idx, entry in enumerate(raw_files):
+                    fname, _mime, pt = _resolve_upload_entry(entry, scan_mode=True)
+                    cand = sanitize_filename(fname)
+                    if cand in seen:
+                        p = Path(cand)
+                        n = 2
+                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                            n += 1
+                        cand = f"{p.stem}_{n}{p.suffix}"
                     seen.add(cand)
                     dst = in_dir / cand
                     dst.write_bytes(pt)
@@ -1860,12 +2329,12 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             else:
                 up_args = dict(args)
                 up_args.pop("name", None)
-                fname, _mime, data = _resolve_upload_input(up_args)
+                fname, _mime, data = _resolve_upload_input(up_args, scan_mode=True)
                 dst = in_dir / sanitize_filename(fname)
                 dst.write_bytes(data)
                 saved_paths.append(dst)
 
-            res = app_mod._scan_pages_to_pdf_sync(
+            res = scan_pages_to_pdf_sync(
                 saved_paths,
                 "mcp",
                 jdir,
@@ -1902,7 +2371,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
                 dl_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
                 expires_at = float(info["expires_at"])
             else:
-                exp = _store_ephemeral_export(app_mod, mcp_base_url, final_name, "application/pdf", out_bytes, ttl_seconds=ttl_hours * 3600)
+                exp = _store_ephemeral_export(mcp_base_url, final_name, "application/pdf", out_bytes, ttl_seconds=ttl_hours * 3600)
                 dl_url = exp["download_url"]
                 expires_at = float(exp["expires_at"])
 
@@ -1933,17 +2402,35 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
         folder_id = str(args.get("folder_id") or "").strip() or None
         zip_name = str(args.get("zip_name") or "vault_files").strip()
         ttl_hours = max(1, min(24, int(args.get("ttl_hours", 1))))
-        clean_zip, zip_bytes = vault.build_zip(uid, file_ids=fids, folder_id=folder_id, zip_name=zip_name)
-        exp = _store_ephemeral_export(app_mod, mcp_base_url, clean_zip, "application/zip", zip_bytes, ttl_seconds=ttl_hours * 3600)
+        with _mcp_job_dir("lfc_mcp_zip_") as jdir:
+            tmp_zip = jdir / "vault_export.zip"
+            clean_zip = vault.build_zip_to_path(
+                uid,
+                tmp_zip,
+                file_ids=fids,
+                folder_id=folder_id,
+                zip_name=zip_name,
+                max_files=100,
+                max_bytes=MAX_MCP_EXPORT_BYTES,
+            )
+            zip_bytes_len = tmp_zip.stat().st_size
+            exp = _register_export_file(
+                mcp_base_url,
+                clean_zip,
+                "application/zip",
+                tmp_zip,
+                zip_bytes_len,
+                ttl_seconds=ttl_hours * 3600,
+            )
         payload_out = {
             "filename": clean_zip,
             "mime_type": "application/zip",
             "download_url": exp["download_url"],
             "expires_at": exp["expires_at"],
-            "output_bytes": len(zip_bytes),
+            "output_bytes": zip_bytes_len,
             "saved_to_vault": False,
         }
-        extra = [{"type": "resource_link", "uri": exp["download_url"], "name": clean_zip, "mimeType": "application/zip", "size": len(zip_bytes)}]
+        extra = [{"type": "resource_link", "uri": exp["download_url"], "name": clean_zip, "mimeType": "application/zip", "size": zip_bytes_len}]
         if bool(args.get("generate_qr", False)):
             scale = max(4, min(14, int(args.get("scale", 8))))
             qr_b = _make_qr_png_bytes(exp["download_url"], scale=scale)
@@ -1987,17 +2474,16 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
         return vault.scan_duplicates(uid), []
 
     if name == "email_vault_share_link":
-        if not app_mod._check_rate_limit(uid, "mcp_share_email", 8, 600.0):
+        if not check_rate_limit(uid, "mcp_share_email", 8, 600.0):
             raise ValueError("Too many shared emails sent recently. Please wait a few minutes.")
-        from auth_service import normalize_email
         recipient = normalize_email(str(args["recipient"]))
         fid = str(args["file_id"]).strip()
         is_vault_file = bool(args.get("is_vault_file", True))
         note = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(args.get("note") or "")).strip()[:300]
         ttl = max(1, min(168, int(args.get("ttl_hours", 24))))
         if is_vault_file:
-            meta = vault.get_file_row(uid, fid)
-            info = vault.create_share_link(uid, fid, ttl, verify_file=False)
+            meta = vault.get_file_row(uid, fid, include_trashed=False)
+            info = vault.create_share_link(uid, fid, ttl, verify_file=True)
             share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
             share_filename = meta["name"]
             share_hours = ttl
@@ -2006,7 +2492,7 @@ def _execute_tool(app_mod: Any, user: dict[str, Any], base_url: str, mcp_base_ur
             share_url = f"{base_url.rstrip('/')}/api/share/d/{urllib.parse.quote(info['token'], safe='')}"
             share_filename = info["filename"]
             share_hours = info["expires_hours"]
-        app_mod.EMAIL_SERVICE.send_file_share_email(recipient, user["email"], share_filename, share_url, share_hours, note)
+        runtime.email_service.send_file_share_email(recipient, user["email"], share_filename, share_url, share_hours, note)
         return {
             "sent": True,
             "recipient": recipient,
@@ -2055,7 +2541,6 @@ def _negotiate_version(client_version: str | None) -> str:
 
 
 async def _handle_single_rpc(
-    app_mod: Any,
     user: dict[str, Any],
     base_url: str,
     mcp_base_url: str,
@@ -2105,10 +2590,15 @@ async def _handle_single_rpc(
             targs = {}
         if not isinstance(targs, dict):
             return _jsonrpc_error(msg_id, -32602, "Tool arguments must be an object."), None
-        if not any(t["name"] == tname for t in TOOL_DEFINITIONS):
+        tool_def = _TOOLS_BY_NAME.get(tname)
+        if tool_def is None:
             return _jsonrpc_error(msg_id, -32602, f"Unknown tool: {tname}"), None
         try:
-            raw_res = await run_in_threadpool(_execute_tool, app_mod, user, base_url, mcp_base_url, tname, targs)
+            _validate_tool_args(tool_def["inputSchema"], targs)
+        except ValueError as exc:
+            return _jsonrpc_error(msg_id, -32602, f"Invalid tool parameters: {exc}"), None
+        try:
+            raw_res = await run_in_threadpool(_execute_tool, user, base_url, mcp_base_url, tname, targs)
             if isinstance(raw_res, tuple) and len(raw_res) == 2:
                 res, extra_blocks = raw_res
             else:
@@ -2151,8 +2641,9 @@ async def _handle_single_rpc(
     return _jsonrpc_error(msg_id, -32601, f"Method not found: {method}"), None
 
 
-async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
-    method = request.method.upper()
+async def handle_mcp_request(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
+    method = req.method.upper()
     if method == "OPTIONS":
         return Response(status_code=204, headers=MCP_CORS_HEADERS)
     if method == "DELETE":
@@ -2165,9 +2656,8 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             headers=headers,
         )
 
-    from mcp_oauth import oauth_base_url
-    rm_url = f"{oauth_base_url(app_mod, request)}/.well-known/oauth-protected-resource/mcp"
-    auth_hdr = request.headers.get("authorization", "").strip()
+    rm_url = f"{oauth_base_url(req)}/.well-known/oauth-protected-resource/mcp"
+    auth_hdr = req.headers.get("authorization", "").strip()
     token = ""
     if auth_hdr.lower().startswith("bearer "):
         token = auth_hdr[7:].strip()
@@ -2184,7 +2674,7 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
 
     t_req = time.perf_counter()
     auth_timings: dict[str, Any] = {}
-    user = await run_in_threadpool(app_mod.AUTH_SERVICE.get_user_by_mcp_token, token, auth_timings)
+    user = await run_in_threadpool(runtime.auth_service.get_user_by_mcp_token, token, auth_timings)
     auth_ms = (time.perf_counter() - t_req) * 1000.0
     if not user:
         headers = {
@@ -2197,8 +2687,8 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             headers=headers,
         )
 
-    client_ip = app_mod._get_client_ip(request)
-    if not app_mod._check_rate_limit(client_ip, "mcp", 120, 60.0):
+    client_ip = get_client_ip(req)
+    if not check_rate_limit(client_ip, "mcp", 120, 60.0):
         return JSONResponse(
             _jsonrpc_error(None, -32029, "Rate limit exceeded. Please wait a moment."),
             status_code=429,
@@ -2206,14 +2696,32 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
         )
 
     try:
-        raw_body = await request.body()
-        if len(raw_body) > MAX_MCP_REQUEST_BODY_BYTES:
+        cl_raw = req.headers.get("content-length", "").strip()
+        if cl_raw.isdigit() and int(cl_raw) > MAX_MCP_REQUEST_BODY_BYTES:
             return JSONResponse(
                 _jsonrpc_error(None, -32600, "Request body exceeds 16 MB limit."),
                 status_code=413,
                 headers=MCP_CORS_HEADERS,
             )
-        payload = json.loads(raw_body.decode("utf-8"))
+        chunks: list[bytes] = []
+        total_len = 0
+        async for chunk in req.stream():
+            if not chunk:
+                continue
+            total_len += len(chunk)
+            if total_len > MAX_MCP_REQUEST_BODY_BYTES:
+                return JSONResponse(
+                    _jsonrpc_error(None, -32600, "Request body exceeds 16 MB limit."),
+                    status_code=413,
+                    headers=MCP_CORS_HEADERS,
+                )
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
+
+        def _reject_non_std_constant(c: str) -> Any:
+            raise ValueError(f"Non-standard JSON constant not allowed: {c}")
+
+        payload = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_non_std_constant)
     except Exception:
         return JSONResponse(
             _jsonrpc_error(None, -32700, "Parse error: invalid JSON."),
@@ -2221,18 +2729,24 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
             headers=MCP_CORS_HEADERS,
         )
 
-    base_url = app_mod._get_base_url(request)
-    mcp_base_url = oauth_base_url(app_mod, request)
-    negotiated_ver = request.headers.get("mcp-protocol-version") or None
+    base_url = get_base_url(req)
+    mcp_base_url = oauth_base_url(req)
+    negotiated_ver = req.headers.get("mcp-protocol-version") or None
     cache_hit = int(auth_timings.get("cache_hit", 0))
 
     if isinstance(payload, list):
         if not payload:
             return JSONResponse(_jsonrpc_error(None, -32600, "Empty batch."), status_code=400, headers=MCP_CORS_HEADERS)
+        if len(payload) > MAX_MCP_BATCH_SIZE:
+            return JSONResponse(
+                _jsonrpc_error(None, -32600, f"JSON-RPC batch exceeds maximum of {MAX_MCP_BATCH_SIZE} requests."),
+                status_code=400,
+                headers=MCP_CORS_HEADERS,
+            )
         t_exec = time.perf_counter()
         responses: list[dict[str, Any]] = []
         for item in payload:
-            resp, ver = await _handle_single_rpc(app_mod, user, base_url, mcp_base_url, item)
+            resp, ver = await _handle_single_rpc(user, base_url, mcp_base_url, item)
             if ver:
                 negotiated_ver = ver
             if resp is not None:
@@ -2257,7 +2771,7 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
     if rpc_method == "tools/call":
         print(f"[MCP_START] tool={tool_name}", flush=True)
     t_exec = time.perf_counter()
-    resp, ver = await _handle_single_rpc(app_mod, user, base_url, mcp_base_url, payload)
+    resp, ver = await _handle_single_rpc(user, base_url, mcp_base_url, payload)
     exec_ms = (time.perf_counter() - t_exec) * 1000.0
     total_ms = (time.perf_counter() - t_req) * 1000.0
     if rpc_method and not rpc_method.startswith("notifications/"):
@@ -2277,7 +2791,8 @@ async def handle_mcp_request(app_mod: Any, request: Any) -> Response:
     return JSONResponse(resp, headers=resp_headers)
 
 
-async def handle_mcp_ticket_upload(app_mod: Any, request: Any) -> Response:
+async def handle_mcp_ticket_upload(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
     upload_cors = {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "PUT, POST, OPTIONS",
@@ -2285,79 +2800,103 @@ async def handle_mcp_ticket_upload(app_mod: Any, request: Any) -> Response:
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",
         "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
     }
-    if request.method.upper() == "OPTIONS":
+    if req.method.upper() == "OPTIONS":
         return Response(status_code=204, headers=upload_cors)
+    if not runtime.auth_service.is_ready():
+        return JSONResponse({"error": "Auth service not configured."}, status_code=503, headers=upload_cors)
+    client_ip = get_client_ip(req)
+    if not check_rate_limit(client_ip, "mcp_ticket_upload", 30, 60.0):
+        return JSONResponse({"error": "Rate limit exceeded."}, status_code=429, headers=upload_cors)
 
-    ticket = request.path_params.get("ticket", "")
-    ctx = _verify_upload_ticket(app_mod, ticket)
+    ticket = req.path_params.get("ticket", "")
+    ctx = _verify_upload_ticket(ticket)
     if not ctx:
         return JSONResponse({"error": "Invalid or expired upload URL."}, status_code=401, headers=upload_cors)
 
     now = time.time()
     jti = str(ctx["jti"])
-    with _USED_UPLOAD_LOCK:
-        stale = [k for k, exp in _USED_UPLOAD_JTIS.items() if exp <= now]
-        for k in stale:
-            _USED_UPLOAD_JTIS.pop(k, None)
-        if jti in _USED_UPLOAD_JTIS:
-            return JSONResponse({"error": "This upload URL has already been used."}, status_code=409, headers=upload_cors)
-
-    ctype = request.headers.get("content-type", "").lower()
-    is_multipart = request.method.upper() == "POST" and "multipart/form-data" in ctype
-    cl_raw = request.headers.get("content-length", "").strip()
+    ctype = req.headers.get("content-type", "").lower()
+    is_multipart = req.method.upper() == "POST" and "multipart/form-data" in ctype
+    cl_raw = req.headers.get("content-length", "").strip()
     cl_limit = MAX_MCP_UPLOAD_TICKET_BYTES + (2 * 1024 * 1024 if is_multipart else 0)
     if cl_raw.isdigit() and int(cl_raw) > cl_limit:
         return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
 
-    data = b""
-    mime_hint = ""
-    if is_multipart:
-        form = await request.form()
-        uf = form.get("file")
-        if uf is None or not hasattr(uf, "read"):
-            file_items = [v for _, v in form.multi_items() if hasattr(v, "read")]
-            if len(file_items) == 1:
-                uf = file_items[0]
-        if uf is None or not hasattr(uf, "read"):
-            return JSONResponse({"error": "Multipart upload requires a 'file' field."}, status_code=400, headers=upload_cors)
-        try:
-            data = await uf.read(MAX_MCP_UPLOAD_TICKET_BYTES + 1)
-            mime_hint = str(getattr(uf, "content_type", "") or "").strip()
-        finally:
-            try:
-                await uf.close()
-            except Exception:
-                pass
-    else:
-        chunks: list[bytes] = []
-        total = 0
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            total += len(chunk)
-            if total > MAX_MCP_UPLOAD_TICKET_BYTES:
-                return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
-            chunks.append(chunk)
-        data = b"".join(chunks)
-        mime_hint = ctype.split(";", 1)[0].strip()
-
-    if not data:
-        return JSONResponse({"error": "Upload body is empty."}, status_code=400, headers=upload_cors)
-    if len(data) > MAX_MCP_UPLOAD_TICKET_BYTES:
-        return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
-
     with _USED_UPLOAD_LOCK:
-        if jti in _USED_UPLOAD_JTIS:
+        stale = [k for k, exp in _USED_UPLOAD_JTIS.items() if exp <= now]
+        for k in stale:
+            _USED_UPLOAD_JTIS.pop(k, None)
+        if jti in _USED_UPLOAD_JTIS or jti in _INFLIGHT_UPLOAD_JTIS:
             return JSONResponse({"error": "This upload URL has already been used."}, status_code=409, headers=upload_cors)
-        _USED_UPLOAD_JTIS[jti] = float(ctx.get("exp", now + 900))
+        _INFLIGHT_UPLOAD_JTIS.add(jti)
 
-    fname = sanitize_filename(str(ctx["name"]))
-    mime = mime_hint if mime_hint and mime_hint != "application/octet-stream" else (mimetypes.guess_type(fname)[0] or "application/octet-stream")
+    committed = False
     try:
+        already_used = await run_in_threadpool(
+            lambda: runtime.db.fetchone("SELECT jti FROM mcp_upload_jtis WHERE jti = ? LIMIT 1", (jti,))
+        )
+        if already_used:
+            return JSONResponse({"error": "This upload URL has already been used."}, status_code=409, headers=upload_cors)
+
+        data = b""
+        mime_hint = ""
+        if is_multipart:
+            form = await req.form()
+            uf = form.get("file")
+            if uf is None or not hasattr(uf, "read"):
+                file_items = [v for _, v in form.multi_items() if hasattr(v, "read")]
+                if len(file_items) == 1:
+                    uf = file_items[0]
+            if uf is None or not hasattr(uf, "read"):
+                return JSONResponse({"error": "Multipart upload requires a 'file' field."}, status_code=400, headers=upload_cors)
+            try:
+                data = await uf.read(MAX_MCP_UPLOAD_TICKET_BYTES + 1)
+                mime_hint = str(getattr(uf, "content_type", "") or "").strip()
+            finally:
+                try:
+                    await uf.close()
+                except Exception:
+                    pass
+        else:
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in req.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_MCP_UPLOAD_TICKET_BYTES:
+                    return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
+                chunks.append(chunk)
+            data = b"".join(chunks)
+            mime_hint = ctype.split(";", 1)[0].strip()
+
+        if not data:
+            return JSONResponse({"error": "Upload body is empty."}, status_code=400, headers=upload_cors)
+        if len(data) > MAX_MCP_UPLOAD_TICKET_BYTES:
+            return JSONResponse({"error": "File exceeds 25 MB upload limit."}, status_code=413, headers=upload_cors)
+
+        fname = sanitize_filename(str(ctx["name"]))
+        _validate_mcp_upload_bytes(fname, data)
+        exp_ts = float(ctx.get("exp", now + 900))
+        rc_jti = await run_in_threadpool(
+            lambda: runtime.db.execute(
+                "INSERT INTO mcp_upload_jtis (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO NOTHING",
+                (jti, exp_ts),
+            )
+        )
+        if rc_jti != 1:
+            return JSONResponse({"error": "This upload URL has already been used."}, status_code=409, headers=upload_cors)
+        with _USED_UPLOAD_LOCK:
+            _USED_UPLOAD_JTIS[jti] = exp_ts
+        committed = True
+
+        mime = mime_hint if mime_hint and mime_hint != "application/octet-stream" else (mimetypes.guess_type(fname)[0] or "application/octet-stream")
         t_up = time.perf_counter()
         ingested = await run_in_threadpool(
-            lambda: app_mod.VAULT_SERVICE.ingest_file(
+            lambda: runtime.vault_service.ingest_file(
                 str(ctx["uid"]),
                 fname,
                 data,
@@ -2378,9 +2917,15 @@ async def handle_mcp_ticket_upload(app_mod: Any, request: Any) -> Response:
         )
     except Exception as exc:
         return JSONResponse({"error": f"Upload failed: {exc}"}, status_code=400, headers=upload_cors)
+    finally:
+        with _USED_UPLOAD_LOCK:
+            _INFLIGHT_UPLOAD_JTIS.discard(jti)
+            if committed:
+                _USED_UPLOAD_JTIS[jti] = float(ctx.get("exp", now + 900))
 
 
-async def handle_mcp_export_download(app_mod: Any, request: Any) -> Response:
+async def handle_mcp_export_download(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
     dl_cors = {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
@@ -2388,18 +2933,25 @@ async def handle_mcp_export_download(app_mod: Any, request: Any) -> Response:
         "Cache-Control": "private, no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",
         "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
     }
-    method = request.method.upper()
+    method = req.method.upper()
     if method == "OPTIONS":
         return Response(status_code=204, headers=dl_cors)
+    if not runtime.auth_service.is_ready():
+        return JSONResponse({"error": "Auth service not configured."}, status_code=503, headers=dl_cors)
+    client_ip = get_client_ip(req)
+    if not check_rate_limit(client_ip, "mcp_export_dl", 120, 60.0):
+        return JSONResponse({"error": "Download rate limit exceeded."}, status_code=429, headers=dl_cors)
 
-    token = request.path_params.get("token", "")
-    ctx = _verify_export_token(app_mod, token)
+    token = req.path_params.get("token", "")
+    ctx = _verify_export_token(token)
     if not ctx:
         return JSONResponse({"error": "Invalid or expired download link."}, status_code=404, headers=dl_cors)
 
     eid = str(ctx["id"])
-    exp_path = _export_dir(app_mod) / f"{eid}.bin"
+    exp_path = _export_dir() / f"{eid}.bin"
     if not exp_path.is_file():
         return JSONResponse({"error": "Download link expired or file no longer available."}, status_code=404, headers=dl_cors)
 
@@ -2407,7 +2959,11 @@ async def handle_mcp_export_download(app_mod: Any, request: Any) -> Response:
     ascii_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", raw_name).strip() or "download.bin"
     utf8_name = urllib.parse.quote(raw_name, safe="")
     mime = str(ctx.get("mime") or mimetypes.guess_type(raw_name)[0] or "application/octet-stream")
-    size = exp_path.stat().st_size
+    try:
+        size = exp_path.stat().st_size
+        f_handle = open(exp_path, "rb")
+    except FileNotFoundError:
+        return JSONResponse({"error": "Download link expired or file no longer available."}, status_code=404, headers=dl_cors)
     headers = {
         **dl_cors,
         "Content-Type": mime,
@@ -2416,7 +2972,16 @@ async def handle_mcp_export_download(app_mod: Any, request: Any) -> Response:
         "Accept-Ranges": "none",
     }
     if method == "HEAD":
+        f_handle.close()
         return Response(status_code=200, headers=headers)
-    data = await run_in_threadpool(exp_path.read_bytes)
-    print(f"[MCP_DOWNLOAD] status=200 bytes={len(data)}", flush=True)
-    return Response(content=data, status_code=200, headers=headers)
+
+    def _iter_export():
+        with f_handle as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+
+    print(f"[MCP_DOWNLOAD] status=200 bytes={size}", flush=True)
+    return StreamingResponse(_iter_export(), status_code=200, headers=headers)

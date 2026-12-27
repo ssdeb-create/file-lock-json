@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import os
@@ -381,10 +382,18 @@ def _truncate_words(text: str, max_len: int) -> str:
 def _extract_docx_text(data: bytes, max_chars: int = 6000) -> str:
     parts: list[str] = []
     total = 0
+    max_xml_bytes = 8 * 1024 * 1024
     try:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            xml_bytes = zf.read("word/document.xml")
-        root = etree.fromstring(xml_bytes)
+            info = zf.getinfo("word/document.xml")
+            if info.file_size > max_xml_bytes:
+                return ""
+            with zf.open(info, "r") as fh:
+                xml_bytes = fh.read(max_xml_bytes + 1)
+            if len(xml_bytes) > max_xml_bytes:
+                return ""
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+        root = etree.fromstring(xml_bytes, parser=parser)
         for elem in root.iter():
             if elem.tag.endswith("}p"):
                 txt = "".join(t.text or "" for t in elem.iter() if t.tag.endswith("}t")).strip()
@@ -760,14 +769,19 @@ def _call_optional_gemini(system: str, prompt: str, image_data_url: str | None) 
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }).encode("utf-8")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        method="POST",
+    )
     try:
         with urllib.request.urlopen(req, timeout=12) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         text = payload["candidates"][0]["content"]["parts"][0]["text"]
         return _extract_json_object(text)
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, ValueError, json.JSONDecodeError):
         return None
 
 
@@ -803,7 +817,7 @@ def _call_optional_openai_compat(system: str, prompt: str, image_data_url: str |
             payload = json.loads(resp.read().decode("utf-8"))
         text = payload["choices"][0]["message"]["content"]
         return _extract_json_object(text)
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, ValueError, json.JSONDecodeError):
         return None
 
 

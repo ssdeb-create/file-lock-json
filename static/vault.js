@@ -140,9 +140,94 @@
   let activePreviewFile = null;
   let activePreviewObjectUrl = null;
   let activeQrObjectUrl = null;
+  let previewLoadSeq = 0;
+  let previewAbortController = null;
   let pendingRetainedSave = null; // { fileId, filename }
   let localDirHandle = null;
   let localEntries = [];
+
+  function openConfirmModal(message, { title = "Confirm action", okText = "Confirm" } = {}) {
+    const dlg = document.getElementById("lfcConfirmDialog");
+    if (!dlg || typeof dlg.showModal !== "function" || dlg.open) {
+      return Promise.resolve(false);
+    }
+    const titleEl = document.getElementById("lfcConfirmTitle");
+    const msgEl = document.getElementById("lfcConfirmMessage");
+    const okBtn = document.getElementById("lfcConfirmOkBtn");
+    const cancelBtn = document.getElementById("lfcConfirmCancelBtn");
+    const closeBtn = document.getElementById("lfcConfirmCloseBtn");
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    if (okBtn) okBtn.textContent = okText;
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        okBtn?.removeEventListener("click", onOk);
+        cancelBtn?.removeEventListener("click", onCancel);
+        closeBtn?.removeEventListener("click", onCancel);
+        dlg.removeEventListener("cancel", onCancel);
+        dlg.removeEventListener("close", onClose);
+        try { if (dlg.open) dlg.close(); } catch {}
+        resolve(val);
+      };
+      const onOk = () => finish(true);
+      const onCancel = () => finish(false);
+      const onClose = () => finish(false);
+      okBtn?.addEventListener("click", onOk);
+      cancelBtn?.addEventListener("click", onCancel);
+      closeBtn?.addEventListener("click", onCancel);
+      dlg.addEventListener("cancel", onCancel);
+      dlg.addEventListener("close", onClose);
+      dlg.showModal();
+    });
+  }
+
+  function openPromptModal(label, defaultValue = "", { title = "Rename", okText = "Save" } = {}) {
+    const dlg = document.getElementById("lfcPromptDialog");
+    if (!dlg || typeof dlg.showModal !== "function" || dlg.open) {
+      return Promise.resolve(null);
+    }
+    const titleEl = document.getElementById("lfcPromptTitle");
+    const lblEl = document.getElementById("lfcPromptLabel");
+    const inputEl = document.getElementById("lfcPromptInput");
+    const formEl = document.getElementById("lfcPromptForm");
+    const okBtn = document.getElementById("lfcPromptOkBtn");
+    const cancelBtn = document.getElementById("lfcPromptCancelBtn");
+    const closeBtn = document.getElementById("lfcPromptCloseBtn");
+    if (titleEl) titleEl.textContent = title;
+    if (lblEl) lblEl.textContent = label;
+    if (okBtn) okBtn.textContent = okText;
+    if (inputEl) inputEl.value = defaultValue || "";
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        formEl?.removeEventListener("submit", onSubmit);
+        cancelBtn?.removeEventListener("click", onCancel);
+        closeBtn?.removeEventListener("click", onCancel);
+        dlg.removeEventListener("cancel", onCancel);
+        dlg.removeEventListener("close", onClose);
+        try { if (dlg.open) dlg.close(); } catch {}
+        resolve(val);
+      };
+      const onSubmit = (ev) => {
+        ev.preventDefault();
+        finish(inputEl ? inputEl.value : "");
+      };
+      const onCancel = () => finish(null);
+      const onClose = () => finish(null);
+      formEl?.addEventListener("submit", onSubmit);
+      cancelBtn?.addEventListener("click", onCancel);
+      closeBtn?.addEventListener("click", onCancel);
+      dlg.addEventListener("cancel", onCancel);
+      dlg.addEventListener("close", onClose);
+      dlg.showModal();
+      setTimeout(() => { inputEl?.focus(); inputEl?.select(); }, 0);
+    });
+  }
 
   const bridge = () => window.LFCAppBridge;
   const fmtBytes = (n) => (bridge()?.fmtBytes ? bridge().fmtBytes(n) : `${n || 0} B`);
@@ -375,16 +460,20 @@
       renBtn.textContent = "✎";
       renBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        const next = window.prompt("Rename folder:", folder.name);
-        if (!next || !next.trim() || next.trim() === folder.name) return;
-        const { res, data } = await api(`/api/vault/folders/${encodeURIComponent(folder.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ name: next.trim() }),
-        });
-        if (!res.ok) setError(data.error || "Rename failed.");
-        else {
-          setNotice(`Renamed folder to "${data.folder.name}".`);
-          refresh();
+        try {
+          const next = await openPromptModal("Folder name:", folder.name, { title: "Rename folder", okText: "Rename" });
+          if (!next || !next.trim() || next.trim() === folder.name) return;
+          const { res, data } = await api(`/api/vault/folders/${encodeURIComponent(folder.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ name: next.trim() }),
+          });
+          if (!res.ok) setError(data.error || "Rename failed.");
+          else {
+            setNotice(`Renamed folder to "${data.folder.name}".`);
+            await refresh();
+          }
+        } catch (err) {
+          setError(err?.message || "Rename failed.");
         }
       });
 
@@ -395,15 +484,23 @@
       delBtn.textContent = "×";
       delBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        if (!window.confirm(`Delete folder "${folder.name}"? Its files will remain safely in All files.`)) return;
-        const { res, data } = await api(`/api/vault/folders/${encodeURIComponent(folder.id)}`, { method: "DELETE" });
-        if (!res.ok) setError(data.error || "Could not delete folder.");
-        else {
-          if (activeView.kind === "folder" && activeView.folderId === folder.id) {
-            activeView = { kind: "all", folderId: null };
+        try {
+          const confirmed = await openConfirmModal(
+            `Delete folder "${folder.name}"? Its files will remain safely in All files.`,
+            { title: "Delete folder", okText: "Delete folder" }
+          );
+          if (!confirmed) return;
+          const { res, data } = await api(`/api/vault/folders/${encodeURIComponent(folder.id)}`, { method: "DELETE" });
+          if (!res.ok) setError(data.error || "Could not delete folder.");
+          else {
+            if (activeView.kind === "folder" && activeView.folderId === folder.id) {
+              activeView = { kind: "all", folderId: null };
+            }
+            setNotice(`Deleted folder "${folder.name}". Files kept in All files.`);
+            await refresh();
           }
-          setNotice(`Deleted folder "${folder.name}". Files kept in All files.`);
-          refresh();
+        } catch (err) {
+          setError(err?.message || "Could not delete folder.");
         }
       });
 
@@ -553,11 +650,21 @@
         delBtn.className = "del-small-btn";
         delBtn.textContent = "Delete";
         delBtn.addEventListener("click", async () => {
-          if (!window.confirm(`Permanently delete "${f.name}"?`)) return;
-          const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, { method: "DELETE" });
-          if (res.ok) {
-            setNotice(`Permanently deleted "${f.name}".`);
-            refresh();
+          try {
+            const confirmed = await openConfirmModal(
+              `Permanently delete "${f.name}"? This cannot be undone.`,
+              { title: "Delete file", okText: "Delete forever" }
+            );
+            if (!confirmed) return;
+            const { res, data } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, { method: "DELETE" });
+            if (res.ok) {
+              setNotice(`Permanently deleted "${f.name}".`);
+              await refresh();
+            } else {
+              setError(data?.error || "Could not delete file.");
+            }
+          } catch (err) {
+            setError(err?.message || "Could not delete file.");
           }
         });
         foot.appendChild(resBtn);
@@ -667,6 +774,7 @@
     setNotice(`Preparing ${label}…`);
 
     // Bypass Vercel proxy hop for direct Browser -> Render upload when configured
+    const reqUid = bridge()?.getUser?.()?.id || null;
     let targetUrl = "/api/vault/files";
     const headers = { "X-Requested-With": "LocalFileStudio" };
     if (bridge()?.hasDirectBackend?.() && bridge()?.getUploadToken) {
@@ -686,10 +794,19 @@
           setNotice(`${autoSort ? "Sorting & saving" : "Saving"} ${label}…`);
         }
       });
+      if (resp.status === 401 && targetUrl !== "/api/vault/files") {
+        bridge()?.clearUploadToken?.();
+        resp = await postFormWithProgress("/api/vault/files", fd, { "X-Requested-With": "LocalFileStudio" }, (pct) => {
+          if (pct < 100) setNotice(`Uploading ${label}… ${pct}%`);
+          else setNotice(`${autoSort ? "Sorting & saving" : "Saving"} ${label}…`);
+        });
+      }
     } catch (err) {
       setError(err?.message || "Upload failed.");
       return;
     }
+
+    if ((bridge()?.getUser?.()?.id || null) !== reqUid) return;
 
     if (!resp.ok) {
       setError(resp.data?.error || `Upload failed (${resp.status}).`);
@@ -755,6 +872,11 @@
   }
 
   function revokePreviewUrls() {
+    previewLoadSeq += 1;
+    if (previewAbortController) {
+      try { previewAbortController.abort(); } catch {}
+      previewAbortController = null;
+    }
     if (activePreviewObjectUrl) {
       URL.revokeObjectURL(activePreviewObjectUrl);
       activePreviewObjectUrl = null;
@@ -768,6 +890,9 @@
   async function openPreview(file) {
     activePreviewFile = file;
     revokePreviewUrls();
+    const mySeq = previewLoadSeq;
+    const abortCtrl = new AbortController();
+    previewAbortController = abortCtrl;
     hideMsg(vpNoticeBox);
     hideMsg(vpErrorBox);
     if (vpQrPreview) {
@@ -796,12 +921,12 @@
       } else if (isPdf) {
         vpLockTitle.textContent = "Set password (AES-256 PDF)";
         vpLockHint.textContent = "Saves a locked PDF copy that opens in any PDF reader.";
-        vpPdfPwInput.placeholder = "Password (4+ chars)";
+        vpPdfPwInput.placeholder = "Password (8+ chars)";
         vpProtectPdfBtn.textContent = "Lock & Save";
       } else {
         vpLockTitle.textContent = "Set password (AES-256-GCM)";
         vpLockHint.textContent = "Saves a .locked copy. Unlock anytime via Unlock file.";
-        vpPdfPwInput.placeholder = "Password (4+ chars)";
+        vpPdfPwInput.placeholder = "Password (8+ chars)";
         vpProtectPdfBtn.textContent = "Lock & Save";
       }
     }
@@ -831,9 +956,11 @@
         method: "GET",
         headers: { "X-Requested-With": "LocalFileStudio" },
         cache: "no-store",
+        signal: abortCtrl.signal,
       });
       if (!res.ok) throw new Error("Could not load preview.");
       const blob = await res.blob();
+      if (mySeq !== previewLoadSeq || abortCtrl.signal.aborted) return;
       const mime = (file.mime_type || blob.type || "").toLowerCase();
       vpCanvas.replaceChildren();
 
@@ -903,6 +1030,7 @@
         vpCanvas.appendChild(video);
       } else if (mime.startsWith("text/") || TEXT_EXT_RE.test(file.name)) {
         const txt = await blob.text();
+        if (mySeq !== previewLoadSeq || abortCtrl.signal.aborted) return;
         const pre = document.createElement("pre");
         pre.className = "vp-media-text";
         pre.textContent = txt.slice(0, 40000);
@@ -914,11 +1042,14 @@
         vpCanvas.appendChild(ph);
       }
     } catch (err) {
+      if (mySeq !== previewLoadSeq || err?.name === "AbortError") return;
       vpCanvas.replaceChildren();
       const ph = document.createElement("div");
       ph.className = "vp-placeholder";
       ph.textContent = err?.message || "Preview failed.";
       vpCanvas.appendChild(ph);
+    } finally {
+      if (previewAbortController === abortCtrl) previewAbortController = null;
     }
   }
 
@@ -1006,12 +1137,16 @@
         undoBtn.className = "ghost-dark-btn";
         undoBtn.textContent = "Undo";
         undoBtn.addEventListener("click", async () => {
-          const { res, data } = await api(`/api/vault/sort-events/${encodeURIComponent(ev.id)}/undo`, { method: "POST" });
-          if (res.ok) {
-            await refresh();
-            renderActivityDialog();
-          } else {
-            alert(data.error || "Undo failed.");
+          try {
+            const { res, data } = await api(`/api/vault/sort-events/${encodeURIComponent(ev.id)}/undo`, { method: "POST" });
+            if (res.ok) {
+              await refresh();
+              renderActivityDialog();
+            } else {
+              setError(data.error || "Undo failed.");
+            }
+          } catch (err) {
+            setError(err?.message || "Undo failed.");
           }
         });
         right.appendChild(undoBtn);
@@ -1123,11 +1258,21 @@
 
   if (vaultEmptyTrashBtn) {
     vaultEmptyTrashBtn.addEventListener("click", async () => {
-      if (!window.confirm("Permanently delete everything in Trash?")) return;
-      const { res, data } = await api("/api/vault/trash/empty", { method: "POST" });
-      if (res.ok) {
-        setNotice(`Removed ${data.removed || 0} file(s) from Trash.`);
-        refresh();
+      try {
+        const confirmed = await openConfirmModal(
+          "Permanently delete everything in Trash? This cannot be undone.",
+          { title: "Empty Trash", okText: "Empty Trash" }
+        );
+        if (!confirmed) return;
+        const { res, data } = await api("/api/vault/trash/empty", { method: "POST" });
+        if (res.ok) {
+          setNotice(`Removed ${data.removed || 0} file(s) from Trash.`);
+          await refresh();
+        } else {
+          setError(data?.error || "Could not empty Trash.");
+        }
+      } catch (err) {
+        setError(err?.message || "Could not empty Trash.");
       }
     });
   }
@@ -1136,15 +1281,19 @@
     if (!ids.length) return;
     if (btnEl) btnEl.disabled = true;
     clearAlerts();
+    const reqUid = bridge()?.getUser?.()?.id || null;
     const t0 = performance.now();
     setNotice(`${labelPrefix} ${ids.length} file${ids.length === 1 ? "" : "s"}…`);
     let ok = 0;
     let lastFolder = "";
     let failed = 0;
-    await Promise.all(
-      ids.map(async (id) => {
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
+      while (cursor < ids.length) {
+        const id = ids[cursor++];
         try {
           const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(id)}/resort`);
+          if ((bridge()?.getUser?.()?.id || null) !== reqUid) return;
           if (res.ok) {
             ok++;
             lastFolder = data.folder_name || lastFolder;
@@ -1155,9 +1304,11 @@
         } catch {
           failed++;
         }
-      })
-    );
+      }
+    });
+    await Promise.all(workers);
     if (btnEl) btnEl.disabled = false;
+    if ((bridge()?.getUser?.()?.id || null) !== reqUid) return;
     syncVaultUI();
     const sec = ((performance.now() - t0) / 1000).toFixed(1);
     let msg = `Re-sorted ${ok} file${ok === 1 ? "" : "s"} in ${sec}s`;
@@ -1256,12 +1407,6 @@
       if (!targetIds.length) return;
       await resortFileIds(targetIds, vaultBulkResortBtn, "Re-sorting");
     });
-  }
-
-  function extOf(name) {
-    const raw = String(name || "");
-    const dot = raw.lastIndexOf(".");
-    return dot > 0 ? raw.slice(dot + 1).toLowerCase() : "";
   }
 
   function digiLockerStatus(file) {
@@ -1617,11 +1762,14 @@
   if (vpSummarizeBtn) {
     vpSummarizeBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
       vpSummarizeBtn.disabled = true;
       vpSummarizeBtn.textContent = "Summarizing…";
       const t0 = performance.now();
       try {
-        const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/summarize`);
+        const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(snap.id)}/summarize`);
+        if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
         if (!res.ok) showMsg(vpErrorBox, data.error || "Summary failed.");
         else {
           activePreviewFile = data.file;
@@ -1630,6 +1778,10 @@
           renderPreviewSummary(activePreviewFile);
           const sec = ((performance.now() - t0) / 1000).toFixed(1);
           showMsg(vpNoticeBox, `Summary updated in ${sec}s (${data.engine || "local-smart"}).`);
+        }
+      } catch (err) {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, err?.message || "Summary failed.");
         }
       } finally {
         vpSummarizeBtn.disabled = false;
@@ -1640,45 +1792,66 @@
   if (vpRenameBtn) {
     vpRenameBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
       const name = vpRenameInput.value.trim();
       if (!name) return;
-      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ name }),
-      });
-      if (!res.ok) showMsg(vpErrorBox, data.error || "Rename failed.");
-      else {
-        activePreviewFile = data.file;
-        vpTitle.textContent = activePreviewFile.name;
-        showMsg(vpNoticeBox, "Renamed.");
-        refresh();
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(snap.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ name }),
+        });
+        if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
+        if (!res.ok) showMsg(vpErrorBox, data.error || "Rename failed.");
+        else {
+          activePreviewFile = data.file;
+          vpTitle.textContent = activePreviewFile.name;
+          showMsg(vpNoticeBox, "Renamed.");
+          refresh();
+        }
+      } catch (err) {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, err?.message || "Rename failed.");
+        }
       }
     });
   }
   if (vpMoveSelect) {
     vpMoveSelect.addEventListener("change", async () => {
       if (!activePreviewFile) return;
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
       const val = vpMoveSelect.value === "__UNFILED__" ? null : vpMoveSelect.value;
-      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ folder_id: val }),
-      });
-      if (!res.ok) showMsg(vpErrorBox, data.error || "Move failed.");
-      else {
-        activePreviewFile = data.file;
-        showMsg(vpNoticeBox, `Moved to "${folderNameById(activePreviewFile.folder_id)}".`);
-        refresh();
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(snap.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ folder_id: val }),
+        });
+        if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
+        if (!res.ok) showMsg(vpErrorBox, data.error || "Move failed.");
+        else {
+          activePreviewFile = data.file;
+          showMsg(vpNoticeBox, `Moved to "${folderNameById(activePreviewFile.folder_id)}".`);
+          refresh();
+        }
+      } catch (err) {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, err?.message || "Move failed.");
+        }
       }
     });
   }
   if (vpResortBtn) {
     vpResortBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
       vpResortBtn.disabled = true;
       vpResortBtn.textContent = "Sorting…";
       const t0 = performance.now();
       try {
-        const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/resort`);
+        const { res, data } = await directVaultPost(`/api/vault/files/${encodeURIComponent(snap.id)}/resort`);
+        if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
         if (!res.ok) showMsg(vpErrorBox, data.error || "Re-sort failed.");
         else {
           activePreviewFile = data.file;
@@ -1689,6 +1862,10 @@
           vpMoveSelect.value = activePreviewFile.folder_id || "__UNFILED__";
           const sec = ((performance.now() - t0) / 1000).toFixed(1);
           showMsg(vpNoticeBox, `Moved to "${data.folder_name}" in ${sec}s. ${data.reason || ""}`);
+        }
+      } catch (err) {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, err?.message || "Re-sort failed.");
         }
       } finally {
         vpResortBtn.disabled = false;
@@ -1708,19 +1885,22 @@
   if (vpProtectPdfBtn) {
     vpProtectPdfBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
-      const isLocked = Boolean(activePreviewFile.is_locked || /\.locked$/i.test(activePreviewFile.name));
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
+      const isLocked = Boolean(snap.is_locked || /\.locked$/i.test(snap.name));
       const pw = vpPdfPwInput.value;
-      if (isLocked ? !pw : pw.length < 4) {
-        showMsg(vpErrorBox, isLocked ? "Enter the password to unlock this file." : "Enter a password of at least 4 characters.");
+      if (isLocked ? !pw : pw.length < 8) {
+        showMsg(vpErrorBox, isLocked ? "Enter the password to unlock this file." : "Enter a password of at least 8 characters.");
         return;
       }
       vpProtectPdfBtn.disabled = true;
       try {
         const endpoint = isLocked ? "unlock" : "lock";
-        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/${endpoint}`, {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(snap.id)}/${endpoint}`, {
           method: "POST",
           body: JSON.stringify({ password: pw, save_to_vault: true }),
         });
+        if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
         if (!res.ok) showMsg(vpErrorBox, data.error || (isLocked ? "Could not unlock file." : "Could not lock file."));
         else {
           vpPdfPwInput.value = "";
@@ -1731,6 +1911,10 @@
               : `Saved password-locked copy "${data.filename}" to your Vault.`
           );
           refresh();
+        }
+      } catch (err) {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, err?.message || (isLocked ? "Could not unlock file." : "Could not lock file."));
         }
       } finally {
         vpProtectPdfBtn.disabled = false;
@@ -1745,43 +1929,52 @@
   if (vpQrBtn) {
     vpQrBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
       hideMsg(vpErrorBox);
       const qMode = vpQrModeSelect.value;
-      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}/qr`, {
-        method: "POST",
-        body: JSON.stringify({ mode: qMode, password: vpQrPwInput.value }),
-      });
-      if (!res.ok) {
-        showMsg(vpErrorBox, data.error || "QR generation failed.");
-        return;
-      }
-      if (activeQrObjectUrl) URL.revokeObjectURL(activeQrObjectUrl);
-      const svgBlob = new Blob([data.svg], { type: "image/svg+xml" });
-      activeQrObjectUrl = URL.createObjectURL(svgBlob);
-      vpQrPreview.replaceChildren();
-      const img = document.createElement("img");
-      img.src = activeQrObjectUrl;
-      img.alt = "QR code";
-      img.className = "vp-qr-img";
-      const dl = document.createElement("a");
-      const qrFilename = `${activePreviewFile.name}_qr.svg`;
-      dl.href = activeQrObjectUrl;
-      dl.download = qrFilename;
-      dl.className = "ghost-dark-btn";
-      dl.textContent = "Download QR (.svg)";
-      if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
-        dl.addEventListener("click", async (ev) => {
-          ev.preventDefault();
-          try {
-            await bridge().sendBlobToAndroid("save", svgBlob, qrFilename, "");
-          } catch (e) {
-            showMsg(vpErrorBox, e?.message || "Could not save QR code.");
-          }
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(snap.id)}/qr`, {
+          method: "POST",
+          body: JSON.stringify({ mode: qMode, password: vpQrPwInput.value }),
         });
+        if (seq !== previewLoadSeq || !vpDialog.open || activePreviewFile?.id !== snap.id) return;
+        if (!res.ok) {
+          showMsg(vpErrorBox, data.error || "QR generation failed.");
+          return;
+        }
+        if (activeQrObjectUrl) URL.revokeObjectURL(activeQrObjectUrl);
+        const svgBlob = new Blob([data.svg], { type: "image/svg+xml" });
+        activeQrObjectUrl = URL.createObjectURL(svgBlob);
+        vpQrPreview.replaceChildren();
+        const img = document.createElement("img");
+        img.src = activeQrObjectUrl;
+        img.alt = "QR code";
+        img.className = "vp-qr-img";
+        const dl = document.createElement("a");
+        const qrFilename = `${snap.name}_qr.svg`;
+        dl.href = activeQrObjectUrl;
+        dl.download = qrFilename;
+        dl.className = "ghost-dark-btn";
+        dl.textContent = "Download QR (.svg)";
+        if (bridge()?.isAndroidApp?.() && bridge()?.sendBlobToAndroid) {
+          dl.addEventListener("click", async (ev) => {
+            ev.preventDefault();
+            try {
+              await bridge().sendBlobToAndroid("save", svgBlob, qrFilename, "");
+            } catch (e) {
+              showMsg(vpErrorBox, e?.message || "Could not save QR code.");
+            }
+          });
+        }
+        vpQrPreview.appendChild(img);
+        vpQrPreview.appendChild(dl);
+        vpQrPreview.classList.remove("hidden");
+      } catch (err) {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, err?.message || "QR generation failed.");
+        }
       }
-      vpQrPreview.appendChild(img);
-      vpQrPreview.appendChild(dl);
-      vpQrPreview.classList.remove("hidden");
     });
   }
   if (vpShareBtn) {
@@ -1791,6 +1984,7 @@
         fileId: activePreviewFile.id,
         filename: activePreviewFile.name,
         outputBytes: activePreviewFile.size,
+        isLocked: Boolean(activePreviewFile.is_locked || /\.locked$/i.test(activePreviewFile.name)),
         downloadUrl: `/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`,
         isHistoryUrl: true,
         isVaultFile: true,
@@ -1840,13 +2034,24 @@
   }
   if (vpDeleteForeverBtn) {
     vpDeleteForeverBtn.addEventListener("click", async () => {
-      if (!activePreviewFile || !window.confirm(`Permanently delete "${activePreviewFile.name}"?`)) return;
-      const { res } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, { method: "DELETE" });
-      if (res.ok) {
-        revokePreviewUrls();
-        vpDialog.close();
-        setNotice(`Permanently deleted "${activePreviewFile.name}".`);
-        refresh();
+      if (!activePreviewFile) return;
+      try {
+        const confirmed = await openConfirmModal(
+          `Permanently delete "${activePreviewFile.name}"? This cannot be undone.`,
+          { title: "Delete file", okText: "Delete forever" }
+        );
+        if (!confirmed) return;
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, { method: "DELETE" });
+        if (res.ok) {
+          revokePreviewUrls();
+          vpDialog.close();
+          setNotice(`Permanently deleted "${activePreviewFile.name}".`);
+          await refresh();
+        } else {
+          showMsg(vpErrorBox, data?.error || "Could not delete file.");
+        }
+      } catch (err) {
+        showMsg(vpErrorBox, err?.message || "Could not delete file.");
       }
     });
   }
@@ -1901,12 +2106,14 @@
   }
   if (vdRunBtn) {
     vdRunBtn.addEventListener("click", async () => {
-      if (!localDirHandle || !localEntries.length) return;
+      const dir = localDirHandle;
+      if (!dir || !localEntries.length) return;
       vdRunBtn.disabled = true;
       let moved = 0;
       const folderHints = [];
       for (const en of localEntries) {
         if (en.status === "done") continue;
+        let wroteDest = false;
         try {
           const f = await en.handle.getFile();
           let excerpt = "";
@@ -1928,24 +2135,53 @@
           if (!folderHints.some((h) => h.name.toLowerCase() === safeFolder.toLowerCase())) {
             folderHints.push({ name: safeFolder, description: data.folderDescription || "" });
           }
-          const subDir = await localDirHandle.getDirectoryHandle(safeFolder, { create: true });
-          const destHandle = await subDir.getFileHandle(en.name, { create: true });
+          const subDir = await dir.getDirectoryHandle(safeFolder, { create: true });
+          let targetName = en.name;
+          const dotIdx = en.name.lastIndexOf(".");
+          const baseStem = dotIdx > 0 ? en.name.slice(0, dotIdx) : en.name;
+          const baseExt = dotIdx > 0 ? en.name.slice(dotIdx) : "";
+          let foundFree = false;
+          for (let attempt = 2; attempt < 500; attempt++) {
+            try {
+              await subDir.getFileHandle(targetName, { create: false });
+              targetName = `${baseStem} (${attempt})${baseExt}`;
+            } catch (probeErr) {
+              if (probeErr?.name === "NotFoundError") {
+                foundFree = true;
+                break;
+              }
+              if (probeErr?.name === "TypeMismatchError") {
+                targetName = `${baseStem} (${attempt})${baseExt}`;
+                continue;
+              }
+              throw probeErr;
+            }
+          }
+          if (!foundFree) {
+            throw new Error(`Too many files named "${en.name}" inside "${safeFolder}".`);
+          }
+          const destHandle = await subDir.getFileHandle(targetName, { create: true });
           const writable = await destHandle.createWritable();
           await writable.write(f);
           await writable.close();
-          await localDirHandle.removeEntry(en.name);
+          wroteDest = true;
+          await dir.removeEntry(en.name);
           en.status = "done";
           en.folder = safeFolder;
-          en.reason = data.reason || "";
+          en.reason = targetName !== en.name ? `Saved as ${targetName} (${data.reason || "sorted"})` : (data.reason || "");
           moved++;
         } catch (err) {
-          en.status = "error";
-          en.reason = err?.message || "Failed";
+          en.status = wroteDest ? "done" : "error";
+          en.reason = wroteDest
+            ? `Copied to folder, but could not remove original (${err?.message || "file locked"}).`
+            : (err?.message || "Failed");
         }
-        renderDeviceEntries();
+        if (dir === localDirHandle) renderDeviceEntries();
       }
-      showMsg(vdNoticeBox, `Sorted ${moved} file(s) inside "${localDirHandle.name}".`);
-      vdRunBtn.disabled = false;
+      if (dir === localDirHandle) {
+        showMsg(vdNoticeBox, `Sorted ${moved} file(s) inside "${dir.name}".`);
+        vdRunBtn.disabled = false;
+      }
     });
   }
 

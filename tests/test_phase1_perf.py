@@ -327,6 +327,101 @@ class Phase1PerfTests(unittest.TestCase):
         self.assertEqual(by_source["/((?!static/).*)"]["Pragma"], "no-cache")
         self.assertIn("public, max-age=86400", by_source["/static/(.*)"]["Cache-Control"])
 
+    def test_pg_connection_health_probe_and_s3_tls(self) -> None:
+        from vault_storage import S3PathStyleClient
+
+        db = Database(self.tmp_dir, database_url="", sqlite_path=self.tmp_dir / "unused_probe.db")
+        db.backend = "postgres"
+        db._initialized = True
+        db._pg_pool_max = 2
+
+        created: list[_FakePgConn] = []
+
+        def make_conn():
+            c = _FakePgConn(len(created) + 1)
+            created.append(c)
+            return c
+
+        with mock.patch.object(db, "_connect_pg", side_effect=make_conn), mock.patch.object(
+            Database, "_is_pg_disconnect_error", side_effect=lambda e: isinstance(e, _FakeDisconnectError)
+        ):
+            with db.connection() as c1:
+                cur = c1.cursor()
+                cur.execute("SELECT 11")
+            self.assertEqual(len(created), 1)
+
+            # Corrupt idle connection so pre-yield SELECT 1 health probe discards it and opens a fresh one
+            created[0].fail_on_execute = _FakeDisconnectError("stale idle")
+            with db.connection() as c2:
+                self.assertEqual(c2.conn_id, 2)
+                self.assertTrue(created[0].closed)
+            db.close_pool()
+
+        # Verify S3PathStyleClient uses isolated threading.local connections per worker thread
+        s3 = S3PathStyleClient("https://example.invalid", "ak", "sk", "us-east-1", "bucket")
+        conns_by_tid: dict[int, int] = {}
+        c_lock = threading.Lock()
+        barrier = threading.Barrier(2)
+
+        def s3_worker():
+            c = s3._get_conn()
+            barrier.wait(timeout=2.0)
+            with c_lock:
+                conns_by_tid[threading.get_ident()] = id(c)
+
+        t1 = threading.Thread(target=s3_worker)
+        t2 = threading.Thread(target=s3_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        self.assertEqual(len(set(conns_by_tid.values())), 2)
+        for tid in (t1.ident, t2.ident):
+            self.assertIsNotNone(tid)
+
+    def test_zip_streaming_and_trashed_isolation(self) -> None:
+        from vault_service import VaultError, VaultService
+        from vault_storage import VaultStorageAdapter
+
+        self.db.init_schema()
+        vault = VaultService(
+            self.db,
+            self.auth._master_secret_bytes,
+            storage=VaultStorageAdapter(s3_endpoint="", s3_access_key="", s3_secret_key="", db_backend="sqlite"),
+        )
+        orig_vault = app_mod.VAULT_SERVICE
+        app_mod.VAULT_SERVICE = vault
+        try:
+            email = "zipstream@example.com"
+            pw = "ZipStream!2026Strong"
+            self._register_and_verify(email, pw)
+            r_login = self.client.post("/api/auth/login", headers=self._headers(), json={"email": email, "password": pw})
+            self.assertEqual(r_login.status_code, 200)
+            uid = r_login.json()["user"]["id"]
+
+            live_f = vault.ingest_file(uid, "live.txt", b"hello live", mime_type="text/plain", auto_sort=False)["file"]
+            trash_f = vault.ingest_file(uid, "trashed.txt", b"secret trashed", mime_type="text/plain", auto_sort=False)["file"]
+            vault.update_file(uid, trash_f["id"], trashed=True)
+
+            # build_zip / api_vault_zip must exclude trashed files even if referenced by ID
+            r_zip = self.client.post(
+                "/api/vault/zip",
+                headers=self._headers(),
+                json={"file_ids": [live_f["id"]], "zip_name": "stream_out"},
+            )
+            self.assertEqual(r_zip.status_code, 200, r_zip.text)
+            import io
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+                self.assertEqual(zf.namelist(), ["live.txt"])
+
+            with self.assertRaises(VaultError):
+                vault.create_share_link(uid, trash_f["id"], 24)
+            with self.assertRaises(VaultError):
+                vault.build_zip(uid, file_ids=[trash_f["id"]])
+        finally:
+            app_mod.VAULT_SERVICE = orig_vault
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

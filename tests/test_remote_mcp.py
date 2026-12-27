@@ -86,6 +86,7 @@ class TestRemoteMCP(unittest.TestCase):
         app_mod.EMAIL_SERVICE = self.mailer
         app_mod.AUTH_SERVICE = self.auth
         app_mod.VAULT_SERVICE = self.vault
+        app_mod._RATE_BUCKETS.clear()
 
         self.hdr = {"X-Requested-With": "LocalFileStudio"}
         self.client_a = TestClient(app_mod.app, base_url="http://127.0.0.1:8765")
@@ -310,6 +311,21 @@ class TestRemoteMCP(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "upload_vault_file", "arguments": {"name": "bad.pdf", "source_url": "http://example.com/a.pdf"}}},
         ).json()["result"]
         self.assertTrue(http_err["isError"])
+
+        port_err = self._rpc(
+            self.client_a,
+            ta["token"],
+            {"jsonrpc": "2.0", "id": 161, "method": "tools/call", "params": {"name": "upload_vault_file", "arguments": {"name": "bad.pdf", "source_url": "https://example.com:8443/a.pdf"}}},
+        ).json()["result"]
+        self.assertTrue(port_err["isError"])
+
+        # Disguised PDF magic bytes rejected by MCP upload validation
+        fake_pdf_err = self._rpc(
+            self.client_a,
+            ta["token"],
+            {"jsonrpc": "2.0", "id": 162, "method": "tools/call", "params": {"name": "upload_vault_file", "arguments": {"name": "evil.pdf", "content_base64": base64.b64encode(b"<html>not pdf</html>").decode("ascii")}}},
+        ).json()["result"]
+        self.assertTrue(fake_pdf_err["isError"])
 
         # New: create_vault_upload_url -> single-use PUT + multipart POST + replay rejected (409)
         ticket_info = call_a("create_vault_upload_url", {"name": "large_doc.pdf", "ttl_minutes": 10})
@@ -620,6 +636,171 @@ class TestRemoteMCP(unittest.TestCase):
         finally:
             server.should_exit = True
             th.join(timeout=5)
+
+    def test_p1_schema_validation_batch_cap_streaming_and_stateless_parity(self) -> None:
+        import zipfile
+        import remote_mcp
+
+        ta = self.client_a.post("/api/mcp/tokens", headers=self.hdr, json={"label": "P1Parity"}).json()
+        tok = ta["token"]
+
+        def call_raw(payload):
+            headers = {"Content-Type": "application/json", "Accept": "application/json", "Authorization": f"Bearer {tok}"}
+            return self.client_a.post("/mcp", headers=headers, json=payload)
+
+        # 1. Invalid tool params rejected with JSON-RPC -32602
+        bad_param = call_raw({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {"name": "convert_vault_file", "arguments": {"file_id": "x", "to": "pdf", "quality": "bad_str"}},
+        })
+        self.assertEqual(bad_param.status_code, 200)
+        self.assertEqual(bad_param.json()["error"]["code"], -32602)
+
+        unknown_param = call_raw({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {"name": "list_vault_folders", "arguments": {"unexpected": True}},
+        })
+        self.assertEqual(unknown_param.json()["error"]["code"], -32602)
+
+        # 2. JSON-RPC batch > 10 returns 400
+        too_many = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(11)]
+        self.assertEqual(call_raw(too_many).status_code, 400)
+
+        # 3. Multi-page PDF -> JPG inside process_vault_file errors cleanly when chained, works alone
+        two_pg_doc = pymupdf.open()
+        for idx in range(2):
+            pg = two_pg_doc.new_page()
+            pg.insert_text((72, 72), f"Page {idx + 1}")
+        two_pg_bytes = two_pg_doc.tobytes()
+        two_pg_doc.close()
+
+        b64_two = base64.b64encode(two_pg_bytes).decode("ascii")
+        chain_err = call_raw({
+            "jsonrpc": "2.0",
+            "id": 203,
+            "method": "tools/call",
+            "params": {
+                "name": "process_vault_file",
+                "arguments": {"content_base64": b64_two, "name": "multi.pdf", "convert_to": "jpg", "compress_preset": "balanced"},
+            },
+        }).json()["result"]
+        self.assertTrue(chain_err["isError"])
+        self.assertIn("ZIP", chain_err["content"][0]["text"])
+
+        solo_zip = call_raw({
+            "jsonrpc": "2.0",
+            "id": 204,
+            "method": "tools/call",
+            "params": {
+                "name": "process_vault_file",
+                "arguments": {"content_base64": b64_two, "name": "multi.pdf", "convert_to": "jpg"},
+            },
+        }).json()["result"]
+        self.assertFalse(solo_zip["isError"], solo_zip)
+        self.assertTrue(solo_zip["structuredContent"]["filename"].endswith(".zip"))
+
+        # 4. expand_vault_file supports scale/quality/pdf_raster_dpi/preserve_dims/shrink_if_larger
+        up_png = self.client_a.post(
+            "/api/vault/files",
+            headers=self.hdr,
+            data={"auto_sort": "false"},
+            files=[("files", ("small.png", _make_png_bytes(size=(40, 40)), "image/png"))],
+        ).json()["results"][0]["file"]
+        exp_res = call_raw({
+            "jsonrpc": "2.0",
+            "id": 205,
+            "method": "tools/call",
+            "params": {
+                "name": "expand_vault_file",
+                "arguments": {"file_id": up_png["id"], "preset": "custom", "scale": 2.0, "quality": 95, "preserve_dims": False},
+            },
+        }).json()["result"]
+        self.assertFalse(exp_res["isError"], exp_res)
+
+        # 5. Stateless digilocker_check_vault + merge_vault_files + vault_file_to_markdown (raw) + scan_to_pdf(files)
+        b64_png = base64.b64encode(_make_png_bytes()).decode("ascii")
+        b64_pdf = base64.b64encode(_make_pdf_bytes("Tax invoice payment summary")).decode("ascii")
+        dl_st = call_raw({
+            "jsonrpc": "2.0",
+            "id": 206,
+            "method": "tools/call",
+            "params": {
+                "name": "digilocker_check_vault",
+                "arguments": {
+                    "files": [
+                        {"content_base64": b64_png, "name": "ok.png"},
+                        {"content_base64": base64.b64encode(b"LFCLOCK1abcd1234").decode("ascii"), "name": "sec.txt.locked"},
+                    ]
+                },
+            },
+        }).json()["result"]["structuredContent"]
+        self.assertEqual(dl_st["summary"]["total"], 2)
+        self.assertEqual(dl_st["summary"]["ready"], 1)
+
+        mg_st = call_raw({
+            "jsonrpc": "2.0",
+            "id": 207,
+            "method": "tools/call",
+            "params": {
+                "name": "merge_vault_files",
+                "arguments": {
+                    "files": [{"content_base64": b64_png, "name": "a.png"}, {"content_base64": b64_pdf, "name": "b.pdf"}],
+                    "to": "pdf",
+                    "page_size": "letter",
+                },
+            },
+        }).json()["result"]["structuredContent"]
+        self.assertFalse(mg_st["saved_to_vault"])
+        dl_m = self.client_a.get("/" + mg_st["download_url"].split("://", 1)[1].split("/", 1)[1])
+        self.assertEqual(dl_m.status_code, 200)
+        with pymupdf.open(stream=dl_m.content, filetype="pdf") as mdoc:
+            self.assertEqual(len(mdoc), 2)
+            self.assertAlmostEqual(mdoc[0].rect.width, 612.0, delta=1.0)
+
+        md_st = call_raw({
+            "jsonrpc": "2.0",
+            "id": 208,
+            "method": "tools/call",
+            "params": {
+                "name": "vault_file_to_markdown",
+                "arguments": {"content_base64": b64_pdf, "name": "memo.pdf", "preset": "raw"},
+            },
+        }).json()["result"]["structuredContent"]
+        self.assertFalse(md_st["saved_to_vault"])
+        self.assertEqual(md_st["markdown_metrics"]["preset"], "preserve")
+        self.assertIn("<!-- Page 1 -->", md_st["markdown"])
+
+        sc_st = call_raw({
+            "jsonrpc": "2.0",
+            "id": 209,
+            "method": "tools/call",
+            "params": {
+                "name": "scan_to_pdf",
+                "arguments": {
+                    "files": [{"content_base64": b64_png, "name": "p1.png"}, {"content_base64": b64_png, "name": "p2.png"}],
+                    "page_size": "letter",
+                    "filter_mode": "bw",
+                },
+            },
+        }).json()["result"]["structuredContent"]
+        self.assertEqual(sc_st["pages"], 2)
+
+        # 6. export_vault_zip streams + prune_expired_exports works cleanly
+        z_out = call_raw({
+            "jsonrpc": "2.0",
+            "id": 210,
+            "method": "tools/call",
+            "params": {"name": "export_vault_zip", "arguments": {"file_ids": [up_png["id"]], "zip_name": "p1_stream"}},
+        }).json()["result"]["structuredContent"]
+        z_dl = self.client_a.get("/" + z_out["download_url"].split("://", 1)[1].split("/", 1)[1])
+        self.assertEqual(z_dl.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(z_dl.content), "r") as zf:
+            self.assertEqual(zf.namelist(), ["small.png"])
+        self.assertEqual(remote_mcp.prune_expired_exports(app_mod), 0)
 
 
 if __name__ == "__main__":

@@ -278,7 +278,8 @@ class VaultAndBridgeTests(unittest.TestCase):
             small["id"],
             "QrPassword123",
         ))
-        unpad = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+        def unpad(s: str) -> bytes:
+            return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
         kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=unpad(raw_payload["salt"]), iterations=100_000)
         key = kdf.derive(b"QrPassword123")
         pt = AESGCM(key).decrypt(unpad(raw_payload["iv"]), unpad(raw_payload["data"]), None)
@@ -569,6 +570,81 @@ class VaultAndBridgeTests(unittest.TestCase):
         rs3 = cached_vault.resort_file(uid, fid)
         self.assertTrue(rs3["used_cache"])
         self.assertEqual(cs.get_calls, 1)
+
+    def test_p1_linux_docx_fallbacks_mixed_merge_markdown_and_tight_expand(self) -> None:
+        from unittest import mock
+        from lxml import etree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp)
+            (jdir / "out").mkdir()
+            png_p = jdir / "a.png"
+            png_b = make_png_bytes((25, 110, 80), size=(120, 90))
+            png_p.write_bytes(png_b)
+            pdf_p = jdir / "b.pdf"
+            pdf_p.write_bytes(make_pdf_bytes("PDF Merge Content Line"))
+
+            # 1. Linux fallback (HAS_WIN32_WORD=False): images_to_word + merge_files -> docx without Word COM
+            with mock.patch.object(app_mod, "HAS_WIN32_WORD", False):
+                docx1 = jdir / "imgs.docx"
+                app_mod.images_to_word([png_p], docx1, "docx", jdir)
+                self.assertTrue(docx1.is_file())
+                with zipfile.ZipFile(docx1, "r") as zf:
+                    self.assertIn("word/document.xml", zf.namelist())
+                    self.assertTrue(any(n.startswith("word/media/") for n in zf.namelist()))
+
+                merged_docx = jdir / "merged.docx"
+                pages, _note = app_mod.merge_files([docx1, pdf_p, png_p], merged_docx, "docx", jdir)
+                self.assertGreaterEqual(pages, 3)
+                _, md_merged, _ = app_mod._extract_docx_to_markdown(merged_docx, "clean")
+                self.assertIn("PDF Merge Content Line", md_merged)
+                with zipfile.ZipFile(merged_docx, "r") as zf:
+                    media = [n for n in zf.namelist() if n.startswith("word/media/")]
+                    self.assertGreaterEqual(len(media), 2)
+
+            # 2. _convert_sync merge=True supports mixed PDF + image -> single PDF
+            mix_res = app_mod._convert_sync([pdf_p, png_p], "jmix", jdir, "pdf", True, 200, "letter", 90)
+            mix_pdf = jdir / "out" / mix_res["items"][0]["output_name"]
+            self.assertEqual(mix_pdf.name, "combined_2_files.pdf")
+            with pymupdf.open(str(mix_pdf)) as md:
+                self.assertEqual(len(md), 2)
+                self.assertAlmostEqual(md[1].rect.width, 792.0, delta=1.0)  # 120x90 landscape Letter
+
+            # 3. _extract_docx_to_markdown handles w:ins + w:sdt and skips w:del; 'raw' == 'preserve'
+            w_ns = app_mod.W_NS
+            custom_docx = jdir / "tracked.docx"
+            doc_xml = (
+                f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<w:document xmlns:w="{w_ns}"><w:body>'
+                f'<w:p><w:r><w:t>Hello </w:t></w:r>'
+                f'<w:ins><w:r><w:t>Inserted</w:t></w:r></w:ins>'
+                f'<w:del><w:r><w:t>Deleted</w:t></w:r></w:del></w:p>'
+                f'<w:sdt><w:sdtContent><w:p><w:r><w:t>Inside Control</w:t></w:r></w:p></w:sdtContent></w:sdt>'
+                f'<w:sectPr/></w:body></w:document>'
+            ).encode("utf-8")
+            with zipfile.ZipFile(merged_docx, "r") as zin, zipfile.ZipFile(custom_docx, "w") as zout:
+                for info in zin.infolist():
+                    if info.filename != "word/document.xml":
+                        zout.writestr(info.filename, zin.read(info.filename))
+                zout.writestr("word/document.xml", doc_xml)
+                etree.fromstring(doc_xml)
+
+            _, md_raw, _ = app_mod._extract_docx_to_markdown(custom_docx, "raw")
+            _, md_pres, _ = app_mod._extract_docx_to_markdown(custom_docx, "preserve")
+            self.assertEqual(md_raw, md_pres)
+            self.assertIn("Hello Inserted", md_raw)
+            self.assertIn("Inside Control", md_raw)
+            self.assertNotIn("Deleted", md_raw)
+
+            # 4. Tight headroom exact size expansion (+3 bytes on DOCX via ZIP comment fallback)
+            tight_docx = jdir / "tight_out.docx"
+            # First compress to deflate-9 base so +3 bytes enters tight < 7 byte headroom
+            comp_docx = jdir / "comp_base.docx"
+            app_mod._compress_docx_zip(custom_docx, comp_docx, "balanced", 70, 1200)
+            target_tight_docx = comp_docx.stat().st_size + 3
+            new_sz_d, _ = app_mod._build_docx_exact_size(comp_docx, tight_docx, target_bytes=target_tight_docx)
+            self.assertEqual(new_sz_d, target_tight_docx)
+            self.assertEqual(tight_docx.stat().st_size, target_tight_docx)
 
 
 if __name__ == "__main__":

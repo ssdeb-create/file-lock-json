@@ -191,7 +191,7 @@ class ScannerModesBackendTests(unittest.TestCase):
 class ScannerBridgeUnitTests(unittest.TestCase):
     def test_origin_host_and_url_validation(self) -> None:
         self.assertTrue(scanner_bridge.is_allowed_origin("https://file-lock-json.vercel.app", set()))
-        self.assertTrue(scanner_bridge.is_allowed_origin("https://file-lock-json-abc123.vercel.app", set()))
+        self.assertFalse(scanner_bridge.is_allowed_origin("https://file-lock-json-abc123.vercel.app", set()))
         self.assertTrue(scanner_bridge.is_allowed_origin("http://127.0.0.1:8765", set()))
         self.assertFalse(scanner_bridge.is_allowed_origin("https://evil.example.com", set()))
         self.assertFalse(scanner_bridge.is_allowed_origin("https://file-lock-json.vercel.app.evil.com", set()))
@@ -199,6 +199,7 @@ class ScannerBridgeUnitTests(unittest.TestCase):
         self.assertTrue(scanner_bridge._is_loopback_host_header("127.0.0.1:8766"))
         self.assertTrue(scanner_bridge._is_loopback_host_header("localhost:8766"))
         self.assertTrue(scanner_bridge._is_loopback_host_header("[::1]:8766"))
+        self.assertFalse(scanner_bridge._is_loopback_host_header("127.0.0.1:8766;evil"))
         self.assertFalse(scanner_bridge._is_loopback_host_header("attacker.com:8766"))
 
         self.assertEqual(
@@ -213,6 +214,10 @@ class ScannerBridgeUnitTests(unittest.TestCase):
             scanner_bridge.normalize_escl_base_url("file:///etc/passwd")
         with self.assertRaises(ValueError):
             scanner_bridge.normalize_escl_base_url("http://user:pass@192.168.1.50")
+        with self.assertRaises(ValueError):
+            scanner_bridge.normalize_escl_base_url("http://169.254.169.254/latest/meta-data")
+        with self.assertRaises(ValueError):
+            scanner_bridge.normalize_escl_base_url("http://127.0.0.1:8765", allow_loopback=False)
 
     def test_escl_probe_and_scan_lifecycle(self) -> None:
         jpeg_bytes = _make_img_bytes("JPEG")
@@ -333,6 +338,7 @@ class ScannerBridgeUnitTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(req_no_hdr, timeout=5)
             self.assertEqual(ctx.exception.code, 403)
+            ctx.exception.close()
 
             # Disallowed origin blocked
             req_bad_origin = urllib.request.Request(
@@ -342,6 +348,7 @@ class ScannerBridgeUnitTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx2:
                 urllib.request.urlopen(req_bad_origin, timeout=5)
             self.assertEqual(ctx2.exception.code, 403)
+            ctx2.exception.close()
 
             # Allowed request succeeds
             req_ok = urllib.request.Request(
@@ -352,9 +359,129 @@ class ScannerBridgeUnitTests(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(data["ok"])
+
+            # Bad parameters return HTTP 400
+            for bad_payload in (
+                {"backend": "wia", "device_id": ""},
+                {"backend": "unknown", "device_id": "x"},
+                {"backend": "escl", "escl_url": "http://192.168.1.50", "dpi": "bad"},
+                {"backend": "escl", "escl_url": "http://192.168.1.50", "dpi": 9999},
+                {"backend": "escl", "escl_url": "http://192.168.1.50", "color_mode": "sepia"},
+                {"backend": "escl", "escl_url": "http://192.168.1.50", "source": "feeder"},
+                {"backend": "escl", "escl_url": "http://192.168.1.50", "max_pages": 0},
+            ):
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/scan",
+                    method="POST",
+                    data=json.dumps(bad_payload).encode("utf-8"),
+                    headers={
+                        "Origin": "https://file-lock-json.vercel.app",
+                        "X-Requested-With": "LocalFileStudio",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400, f"Expected 400 for {bad_payload}")
+                ctx_bad.exception.close()
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_p1_escl_bw_png_fallback_letter_and_per_page_rotations(self) -> None:
+        # 1. Verify scan_escl_pages uses image/png for bw, falling back to image/jpeg on 415
+        seen_formats: list[str] = []
+        png_bytes = _make_img_bytes("PNG", size=(60, 60))
+
+        class BwFallbackHandler(http.server.BaseHTTPRequestHandler):
+            served = False
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                if self.path == "/eSCL/ScanJobs":
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(ln).decode("utf-8", errors="replace")
+                    if "image/png" in body:
+                        seen_formats.append("image/png")
+                        self.send_response(415)
+                        self.end_headers()
+                    else:
+                        seen_formats.append("image/jpeg")
+                        self.send_response(201)
+                        self.send_header("Location", "/eSCL/ScanJobs/bw1")
+                        self.end_headers()
+
+            def do_GET(self):
+                if self.path == "/eSCL/ScanJobs/bw1/NextDocument":
+                    if not BwFallbackHandler.served:
+                        BwFallbackHandler.served = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/jpeg")
+                        self.end_headers()
+                        self.wfile.write(_make_img_bytes("JPEG", size=(60, 60)))
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            def do_DELETE(self):
+                self.send_response(200)
+                self.end_headers()
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), BwFallbackHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            pages = scanner_bridge.scan_escl_pages(
+                f"http://127.0.0.1:{port}", dpi=200, color_mode="bw", source="flatbed", max_pages=1
+            )
+            self.assertEqual(seen_formats, ["image/png", "image/jpeg"])
+            self.assertEqual(len(pages), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. _scan_pages_to_pdf_sync: letter dimensions, bw 1-bit PNG embedding, and per-page rotations
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp)
+            in_pdf = jdir / "in_two.pdf"
+            src_doc = pymupdf.open()
+            p1 = src_doc.new_page(width=200, height=400)  # tall page 1
+            p1.insert_text((24, 48), "P1")
+            p2 = src_doc.new_page(width=200, height=400)  # tall page 2
+            p2.insert_text((24, 48), "P2")
+            src_doc.save(str(in_pdf))
+            src_doc.close()
+
+            # 2 pages from 1 PDF with 2 rotations -> per-page rotations=[0, 90]
+            res = app_mod._scan_pages_to_pdf_sync(
+                [in_pdf],
+                "j_rot",
+                jdir,
+                "letter",
+                "bw",
+                85,
+                [0, 90],
+                "bw_letter_scan",
+                "",
+                "test",
+            )
+            out_pdf = jdir / "out" / res["items"][0]["output_name"]
+            self.assertTrue(out_pdf.is_file())
+            with pymupdf.open(str(out_pdf)) as out_doc:
+                self.assertEqual(len(out_doc), 2)
+                # Page 1 stays portrait Letter; Page 2 rotated 90 deg becomes landscape Letter
+                self.assertAlmostEqual(out_doc[0].rect.width, 612.0, delta=1.0)
+                self.assertAlmostEqual(out_doc[0].rect.height, 792.0, delta=1.0)
+                self.assertAlmostEqual(out_doc[1].rect.width, 792.0, delta=1.0)
+                self.assertAlmostEqual(out_doc[1].rect.height, 612.0, delta=1.0)
+                imgs = out_doc[0].get_images(full=True)
+                self.assertTrue(imgs)
+                extracted = out_doc.extract_image(imgs[0][0])
+                self.assertEqual(extracted["ext"], "png")
+            self.assertGreater(len(png_bytes), 0)
 
 
 if __name__ == "__main__":

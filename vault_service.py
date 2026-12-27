@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import mimetypes
 import re
@@ -11,7 +10,6 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import pymupdf
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import ai_sorter
@@ -621,9 +619,6 @@ class VaultService:
                         self.db._adapt_sql(
                             "INSERT INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
                             "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?) ON CONFLICT (user_id, LOWER(name)) DO NOTHING"
-                            if self.db.backend == "postgres"
-                            else "INSERT OR IGNORE INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)"
                         ),
                         (
                             pending_new_folder["id"],
@@ -770,7 +765,14 @@ class VaultService:
             },
         }
 
-    def get_file_row(self, user_id: str, file_id: str, include_blob: bool = False) -> dict[str, Any]:
+    def get_file_row(
+        self,
+        user_id: str,
+        file_id: str,
+        include_blob: bool = False,
+        *,
+        include_trashed: bool = True,
+    ) -> dict[str, Any]:
         cols = (
             "id, folder_id, name, mime_type, size, storage_backend, storage_key, nonce, encrypted_blob, "
             "summary, key_points_json, tags_json, starred, trashed, trashed_at, content_hash, duplicate_of, "
@@ -779,9 +781,11 @@ class VaultService:
             else "id, folder_id, name, mime_type, size, storage_backend, summary, key_points_json, "
             "tags_json, starred, trashed, trashed_at, content_hash, duplicate_of, source, created_at, updated_at"
         )
+        where_extra = "" if include_trashed else " AND trashed = ?"
+        params: tuple[Any, ...] = (file_id, user_id) if include_trashed else (file_id, user_id, False)
         row = self.db.fetchone(
-            f"SELECT {cols} FROM vault_files WHERE id = ? AND user_id = ?",
-            (file_id, user_id),
+            f"SELECT {cols} FROM vault_files WHERE id = ? AND user_id = ?{where_extra}",
+            params,
         )
         if not row:
             raise VaultError("Vault file not found.", status_code=404)
@@ -821,9 +825,10 @@ class VaultService:
 
         if restore_duplicate:
             sets.append("duplicate_of = NULL")
-            sets.append("trashed = ?")
-            params.append(False)
-            sets.append("trashed_at = NULL")
+            if trashed is None:
+                sets.append("trashed = ?")
+                params.append(False)
+                sets.append("trashed_at = NULL")
             if folder_id == "__UNCHANGED__":
                 # Move out of Duplicates if currently there
                 cur_fid = row.get("folder_id")
@@ -869,28 +874,83 @@ class VaultService:
         return self._serialize_file(self.get_file_row(user_id, file_id))
 
     def delete_file_forever(self, user_id: str, file_id: str) -> bool:
-        row = self.db.fetchone(
-            "SELECT id, storage_backend, storage_key FROM vault_files WHERE id = ? AND user_id = ?",
-            (file_id, user_id),
-        )
-        if not row:
-            return False
-        self.storage.delete_object_if_s3(row.get("storage_backend") or "db", row.get("storage_key"))
-        # Clear duplicate_of pointers referencing this file
-        self.db.execute("UPDATE vault_files SET duplicate_of = NULL WHERE user_id = ? AND duplicate_of = ?", (user_id, file_id))
-        rc = self.db.execute("DELETE FROM vault_files WHERE id = ? AND user_id = ?", (file_id, user_id))
+        self.db.init_schema()
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql("SELECT id, storage_backend, storage_key FROM vault_files WHERE id = ? AND user_id = ?"),
+                (file_id, user_id),
+            )
+            raw_row = cur.fetchone()
+            if not raw_row:
+                cur.close()
+                return False
+            row = self.db._row_to_dict(cur, raw_row)
+            cur.execute(
+                self.db._adapt_sql("UPDATE vault_files SET duplicate_of = NULL WHERE user_id = ? AND duplicate_of = ?"),
+                (user_id, file_id),
+            )
+            cur.execute(
+                self.db._adapt_sql("DELETE FROM vault_files WHERE id = ? AND user_id = ?"),
+                (file_id, user_id),
+            )
+            rc = cur.rowcount
+            cur.close()
+        if rc > 0:
+            self.storage.delete_object_if_s3(row.get("storage_backend") or "db", row.get("storage_key"))
         return rc > 0
 
     def empty_trash(self, user_id: str) -> int:
-        rows = self.db.fetchall(
-            "SELECT id, storage_backend, storage_key FROM vault_files WHERE user_id = ? AND trashed = ?",
-            (user_id, True),
-        )
-        count = 0
-        for r in rows:
-            if self.delete_file_forever(user_id, r["id"]):
-                count += 1
-        return count
+        self.db.init_schema()
+        rows: list[dict[str, Any]] = []
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            if self.db.backend == "postgres":
+                cur.execute(
+                    self.db._adapt_sql(
+                        "UPDATE vault_files SET duplicate_of = NULL WHERE user_id = ? AND duplicate_of IN "
+                        "(SELECT id FROM vault_files WHERE user_id = ? AND trashed = ?)"
+                    ),
+                    (user_id, user_id, True),
+                )
+                cur.execute(
+                    self.db._adapt_sql(
+                        "DELETE FROM vault_files WHERE user_id = ? AND trashed = ? "
+                        "RETURNING id, storage_backend, storage_key"
+                    ),
+                    (user_id, True),
+                )
+                rows = [self.db._row_to_dict(cur, r) for r in cur.fetchall()]
+                removed = len(rows)
+            else:
+                cur.execute(
+                    self.db._adapt_sql("SELECT id, storage_backend, storage_key FROM vault_files WHERE user_id = ? AND trashed = ?"),
+                    (user_id, True),
+                )
+                rows = [self.db._row_to_dict(cur, r) for r in cur.fetchall()]
+                if not rows:
+                    cur.close()
+                    return 0
+                id_list = [r["id"] for r in rows]
+                placeholders = ",".join("?" for _ in id_list)
+                cur.execute(
+                    self.db._adapt_sql(
+                        f"UPDATE vault_files SET duplicate_of = NULL WHERE user_id = ? AND duplicate_of IN ({placeholders})"
+                    ),
+                    (user_id, *id_list),
+                )
+                cur.execute(
+                    self.db._adapt_sql(
+                        f"DELETE FROM vault_files WHERE user_id = ? AND trashed = ? AND id IN ({placeholders})"
+                    ),
+                    (user_id, True, *id_list),
+                )
+                removed = cur.rowcount
+            cur.close()
+        if removed > 0:
+            for r in rows:
+                self.storage.delete_object_if_s3(r.get("storage_backend") or "db", r.get("storage_key"))
+        return removed
 
     def resort_file(self, user_id: str, file_id: str) -> dict[str, Any]:
         """
@@ -993,9 +1053,6 @@ class VaultService:
                     self.db._adapt_sql(
                         "INSERT INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
                         "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?) ON CONFLICT (user_id, LOWER(name)) DO NOTHING"
-                        if self.db.backend == "postgres"
-                        else "INSERT OR IGNORE INTO vault_folders (id, user_id, name, description, color, created_by_ai, parent_id, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)"
                     ),
                     (
                         pending_new_folder["id"],
@@ -1241,16 +1298,19 @@ class VaultService:
             moved += 1
         return {"checked": len(rows), "moved": moved, "folder_name": DUPLICATES_FOLDER}
 
-    def build_zip(
+    def build_zip_to_path(
         self,
         user_id: str,
+        out_path: Path,
         *,
         file_ids: list[str] | None = None,
         folder_id: str | None = None,
         zip_name: str = "vault_files",
-    ) -> tuple[str, bytes]:
+        max_files: int | None = None,
+        max_bytes: int | None = None,
+    ) -> str:
         if file_ids:
-            targets = [self.get_file_row(user_id, fid) for fid in file_ids[:100]]
+            targets = [self.get_file_row(user_id, fid, include_trashed=False) for fid in file_ids[:100]]
         elif folder_id:
             targets = self.db.fetchall(
                 "SELECT id, name FROM vault_files WHERE user_id = ? AND folder_id = ? AND trashed = ? ORDER BY created_at DESC",
@@ -1263,12 +1323,20 @@ class VaultService:
             )
         if not targets:
             raise VaultError("No files selected to zip.", status_code=400)
+        if max_files is not None and len(targets) > max_files:
+            raise VaultError(f"ZIP export exceeds the {max_files}-file limit. Narrow by folder_id or file_ids.", status_code=413)
 
-        buf = io.BytesIO()
         used: set[str] = set()
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        total_bytes = 0
+        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for item in targets:
                 meta, pt = self.read_file_bytes(user_id, item["id"])
+                total_bytes += len(pt)
+                if max_bytes is not None and total_bytes > max_bytes:
+                    raise VaultError(
+                        f"ZIP export exceeds the {max_bytes // (1024 * 1024)} MB limit. Narrow by folder_id or file_ids.",
+                        status_code=413,
+                    )
                 arc = _safe_filename(meta["name"])
                 candidate = arc
                 idx = 2
@@ -1281,7 +1349,51 @@ class VaultService:
         clean_zip = re.sub(r"[^A-Za-z0-9._-]+", "_", str(zip_name or "vault_files")).strip("_") or "vault_files"
         if not clean_zip.lower().endswith(".zip"):
             clean_zip += ".zip"
-        return clean_zip, buf.getvalue()
+        return clean_zip
+
+    def build_zip(
+        self,
+        user_id: str,
+        *,
+        file_ids: list[str] | None = None,
+        folder_id: str | None = None,
+        zip_name: str = "vault_files",
+    ) -> tuple[str, bytes]:
+        import tempfile
+        with tempfile.TemporaryFile() as tmpf:
+            if file_ids:
+                targets = [self.get_file_row(user_id, fid, include_trashed=False) for fid in file_ids[:100]]
+            elif folder_id:
+                targets = self.db.fetchall(
+                    "SELECT id, name FROM vault_files WHERE user_id = ? AND folder_id = ? AND trashed = ? ORDER BY created_at DESC",
+                    (user_id, folder_id, False),
+                )
+            else:
+                targets = self.db.fetchall(
+                    "SELECT id, name FROM vault_files WHERE user_id = ? AND trashed = ? ORDER BY created_at DESC",
+                    (user_id, False),
+                )
+            if not targets:
+                raise VaultError("No files selected to zip.", status_code=400)
+            used: set[str] = set()
+            with zipfile.ZipFile(tmpf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for item in targets:
+                    meta, pt = self.read_file_bytes(user_id, item["id"])
+                    arc = _safe_filename(meta["name"])
+                    candidate = arc
+                    idx = 2
+                    while candidate.lower() in used:
+                        p = Path(arc)
+                        candidate = f"{p.stem}_{idx}{p.suffix}"
+                        idx += 1
+                    used.add(candidate.lower())
+                    zf.writestr(candidate, pt)
+            tmpf.seek(0)
+            data = tmpf.read()
+        clean_zip = re.sub(r"[^A-Za-z0-9._-]+", "_", str(zip_name or "vault_files")).strip("_") or "vault_files"
+        if not clean_zip.lower().endswith(".zip"):
+            clean_zip += ".zip"
+        return clean_zip, data
 
     def protect_pdf(
         self,
@@ -1291,33 +1403,20 @@ class VaultService:
         *,
         save_to_vault: bool = True,
     ) -> dict[str, Any]:
-        pw = str(password or "")
-        if len(pw) < 4:
-            raise VaultError("Choose a PDF password of at least 4 characters.", status_code=400)
         meta, pt = self.read_file_bytes(user_id, file_id)
-        is_pdf = meta["mime_type"] == "application/pdf" or meta["name"].lower().endswith(".pdf")
+        is_pdf = meta["mime_type"] == "application/pdf" or meta["name"].lower().endswith(".pdf") or pt[:5] == b"%PDF-"
         if not is_pdf:
             raise VaultError("Only PDF files can be password-protected.", status_code=400)
         try:
-            doc = pymupdf.open(stream=pt, filetype="pdf")
-        except Exception as exc:
-            raise VaultError(f"Could not open PDF: {exc}", status_code=400) from exc
-        try:
-            if doc.is_encrypted:
-                raise VaultError("This PDF is already password-protected.", status_code=400)
-            out_bytes = doc.tobytes(
-                encryption=pymupdf.PDF_ENCRYPT_AES_256,
-                user_pw=pw,
-                owner_pw=pw + secrets.token_hex(6),
-                permissions=pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_COPY | pymupdf.PDF_PERM_ACCESSIBILITY,
-                garbage=3,
-                deflate=True,
+            locked_name, _locked_mime, out_bytes, _fmt = lock_file_bytes(
+                meta["name"],
+                pt,
+                password,
+                mime_type="application/pdf",
             )
-        finally:
-            doc.close()
+        except FileLockError as exc:
+            raise VaultError(exc.message, status_code=exc.status_code, code=exc.code) from exc
 
-        p = Path(meta["name"])
-        locked_name = _safe_filename(f"{p.stem}_locked.pdf")
         if save_to_vault:
             ingested = self.ingest_file(
                 user_id,
@@ -1425,7 +1524,7 @@ class VaultService:
         verify_file: bool = True,
     ) -> dict[str, Any]:
         if verify_file:
-            self.get_file_row(user_id, vault_file_id)
+            self.get_file_row(user_id, vault_file_id, include_trashed=False)
         raw_token = secrets.token_urlsafe(32)
         tok_hash = _hash_token(raw_token)
         sid = secrets.token_urlsafe(12)
@@ -1451,11 +1550,12 @@ class VaultService:
         tok_hash = _hash_token(raw_token)
         now = time.time()
         row = self.db.fetchone(
-            "SELECT s.id AS share_id, s.vault_file_id, s.user_id, s.expires_at, s.revoked "
-            "FROM vault_share_links s WHERE s.token_hash = ?",
+            "SELECT s.id AS share_id, s.vault_file_id, s.user_id, s.expires_at, s.revoked, f.trashed "
+            "FROM vault_share_links s JOIN vault_files f ON f.id = s.vault_file_id AND f.user_id = s.user_id "
+            "WHERE s.token_hash = ?",
             (tok_hash,),
         )
-        if not row or _as_bool(row.get("revoked")) or float(row["expires_at"]) <= now:
+        if not row or _as_bool(row.get("revoked")) or _as_bool(row.get("trashed")) or float(row["expires_at"]) <= now:
             raise VaultError("Share link expired or revoked.", status_code=404)
         meta, pt = self.read_file_bytes(row["user_id"], row["vault_file_id"])
         return meta["name"], meta["mime_type"], pt
@@ -1481,7 +1581,8 @@ class VaultService:
         kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=100_000)
         key = kdf.derive(pw.encode("utf-8"))
         ct = AESGCM(key).encrypt(iv, pt, None)
-        b64u = lambda b: base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
+        def b64u(b: bytes) -> str:
+            return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
         return json.dumps(
             {
                 "v": 1,

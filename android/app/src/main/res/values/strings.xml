@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">file-lock</string>
-    <string name="error_title">Can\'t reach file-lock</string>
+    <string name="app_name">File Studio</string>
+    <string name="error_title">Can\'t reach File Studio</string>
     <string name="error_message">Check your internet connection and tap Retry. If the cloud server was sleeping, it usually wakes up in a few seconds.</string>
     <string name="retry">Retry</string>
     <string name="open_in_browser">Open in browser</string>

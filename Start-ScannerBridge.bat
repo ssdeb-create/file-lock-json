@@ -1,6 +1,10 @@
 @echo off
 title File Studio - Scanner Helper
 cd /d "%~dp0"
+if exist "%~dp0.venv\Scripts\python.exe" (
+  "%~dp0.venv\Scripts\python.exe" "%~dp0scanner_bridge.py"
+  goto :end
+)
 where py >nul 2>nul
 if %ERRORLEVEL%==0 (
   py -3 "%~dp0scanner_bridge.py"

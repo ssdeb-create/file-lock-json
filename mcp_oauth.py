@@ -29,11 +29,21 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from auth_service import AuthError
+from lfc_core.config import runtime
+from lfc_core.security import (
+    check_rate_limit,
+    extract_hostname,
+    get_client_ip,
+    is_https_request,
+    sign_json_token,
+    verify_json_token,
+)
 
 OAUTH_CODE_TTL_SECONDS = 300
 OAUTH_ACCESS_TTL_SECONDS = 3600
 OAUTH_REFRESH_TTL_SECONDS = 30 * 86400
 CSRF_TTL_SECONDS = 900
+CSRF_COOKIE_NAME = "lfc_oauth_csrf"
 MAX_OAUTH_CLIENTS_KEEP = 5000
 
 OAUTH_CORS_HEADERS = {
@@ -44,21 +54,28 @@ OAUTH_CORS_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
     "Pragma": "no-cache",
     "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
 }
 
 
-def oauth_base_url(app_mod: Any, request: Any) -> str:
+def _unwrap_request(req_or_app: Any, request: Any = None) -> Any:
+    return request if request is not None else req_or_app
+
+
+def oauth_base_url(req_or_app: Any, request: Any = None) -> str:
     """Computes the exact origin hosting `/mcp` and `/oauth/*` (ignoring Vercel PUBLIC_BASE_URL)."""
+    req = _unwrap_request(req_or_app, request)
     proto = (
-        request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-        if getattr(app_mod, "TRUST_PROXY_IP", False)
-        else request.url.scheme.lower()
+        req.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if runtime.trust_proxy_ip
+        else req.url.scheme.lower()
     )
     if proto not in ("http", "https"):
         proto = "https"
-    host = request.headers.get("host", "").strip()
-    if not host:
-        host = request.url.netloc
+    host = req.headers.get("host", "").strip()
+    if not host or not extract_hostname(host):
+        host = req.url.netloc
     return f"{proto}://{host}".rstrip("/")
 
 
@@ -76,39 +93,25 @@ def _is_valid_redirect_uri(uri: str) -> bool:
     if not raw or len(raw) > 512 or any(ch.isspace() or ord(ch) < 32 for ch in raw):
         return False
     parsed = urllib.parse.urlparse(raw)
-    if not parsed.scheme or not parsed.netloc or parsed.fragment:
+    if not parsed.scheme or not parsed.netloc or parsed.fragment or parsed.username or parsed.password:
+        return False
+    if ";" in parsed.netloc or "@" in parsed.netloc:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and (port < 1 or port > 65535):
         return False
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
+    if not host or any(ch in host for ch in (";", "'", '"', "\\", "<", ">")):
+        return False
     if scheme == "https":
-        return bool(host)
+        return True
     if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
         return True
     return False
-
-
-def _sign_csrf(secret: bytes, payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    p_b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    sig = hmac.new(secret, p_b64.encode("ascii"), hashlib.sha256).digest()
-    s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-    return f"{p_b64}.{s_b64}"
-
-
-def _verify_csrf(secret: bytes, token: str) -> dict[str, Any] | None:
-    try:
-        p_b64, s_b64 = str(token or "").split(".", 1)
-        expected = hmac.new(secret, p_b64.encode("ascii"), hashlib.sha256).digest()
-        expected_b64 = base64.urlsafe_b64encode(expected).decode("ascii").rstrip("=")
-        if not hmac.compare_digest(s_b64, expected_b64):
-            return None
-        padded = p_b64 + "=" * (-len(p_b64) % 4)
-        data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-        if not isinstance(data, dict) or time.time() >= float(data.get("exp", 0)):
-            return None
-        return data
-    except Exception:
-        return None
 
 
 def _parse_redirect_uris(raw_json: str) -> list[str]:
@@ -230,14 +233,15 @@ def _render_authorize_html(
     )
 
 
-def _auth_secret(app_mod: Any) -> bytes:
-    return hashlib.sha256(app_mod.AUTH_SERVICE._master_secret_bytes + b":oauth_csrf").digest()
+def _auth_secret() -> bytes:
+    return hashlib.sha256(runtime.auth_service._master_secret_bytes + b":oauth_csrf").digest()
 
 
-async def handle_protected_resource_metadata(app_mod: Any, request: Any) -> Response:
-    if request.method == "OPTIONS":
+async def handle_protected_resource_metadata(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
+    if req.method == "OPTIONS":
         return Response(status_code=204, headers=OAUTH_CORS_HEADERS)
-    base = oauth_base_url(app_mod, request)
+    base = oauth_base_url(req)
     return JSONResponse(
         {
             "resource": f"{base}/mcp",
@@ -249,10 +253,11 @@ async def handle_protected_resource_metadata(app_mod: Any, request: Any) -> Resp
     )
 
 
-async def handle_authorization_server_metadata(app_mod: Any, request: Any) -> Response:
-    if request.method == "OPTIONS":
+async def handle_authorization_server_metadata(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
+    if req.method == "OPTIONS":
         return Response(status_code=204, headers=OAUTH_CORS_HEADERS)
-    base = oauth_base_url(app_mod, request)
+    base = oauth_base_url(req)
     return JSONResponse(
         {
             "issuer": base,
@@ -270,17 +275,18 @@ async def handle_authorization_server_metadata(app_mod: Any, request: Any) -> Re
     )
 
 
-async def handle_register(app_mod: Any, request: Any) -> Response:
-    if request.method == "OPTIONS":
+async def handle_register(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
+    if req.method == "OPTIONS":
         return Response(status_code=204, headers=OAUTH_CORS_HEADERS)
-    client_ip = app_mod._get_client_ip(request)
-    if not app_mod._check_rate_limit(client_ip, "oauth_register", 30, 300.0):
+    client_ip = get_client_ip(req)
+    if not check_rate_limit(client_ip, "oauth_register", 30, 300.0):
         return _oauth_error_response("slow_down", "Too many client registrations. Try again shortly.", 429)
-    if not app_mod.AUTH_SERVICE.is_ready():
+    if not runtime.auth_service.is_ready():
         return _oauth_error_response("server_error", "Auth service not configured.", 503)
 
     try:
-        body = await request.json()
+        body = await req.json()
     except Exception:
         return _oauth_error_response("invalid_client_metadata", "Expected JSON body.", 400)
 
@@ -310,13 +316,44 @@ async def handle_register(app_mod: Any, request: Any) -> Response:
     now = time.time()
 
     def _insert() -> None:
-        app_mod.DB.execute(
-            """
-            INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, auth_method, client_secret_hash, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (client_id, client_name, json.dumps(clean_uris), auth_method, secret_hash, now),
-        )
+        with runtime.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT COUNT(*) AS cnt FROM oauth_clients")
+            cnt_raw = cur.fetchone()
+            cnt = int(runtime.db._row_to_dict(cur, cnt_raw)["cnt"]) if cnt_raw else 0
+            surplus = cnt - MAX_OAUTH_CLIENTS_KEEP + 1
+            if surplus > 0:
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        """
+                        DELETE FROM oauth_clients
+                        WHERE client_id IN (
+                            SELECT c.client_id FROM oauth_clients c
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM oauth_refresh_tokens r
+                                WHERE r.client_id = c.client_id AND r.revoked = ? AND r.expires_at > ?
+                            )
+                            AND NOT EXISTS (
+                                SELECT 1 FROM oauth_codes oc
+                                WHERE oc.client_id = c.client_id AND oc.used = ? AND oc.expires_at > ?
+                            )
+                            ORDER BY c.created_at ASC
+                            LIMIT ?
+                        )
+                        """
+                    ),
+                    (False, now, False, now, surplus),
+                )
+            cur.execute(
+                runtime.db._adapt_sql(
+                    """
+                    INSERT INTO oauth_clients (client_id, client_name, redirect_uris_json, auth_method, client_secret_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """
+                ),
+                (client_id, client_name, json.dumps(clean_uris), auth_method, secret_hash, now),
+            )
+            cur.close()
 
     await run_in_threadpool(_insert)
     resp: dict[str, Any] = {
@@ -335,10 +372,10 @@ async def handle_register(app_mod: Any, request: Any) -> Response:
     return JSONResponse(resp, status_code=201, headers=OAUTH_CORS_HEADERS)
 
 
-def _lookup_client(app_mod: Any, client_id: str) -> dict[str, Any] | None:
+def _lookup_client(client_id: str) -> dict[str, Any] | None:
     if not client_id:
         return None
-    return app_mod.DB.fetchone(
+    return runtime.db.fetchone(
         "SELECT client_id, client_name, redirect_uris_json, auth_method, client_secret_hash FROM oauth_clients WHERE client_id = ?",
         (client_id,),
     )
@@ -351,50 +388,90 @@ def _verify_client_secret(client_row: dict[str, Any], request: Any, form_data: d
     stored_hash = str(client_row.get("client_secret_hash") or "")
     provided = ""
     auth_hdr = request.headers.get("authorization", "").strip()
-    if auth_hdr.lower().startswith("basic "):
+    if auth_method == "client_secret_basic":
+        if not auth_hdr.lower().startswith("basic "):
+            return False
         try:
             decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
-            _, provided = decoded.split(":", 1)
+            basic_id, provided = decoded.split(":", 1)
+            if basic_id != str(client_row.get("client_id") or ""):
+                return False
         except Exception:
             return False
-    else:
+    elif auth_method == "client_secret_post":
+        if auth_hdr.lower().startswith("basic "):
+            return False
         provided = str(form_data.get("client_secret") or "")
+    else:
+        return False
     if not provided or not stored_hash:
         return False
     return hmac.compare_digest(_sha256_hex(provided), stored_hash)
 
 
-async def handle_authorize(app_mod: Any, request: Any) -> Response:
-    if not app_mod.AUTH_SERVICE.is_ready():
-        return HTMLResponse("Auth service not configured.", status_code=503)
+def _is_valid_resource(request: Any, resource: str) -> bool:
+    if not resource:
+        return True
+    expected = f"{oauth_base_url(request)}/mcp".rstrip("/").lower()
+    cand = resource.strip().rstrip("/").lower()
+    return cand == expected or cand == "https://file-lock-json-sg.onrender.com/mcp"
 
-    if request.method == "GET":
-        q = request.query_params
+
+def _authorize_error_html(msg: str, status_code: int = 400) -> HTMLResponse:
+    return HTMLResponse(
+        f"<!DOCTYPE html><html><body style='font-family:system-ui;padding:32px;'><h2>Authorization error</h2><p>{html.escape(msg)}</p></body></html>",
+        status_code=status_code,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+        },
+    )
+
+
+async def handle_authorize(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
+    if not runtime.auth_service.is_ready():
+        return _authorize_error_html("Auth service not configured.", status_code=503)
+
+    if req.method == "GET":
+        q = req.query_params
         response_type = str(q.get("response_type") or "")
         client_id = str(q.get("client_id") or "").strip()
         redirect_uri = str(q.get("redirect_uri") or "").strip()
         code_challenge = str(q.get("code_challenge") or "").strip()
         code_challenge_method = str(q.get("code_challenge_method") or "").strip()
         state = str(q.get("state") or "")
-        scope = str(q.get("scope") or "mcp").strip() or "mcp"
+        scope_raw = str(q.get("scope") or "mcp").strip() or "mcp"
         resource = str(q.get("resource") or "").strip()
 
-        client_row = await run_in_threadpool(_lookup_client, app_mod, client_id)
+        client_row = await run_in_threadpool(_lookup_client, client_id)
         if not client_row:
-            return HTMLResponse("Unknown OAuth client_id.", status_code=400)
+            return _authorize_error_html("Unknown OAuth client_id.", status_code=400)
         allowed_uris = _parse_redirect_uris(client_row["redirect_uris_json"])
-        if not redirect_uri or redirect_uri not in allowed_uris:
-            return HTMLResponse("Invalid or unregistered redirect_uri.", status_code=400)
+        if not redirect_uri or redirect_uri not in allowed_uris or not _is_valid_redirect_uri(redirect_uri):
+            return _authorize_error_html("Invalid or unregistered redirect_uri.", status_code=400)
+        # Do not silently open-redirect unauthenticated requests to arbitrary DCR redirect_uris
         if response_type != "code":
-            return RedirectResponse(_append_query_params(redirect_uri, {"error": "unsupported_response_type", "state": state}), status_code=302)
-        if not code_challenge or code_challenge_method != "S256":
-            return RedirectResponse(_append_query_params(redirect_uri, {"error": "invalid_request", "error_description": "PKCE S256 required", "state": state}), status_code=302)
+            return _authorize_error_html("Unsupported response_type (code required).", status_code=400)
+        if not code_challenge or code_challenge_method != "S256" or not re.match(r"^[A-Za-z0-9\-_]{43,128}$", code_challenge):
+            return _authorize_error_html("PKCE S256 required.", status_code=400)
+        scopes = [s for s in scope_raw.split() if s]
+        if any(s != "mcp" for s in scopes):
+            return _authorize_error_html("Unsupported scope (only 'mcp' is supported).", status_code=400)
+        if not _is_valid_resource(req, resource):
+            return _authorize_error_html("Invalid OAuth resource indicator.", status_code=400)
 
         parsed_ru = urllib.parse.urlparse(redirect_uri)
-        redirect_origin = f"{parsed_ru.scheme}://{parsed_ru.netloc}"
-        csrf = _sign_csrf(
-            _auth_secret(app_mod),
+        redirect_origin = f"{parsed_ru.scheme.lower()}://{parsed_ru.netloc.lower()}"
+        csrf_nonce = secrets.token_urlsafe(24)
+        csrf = sign_json_token(
+            _auth_secret(),
             {
+                "nonce": csrf_nonce,
                 "client_id": client_id,
                 "client_name": client_row["client_name"],
                 "redirect_uri": redirect_uri,
@@ -405,31 +482,47 @@ async def handle_authorize(app_mod: Any, request: Any) -> Response:
                 "exp": time.time() + CSRF_TTL_SECONDS,
             },
         )
-        return _render_authorize_html(
+        resp = _render_authorize_html(
             client_name=client_row["client_name"],
             redirect_host=parsed_ru.netloc,
             csrf_token=csrf,
             redirect_origin=redirect_origin,
         )
+        resp.set_cookie(
+            key=CSRF_COOKIE_NAME,
+            value=csrf_nonce,
+            max_age=CSRF_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=is_https_request(req),
+            path="/oauth/authorize",
+        )
+        return resp
 
     # POST consent submission
-    client_ip = app_mod._get_client_ip(request)
-    if not app_mod._check_rate_limit(client_ip, "oauth_authorize", 20, 300.0):
-        return HTMLResponse("Too many authorization attempts. Please wait a few minutes.", status_code=429)
+    client_ip = get_client_ip(req)
+    if not check_rate_limit(client_ip, "oauth_authorize", 20, 300.0):
+        return _authorize_error_html("Too many authorization attempts. Please wait a few minutes.", status_code=429)
 
-    form = await request.form()
+    form = await req.form()
     csrf_tok = str(form.get("csrf") or "")
-    ctx = _verify_csrf(_auth_secret(app_mod), csrf_tok)
-    if not ctx:
-        return HTMLResponse("Authorization session expired. Close this window and retry from the AI app.", status_code=400)
+    ctx = verify_json_token(_auth_secret(), csrf_tok)
+    cookie_nonce = str(req.cookies.get(CSRF_COOKIE_NAME) or "")
+    if not ctx or not cookie_nonce or not hmac.compare_digest(cookie_nonce, str(ctx.get("nonce") or "")):
+        return _authorize_error_html("Authorization session expired or invalid. Close this window and retry from the AI app.", status_code=400)
 
     redirect_uri = str(ctx["redirect_uri"])
     state = str(ctx.get("state") or "")
     parsed_ru = urllib.parse.urlparse(redirect_uri)
-    redirect_origin = f"{parsed_ru.scheme}://{parsed_ru.netloc}"
+    redirect_origin = f"{parsed_ru.scheme.lower()}://{parsed_ru.netloc.lower()}"
     action = str(form.get("action") or "approve")
     if action == "deny":
-        return RedirectResponse(_append_query_params(redirect_uri, {"error": "access_denied", "state": state}), status_code=302)
+        deny_params = {"error": "access_denied"}
+        if state:
+            deny_params["state"] = state
+        resp = RedirectResponse(_append_query_params(redirect_uri, deny_params), status_code=302)
+        resp.delete_cookie(CSRF_COOKIE_NAME, path="/oauth/authorize")
+        return resp
 
     email = str(form.get("email") or "").strip()
     password = str(form.get("password") or "")
@@ -443,8 +536,21 @@ async def handle_authorize(app_mod: Any, request: Any) -> Response:
             redirect_origin=redirect_origin,
         )
 
+    norm_email = email.lower()
+    if not check_rate_limit(norm_email, "oauth_authorize_email", 10, 300.0):
+        return _render_authorize_html(
+            client_name=ctx["client_name"],
+            redirect_host=parsed_ru.netloc,
+            csrf_token=csrf_tok,
+            error_msg="Too many sign-in attempts for this account. Please wait a few minutes.",
+            prefill_email=email,
+            redirect_origin=redirect_origin,
+        )
+
     try:
-        user_obj, _session_tok = await run_in_threadpool(app_mod.AUTH_SERVICE.authenticate_login, email, password)
+        user_obj, _session_tok = await run_in_threadpool(
+            lambda: runtime.auth_service.authenticate_login(email, password, issue_session=False)
+        )
     except AuthError as exc:
         return _render_authorize_html(
             client_name=ctx["client_name"],
@@ -460,8 +566,8 @@ async def handle_authorize(app_mod: Any, request: Any) -> Response:
     now = time.time()
 
     def _save_code() -> None:
-        app_mod.DB.execute("DELETE FROM oauth_codes WHERE expires_at <= ?", (now,))
-        app_mod.DB.execute(
+        runtime.db.execute("DELETE FROM oauth_codes WHERE expires_at <= ?", (now,))
+        runtime.db.execute(
             """
             INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, scope, resource, expires_at, used)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -480,44 +586,53 @@ async def handle_authorize(app_mod: Any, request: Any) -> Response:
         )
 
     await run_in_threadpool(_save_code)
-    return RedirectResponse(
-        _append_query_params(redirect_uri, {"code": raw_code, "state": state}),
+    ok_params = {"code": raw_code}
+    if state:
+        ok_params["state"] = state
+    resp = RedirectResponse(
+        _append_query_params(redirect_uri, ok_params),
         status_code=302,
     )
+    resp.delete_cookie(CSRF_COOKIE_NAME, path="/oauth/authorize")
+    return resp
 
 
-async def handle_token(app_mod: Any, request: Any) -> Response:
-    if request.method == "OPTIONS":
+async def handle_token(req_or_app: Any, request: Any = None) -> Response:
+    req = _unwrap_request(req_or_app, request)
+    if req.method == "OPTIONS":
         return Response(status_code=204, headers=OAUTH_CORS_HEADERS)
-    client_ip = app_mod._get_client_ip(request)
-    if not app_mod._check_rate_limit(client_ip, "oauth_token", 60, 300.0):
+    client_ip = get_client_ip(req)
+    if not check_rate_limit(client_ip, "oauth_token", 60, 300.0):
         return _oauth_error_response("slow_down", "Too many token requests.", 429)
-    if not app_mod.AUTH_SERVICE.is_ready():
+    if not runtime.auth_service.is_ready():
         return _oauth_error_response("server_error", "Auth service not configured.", 503)
 
-    ctype = request.headers.get("content-type", "").lower()
+    ctype = req.headers.get("content-type", "").lower()
     if "application/json" in ctype:
         try:
-            body = await request.json()
+            body = await req.json()
             params = {str(k): str(v) for k, v in body.items()} if isinstance(body, dict) else {}
         except Exception:
             return _oauth_error_response("invalid_request", "Invalid JSON body.", 400)
     else:
-        form = await request.form()
+        form = await req.form()
         params = {str(k): str(v) for k, v in form.items()}
 
     grant_type = params.get("grant_type", "").strip()
     client_id = params.get("client_id", "").strip()
-    auth_hdr = request.headers.get("authorization", "").strip()
-    if not client_id and auth_hdr.lower().startswith("basic "):
+    auth_hdr = req.headers.get("authorization", "").strip()
+    if auth_hdr.lower().startswith("basic "):
         try:
             decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
-            client_id = decoded.split(":", 1)[0]
+            basic_cid = decoded.split(":", 1)[0]
+            if client_id and client_id != basic_cid:
+                return _oauth_error_response("invalid_client", "Conflicting client_id in request.", 401)
+            client_id = basic_cid
         except Exception:
             return _oauth_error_response("invalid_client", "Invalid Basic authorization header.", 401)
 
-    client_row = await run_in_threadpool(_lookup_client, app_mod, client_id)
-    if not client_row or not _verify_client_secret(client_row, request, params):
+    client_row = await run_in_threadpool(_lookup_client, client_id)
+    if not client_row or not _verify_client_secret(client_row, req, params):
         return _oauth_error_response("invalid_client", "Client authentication failed.", 401)
 
     now = time.time()
@@ -532,44 +647,106 @@ async def handle_token(app_mod: Any, request: Any) -> Response:
         code_hash = _sha256_hex(raw_code)
 
         def _exchange() -> tuple[dict[str, Any] | None, str]:
-            row = app_mod.DB.fetchone(
-                """
-                SELECT code_hash, client_id, user_id, redirect_uri, code_challenge, scope, expires_at, used
-                FROM oauth_codes WHERE code_hash = ? LIMIT 1
-                """,
-                (code_hash,),
-            )
-            if not row:
-                return None, "Invalid authorization code."
-            if bool(row.get("used")) or float(row["expires_at"]) <= now:
-                return None, "Authorization code expired or already used."
-            if row["client_id"] != client_id:
-                return None, "Authorization code client mismatch."
-            if redirect_uri and row["redirect_uri"] != redirect_uri:
-                return None, "redirect_uri mismatch."
-            if not re.match(r"^[A-Za-z0-9\-._~]{43,128}$", code_verifier):
-                return None, "Invalid PKCE code_verifier."
-            if not hmac.compare_digest(_pkce_s256_challenge(code_verifier), str(row["code_challenge"])):
-                return None, "PKCE verification failed."
-            app_mod.DB.execute("UPDATE oauth_codes SET used = ? WHERE code_hash = ?", (True, code_hash))
+            with runtime.db.connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        """
+                        SELECT code_hash, client_id, user_id, redirect_uri, code_challenge, scope, resource, expires_at, used
+                        FROM oauth_codes WHERE code_hash = ? LIMIT 1
+                        """
+                    ),
+                    (code_hash,),
+                )
+                row_raw = cur.fetchone()
+                row = runtime.db._row_to_dict(cur, row_raw) if row_raw else None
+                if not row:
+                    cur.close()
+                    return None, "Invalid authorization code."
+                if bool(row.get("used")) or float(row["expires_at"]) <= now:
+                    cur.close()
+                    return None, "Authorization code expired or already used."
+                if row["client_id"] != client_id:
+                    cur.close()
+                    return None, "Authorization code client mismatch."
+                if row["redirect_uri"] != redirect_uri:
+                    cur.close()
+                    return None, "redirect_uri mismatch."
+                if not re.match(r"^[A-Za-z0-9\-._~]{43,128}$", code_verifier):
+                    cur.close()
+                    return None, "Invalid PKCE code_verifier."
+                if not hmac.compare_digest(_pkce_s256_challenge(code_verifier), str(row["code_challenge"])):
+                    cur.close()
+                    return None, "PKCE verification failed."
+                if not _is_valid_resource(req, str(row.get("resource") or "")):
+                    cur.close()
+                    return None, "Invalid authorization resource indicator."
 
-            label = f"OAuth: {client_row['client_name']}"[:64]
-            mcp_tok = app_mod.AUTH_SERVICE.create_mcp_token(row["user_id"], label=label)
-            raw_rt = f"lfc_rt_{secrets.token_urlsafe(32)}"
-            app_mod.DB.execute(
-                """
-                INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, mcp_token_id, scope, created_at, expires_at, revoked)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (_sha256_hex(raw_rt), client_id, row["user_id"], mcp_tok["id"], "mcp", now, now + OAUTH_REFRESH_TTL_SECONDS, False),
-            )
-            return {
-                "access_token": mcp_tok["token"],
-                "token_type": "Bearer",
-                "expires_in": OAUTH_ACCESS_TTL_SECONDS,
-                "refresh_token": raw_rt,
-                "scope": "mcp",
-            }, ""
+                # Check active token cap BEFORE consuming code
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        "SELECT COUNT(*) AS cnt FROM mcp_tokens WHERE user_id = ? AND revoked = ? AND (expires_at IS NULL OR expires_at > ?)"
+                    ),
+                    (row["user_id"], False, now),
+                )
+                cnt_raw = cur.fetchone()
+                cnt_val = int(runtime.db._row_to_dict(cur, cnt_raw)["cnt"]) if cnt_raw else 0
+                if cnt_val >= 10:
+                    cur.close()
+                    raise AuthError("Maximum of 10 active MCP tokens reached. Revoke an unused token first.", status_code=400)
+
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        "UPDATE oauth_codes SET used = ? WHERE code_hash = ? AND used = ? AND expires_at > ?"
+                    ),
+                    (True, code_hash, False, now),
+                )
+                if cur.rowcount != 1:
+                    cur.close()
+                    return None, "Authorization code expired or already used."
+
+                label = f"OAuth: {client_row['client_name']}"[:64]
+                clean_label = re.sub(r"[\x00-\x1f\x7f]", "", label).strip()[:64] or "MCP Client"
+                raw_access = f"lfc_mcp_{secrets.token_urlsafe(32)}"
+                access_id = secrets.token_urlsafe(12)
+                access_exp = now + OAUTH_ACCESS_TTL_SECONDS
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        """
+                        INSERT INTO mcp_tokens (id, user_id, label, token_prefix, token_hash, created_at, last_used_at, expires_at, revoked)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """
+                    ),
+                    (
+                        access_id,
+                        row["user_id"],
+                        clean_label,
+                        raw_access[:16],
+                        runtime.auth_service._hash_token(raw_access),
+                        now,
+                        None,
+                        access_exp,
+                        False,
+                    ),
+                )
+                raw_rt = f"lfc_rt_{secrets.token_urlsafe(32)}"
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        """
+                        INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, mcp_token_id, scope, created_at, expires_at, revoked)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """
+                    ),
+                    (_sha256_hex(raw_rt), client_id, row["user_id"], access_id, "mcp", now, now + OAUTH_REFRESH_TTL_SECONDS, False),
+                )
+                cur.close()
+                return {
+                    "access_token": raw_access,
+                    "token_type": "Bearer",
+                    "expires_in": OAUTH_ACCESS_TTL_SECONDS,
+                    "refresh_token": raw_rt,
+                    "scope": "mcp",
+                }, ""
 
         try:
             tok_resp, err = await run_in_threadpool(_exchange)
@@ -586,36 +763,99 @@ async def handle_token(app_mod: Any, request: Any) -> Response:
         rt_hash = _sha256_hex(raw_rt)
 
         def _refresh() -> tuple[dict[str, Any] | None, str]:
-            row = app_mod.DB.fetchone(
-                """
-                SELECT r.token_hash, r.client_id, r.user_id, r.mcp_token_id, r.expires_at, r.revoked,
-                       m.revoked AS mcp_revoked
-                FROM oauth_refresh_tokens r
-                JOIN mcp_tokens m ON m.id = r.mcp_token_id
-                WHERE r.token_hash = ?
-                LIMIT 1
-                """,
-                (rt_hash,),
-            )
-            if not row or bool(row.get("revoked")) or bool(row.get("mcp_revoked")) or float(row["expires_at"]) <= now:
-                return None, "Refresh token invalid, expired, or revoked."
-            if row["client_id"] != client_id:
-                return None, "Refresh token client mismatch."
+            revoked_user_id = ""
+            revoked_mcp_id = ""
+            with runtime.db.connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        """
+                        SELECT r.token_hash, r.client_id, r.user_id, r.mcp_token_id, r.expires_at, r.revoked,
+                               m.revoked AS mcp_revoked
+                        FROM oauth_refresh_tokens r
+                        JOIN mcp_tokens m ON m.id = r.mcp_token_id
+                        WHERE r.token_hash = ?
+                        LIMIT 1
+                        """
+                    ),
+                    (rt_hash,),
+                )
+                row_raw = cur.fetchone()
+                row = runtime.db._row_to_dict(cur, row_raw) if row_raw else None
+                if not row or bool(row.get("revoked")) or bool(row.get("mcp_revoked")) or float(row["expires_at"]) <= now:
+                    cur.close()
+                    return None, "Refresh token invalid, expired, or revoked."
+                if row["client_id"] != client_id:
+                    cur.close()
+                    return None, "Refresh token client mismatch."
 
-            app_mod.DB.execute("UPDATE oauth_refresh_tokens SET revoked = ? WHERE token_hash = ?", (True, rt_hash))
-            app_mod.AUTH_SERVICE.revoke_mcp_token(row["user_id"], row["mcp_token_id"])
-            label = f"OAuth: {client_row['client_name']}"[:64]
-            new_tok = app_mod.AUTH_SERVICE.create_mcp_token(row["user_id"], label=label)
-            new_rt = f"lfc_rt_{secrets.token_urlsafe(32)}"
-            app_mod.DB.execute(
-                """
-                INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, mcp_token_id, scope, created_at, expires_at, revoked)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (_sha256_hex(new_rt), client_id, row["user_id"], new_tok["id"], "mcp", now, now + OAUTH_REFRESH_TTL_SECONDS, False),
-            )
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        "UPDATE oauth_refresh_tokens SET revoked = ? WHERE token_hash = ? AND revoked = ? AND expires_at > ?"
+                    ),
+                    (True, rt_hash, False, now),
+                )
+                if cur.rowcount != 1:
+                    cur.close()
+                    return None, "Refresh token invalid, expired, or revoked."
+
+                revoked_user_id = str(row["user_id"])
+                revoked_mcp_id = str(row["mcp_token_id"])
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        "UPDATE mcp_tokens SET revoked = ? WHERE id = ? AND user_id = ?"
+                    ),
+                    (True, revoked_mcp_id, revoked_user_id),
+                )
+
+                label = f"OAuth: {client_row['client_name']}"[:64]
+                clean_label = re.sub(r"[\x00-\x1f\x7f]", "", label).strip()[:64] or "MCP Client"
+                raw_access = f"lfc_mcp_{secrets.token_urlsafe(32)}"
+                access_id = secrets.token_urlsafe(12)
+                access_exp = now + OAUTH_ACCESS_TTL_SECONDS
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        """
+                        INSERT INTO mcp_tokens (id, user_id, label, token_prefix, token_hash, created_at, last_used_at, expires_at, revoked)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """
+                    ),
+                    (
+                        access_id,
+                        revoked_user_id,
+                        clean_label,
+                        raw_access[:16],
+                        runtime.auth_service._hash_token(raw_access),
+                        now,
+                        None,
+                        access_exp,
+                        False,
+                    ),
+                )
+                new_rt = f"lfc_rt_{secrets.token_urlsafe(32)}"
+                cur.execute(
+                    runtime.db._adapt_sql(
+                        """
+                        INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, mcp_token_id, scope, created_at, expires_at, revoked)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """
+                    ),
+                    (_sha256_hex(new_rt), client_id, revoked_user_id, access_id, "mcp", now, now + OAUTH_REFRESH_TTL_SECONDS, False),
+                )
+                cur.close()
+
+            with runtime.auth_service._session_cache_lock:
+                runtime.auth_service._user_invalidated_mono[revoked_user_id] = max(
+                    runtime.auth_service._user_invalidated_mono.get(revoked_user_id, 0.0),
+                    time.monotonic(),
+                )
+            with runtime.auth_service._mcp_token_cache_lock:
+                stale = [k for k, v in runtime.auth_service._mcp_token_cache.items() if v[1] == revoked_mcp_id]
+                for k in stale:
+                    runtime.auth_service._mcp_token_cache.pop(k, None)
+
             return {
-                "access_token": new_tok["token"],
+                "access_token": raw_access,
                 "token_type": "Bearer",
                 "expires_in": OAUTH_ACCESS_TTL_SECONDS,
                 "refresh_token": new_rt,

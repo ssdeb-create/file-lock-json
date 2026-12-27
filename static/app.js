@@ -28,6 +28,9 @@
   let sessionInitPromise = null;
   let ticketWs = null;
   let wsPingTimer = null;
+  let wsRetryTimer = null;
+  let wsRetryDelay = 1500;
+  let activeRunXhr = null;
   let currentBundleUrl = null;
   let currentBundleName = "batch_files.zip";
   let currentResultData = null;
@@ -60,6 +63,12 @@
   const forgotPwCancelBtn = document.getElementById("forgotPwCancelBtn");
   const forgotEmailInput = document.getElementById("forgotEmailInput");
   const forgotSubmitBtn = document.getElementById("forgotSubmitBtn");
+  const resetCodeInput = document.getElementById("resetCodeInput");
+  const resetNewPwInput = document.getElementById("resetNewPwInput");
+  const resetPwToggle = document.getElementById("resetPwToggle");
+  const resetConfirmPwInput = document.getElementById("resetConfirmPwInput");
+  const resetSubmitBtn = document.getElementById("resetSubmitBtn");
+  let pendingResetToken = "";
 
   const registerForm = document.getElementById("registerForm");
   const regEmailInput = document.getElementById("regEmailInput");
@@ -118,7 +127,7 @@
   const tabBtns = document.querySelectorAll(".tab-btn");
   const fmtPills = document.querySelectorAll(".fmt-pill");
   const mergeFmtPills = document.querySelectorAll(".merge-fmt-pill");
-  const subTabBtns = document.querySelectorAll(".sub-tab-btn");
+  const subTabBtns = document.querySelectorAll("#compressPanel .sub-tab-btn[data-cmode]");
   const presetCards = document.querySelectorAll(".preset-card");
   const expandSubTabBtns = document.querySelectorAll(".expand-sub-tab-btn");
   const expandPresetCards = document.querySelectorAll(".expand-preset-card");
@@ -141,6 +150,7 @@
   const maxDimSelect = document.getElementById("maxDimSelect");
   const targetSizeInput = document.getElementById("targetSizeInput");
   const targetUnitSelect = document.getElementById("targetUnitSelect");
+  const allowRasterizeToggle = document.getElementById("allowRasterizeToggle");
   const chipBtns = document.querySelectorAll(".chip-btn");
 
   const expandExactBox = document.getElementById("expandExactBox");
@@ -225,6 +235,9 @@
   const shareRevokeBtn = document.getElementById("shareRevokeBtn");
 
   const runBtn = document.getElementById("runBtn");
+  const cancelRunBtn = document.getElementById("cancelRunBtn");
+  const uploadProgressWrap = document.getElementById("uploadProgressWrap");
+  const uploadProgressBar = document.getElementById("uploadProgressBar");
   const errorBox = document.getElementById("errorBox");
   const resultsCard = document.getElementById("resultsCard");
   const resultsTitle = document.getElementById("resultsTitle");
@@ -391,10 +404,13 @@
   }
 
   function bindPwToggle(btn, input) {
+    btn.setAttribute("aria-pressed", "false");
     btn.addEventListener("click", () => {
       const show = input.type === "password";
       input.type = show ? "text" : "password";
       btn.textContent = show ? "Hide" : "Show";
+      btn.setAttribute("aria-pressed", show ? "true" : "false");
+      btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
     });
   }
 
@@ -488,6 +504,21 @@
 
   async function handleEmailTokenInUrl() {
     const params = new URLSearchParams(window.location.search);
+    const resetTok = params.get("reset_token");
+    if (resetTok) {
+      try {
+        window.history.replaceState({}, "", window.location.pathname);
+      } catch {}
+      sessionStorage.removeItem("lfc_guest");
+      authGateCard.classList.remove("hidden");
+      switchAuthMode("login");
+      pendingResetToken = resetTok;
+      if (forgotPwBox) forgotPwBox.classList.remove("hidden");
+      if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.add("hidden");
+      showAuthNotice("Enter a new 16+ character password below to complete your reset.");
+      setTimeout(() => resetNewPwInput?.focus(), 0);
+      return true;
+    }
     const token = params.get("verify_token");
     if (!token) return false;
     try {
@@ -701,7 +732,7 @@
       flDesc.textContent = isPdf
         ? "Encrypts with native AES-256 PDF password protection. Opens in any PDF reader."
         : "Encrypts with AES-256-GCM (.locked). Unlock anytime via Unlock file.";
-      flPasswordInput.placeholder = "4+ characters";
+      flPasswordInput.placeholder = "8+ characters";
       flPasswordInput.autocomplete = "new-password";
       flConfirmWrap.classList.remove("hidden");
       flSubmitBtn.textContent = "Set password & Lock";
@@ -710,6 +741,8 @@
     flConfirmInput.value = "";
     flPasswordInput.type = "password";
     flPwToggle.textContent = "Show";
+    flPwToggle.setAttribute("aria-pressed", "false");
+    flPwToggle.setAttribute("aria-label", "Show password");
     clearFileLockAlerts();
     flSubmitBtn.disabled = false;
     fileLockDialog.showModal();
@@ -735,8 +768,8 @@
           return;
         }
       } else {
-        if (pw.length < 4) {
-          flErrorBox.textContent = "Choose a password of at least 4 characters.";
+        if (pw.length < 8) {
+          flErrorBox.textContent = "Choose a password of at least 8 characters.";
           flErrorBox.classList.remove("hidden");
           return;
         }
@@ -769,6 +802,8 @@
       ufPasswordInput.value = "";
       ufPasswordInput.type = "password";
       ufPwToggle.textContent = "Show";
+      ufPwToggle.setAttribute("aria-pressed", "false");
+      ufPwToggle.setAttribute("aria-label", "Show password");
       ufSubmitBtn.disabled = false;
       ufSubmitBtn.textContent = "Unlock & Download";
       unlockFileDialog.showModal();
@@ -1076,6 +1111,10 @@
   }
 
   function closeTicketWebSocket() {
+    if (wsRetryTimer) {
+      clearTimeout(wsRetryTimer);
+      wsRetryTimer = null;
+    }
     if (wsPingTimer) {
       clearInterval(wsPingTimer);
       wsPingTimer = null;
@@ -1092,10 +1131,19 @@
   function connectTicketWebSocket() {
     if (!tabSessionId || !tabSessionToken || window.location.protocol === "file:") return;
     if (ticketWs && (ticketWs.readyState === WebSocket.OPEN || ticketWs.readyState === WebSocket.CONNECTING)) return;
+    if (wsRetryTimer) {
+      clearTimeout(wsRetryTimer);
+      wsRetryTimer = null;
+    }
     try {
       const ws = new WebSocket(`${wsBaseUrl()}/api/ws/ticket`);
       ticketWs = ws;
       ws.addEventListener("open", () => {
+        if (ticketWs !== ws) {
+          try { ws.close(1000, "superseded"); } catch {}
+          return;
+        }
+        wsRetryDelay = 1500;
         if (!tabSessionId || !tabSessionToken) {
           ws.close(1000, "no_session");
           return;
@@ -1119,11 +1167,21 @@
         } catch {}
       });
       ws.addEventListener("close", () => {
-        if (wsPingTimer) {
-          clearInterval(wsPingTimer);
-          wsPingTimer = null;
+        if (ticketWs === ws) {
+          if (wsPingTimer) {
+            clearInterval(wsPingTimer);
+            wsPingTimer = null;
+          }
+          ticketWs = null;
+          if (tabSessionId && tabSessionToken && document.visibilityState === "visible") {
+            const delay = wsRetryDelay;
+            wsRetryDelay = Math.min(30000, Math.round(wsRetryDelay * 1.8));
+            wsRetryTimer = setTimeout(() => {
+              wsRetryTimer = null;
+              connectTicketWebSocket();
+            }, delay);
+          }
         }
-        if (ticketWs === ws) ticketWs = null;
       });
       ws.addEventListener("error", () => {
         // Fallback HTTP heartbeat remains active if WS blocked
@@ -1169,9 +1227,13 @@
         cache: "no-store",
       });
       if (res.status === 401) {
+        const hadResults = !resultsCard.classList.contains("hidden");
         tabSessionId = null;
         tabSessionToken = null;
         closeTicketWebSocket();
+        if (hadResults && !currentUser) {
+          showError("Your temporary guest session expired for privacy. Re-process your files to download again.");
+        }
       } else if (res.ok) {
         connectTicketWebSocket();
       }
@@ -1216,6 +1278,7 @@
   async function wipeAllNow() {
     currentResultData = null;
     clearResultsNotice();
+    clearScanPages();
     if (currentUser) {
       filesQueue = [];
       vaultFilesQueue = [];
@@ -1395,8 +1458,12 @@
         cache: "no-store",
       });
       if (!res.ok) throw new Error("unhealthy");
+      await res.json().catch(() => ({}));
       if (errorBox.textContent === BACKEND_MISSING_MSG) clearError();
-      await ensureSession();
+      const guestActive = sessionStorage.getItem("lfc_guest") === "1";
+      if (currentUser || guestActive) {
+        await ensureSession();
+      }
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
       return true;
     } catch {
@@ -1428,10 +1495,11 @@
   }
 
   function updateContextualOptions() {
-    const exts = filesQueue.map((f) => getExt(f.name));
-    const allImages = filesQueue.length > 1 && exts.every((e) => IMAGE_EXTS.has(e));
-    const hasImages = filesQueue.length === 0 || exts.some((e) => IMAGE_EXTS.has(e));
-    const hasDocsOrPdf = filesQueue.length === 0 || exts.some((e) => e === "pdf" || e === "doc" || e === "docx");
+    const combinedNames = [...filesQueue, ...vaultFilesQueue];
+    const exts = combinedNames.map((f) => getExt(f.name));
+    const allImages = combinedNames.length > 1 && exts.every((e) => IMAGE_EXTS.has(e));
+    const hasImages = combinedNames.length === 0 || exts.some((e) => IMAGE_EXTS.has(e));
+    const hasDocsOrPdf = combinedNames.length === 0 || exts.some((e) => e === "pdf" || e === "doc" || e === "docx");
 
     const showMerge = allImages && (selectedFormat === "pdf" || selectedFormat === "doc" || selectedFormat === "docx");
     mergeWrap.classList.toggle("hidden", !showMerge);
@@ -1451,7 +1519,7 @@
     mergePdfOpts.classList.toggle("hidden", !(isMergePdf && hasImages));
     mergeDocOpts.classList.toggle("hidden", !isMergeDoc);
 
-    const hasPdf = filesQueue.length === 0 || exts.includes("pdf");
+    const hasPdf = combinedNames.length === 0 || exts.includes("pdf");
     expandPdfRasterWrap.classList.toggle("hidden", !hasPdf);
 
     if (isMergePdf) {
@@ -1475,6 +1543,9 @@
     const total = totalQueuedCount();
     fileQueueWrap.classList.toggle("hidden", total === 0);
     queueCount.textContent = `${total} file${total === 1 ? "" : "s"} selected`;
+
+    const vaultLis = [];
+    const localLis = [];
 
     vaultFilesQueue.forEach((vf, idx) => {
       const ext = getExt(vf.name);
@@ -1507,6 +1578,31 @@
       sizeSpan.textContent = fmtBytes(vf.size || 0);
       right.appendChild(sizeSpan);
 
+      if (vaultFilesQueue.length > 1) {
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "order-btn";
+        upBtn.title = "Move up";
+        upBtn.textContent = "↑";
+        upBtn.disabled = idx === 0;
+        upBtn.addEventListener("click", () => {
+          [vaultFilesQueue[idx - 1], vaultFilesQueue[idx]] = [vaultFilesQueue[idx], vaultFilesQueue[idx - 1]];
+          renderQueue();
+        });
+        const dnBtn = document.createElement("button");
+        dnBtn.type = "button";
+        dnBtn.className = "order-btn";
+        dnBtn.title = "Move down";
+        dnBtn.textContent = "↓";
+        dnBtn.disabled = idx === vaultFilesQueue.length - 1;
+        dnBtn.addEventListener("click", () => {
+          [vaultFilesQueue[idx + 1], vaultFilesQueue[idx]] = [vaultFilesQueue[idx], vaultFilesQueue[idx + 1]];
+          renderQueue();
+        });
+        right.appendChild(upBtn);
+        right.appendChild(dnBtn);
+      }
+
       const rem = document.createElement("button");
       rem.type = "button";
       rem.className = "remove-btn";
@@ -1519,7 +1615,7 @@
       right.appendChild(rem);
       li.appendChild(meta);
       li.appendChild(right);
-      fileList.appendChild(li);
+      vaultLis.push(li);
     });
 
     filesQueue.forEach((file, idx) => {
@@ -1590,8 +1686,12 @@
       right.appendChild(rem);
       li.appendChild(meta);
       li.appendChild(right);
-      fileList.appendChild(li);
+      localLis.push(li);
     });
+
+    // Append local uploads before Vault files to match backend merge/processing order
+    localLis.forEach((li) => fileList.appendChild(li));
+    vaultLis.forEach((li) => fileList.appendChild(li));
 
     updateContextualOptions();
     updateRunButton();
@@ -1948,7 +2048,11 @@
   subTabBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       compressMethod = btn.dataset.cmode;
-      subTabBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      subTabBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
       presetCompBox.classList.toggle("hidden", compressMethod !== "preset");
       targetSizeBox.classList.toggle("hidden", compressMethod !== "target_size");
       updateRunButton();
@@ -2113,18 +2217,19 @@
   }
 
   async function fetchShareFileObject() {
-    if (!activeShareTarget) return null;
-    if (activeShareTarget.preparedFile) return activeShareTarget.preparedFile;
-    const targetUrl = activeShareTarget.isHistoryUrl ? activeShareTarget.downloadUrl : directUrl(activeShareTarget.downloadUrl);
+    const snap = activeShareTarget;
+    if (!snap) return null;
+    if (snap.preparedFile) return snap.preparedFile;
+    const targetUrl = snap.isHistoryUrl ? snap.downloadUrl : directUrl(snap.downloadUrl);
     const res = await fetch(targetUrl, {
       method: "GET",
-      headers: activeShareTarget.isHistoryUrl ? { "X-Requested-With": "LocalFileStudio" } : authHeaders(),
+      headers: snap.isHistoryUrl ? { "X-Requested-With": "LocalFileStudio" } : authHeaders(),
       cache: "no-store",
     });
     if (!res.ok) throw new Error("Could not prepare the file for sharing.");
     const blob = await res.blob();
-    const fileObj = new File([blob], activeShareTarget.filename, { type: blob.type || "application/octet-stream" });
-    activeShareTarget.preparedFile = fileObj;
+    const fileObj = new File([blob], snap.filename, { type: blob.type || "application/octet-stream" });
+    snap.preparedFile = fileObj;
     return fileObj;
   }
 
@@ -2441,7 +2546,8 @@
 
   if (shareEmailSendBtn) {
     shareEmailSendBtn.addEventListener("click", async () => {
-      if (!activeShareTarget?.fileId) return;
+      const snap = activeShareTarget;
+      if (!snap?.fileId) return;
       const recipient = (shareEmailInput.value || "").trim();
       if (!recipient) {
         showShareError("Enter a recipient email address first.");
@@ -2454,21 +2560,25 @@
         const { res, data } = await apiJson("/api/share/email", {
           method: "POST",
           body: JSON.stringify({
-            file_id: activeShareTarget.fileId,
-            is_vault_file: Boolean(activeShareTarget.isVaultFile),
+            file_id: snap.fileId,
+            is_vault_file: Boolean(snap.isVaultFile),
             recipient,
             note: (shareEmailNoteInput.value || "").trim(),
           }),
         });
         if (!res.ok) throw new Error(data.error || "Could not send share email.");
-        activeShareTarget.shareId = data.share_id;
-        activeShareTarget.shareUrl = data.share_url;
-        shareLinkInput.value = data.share_url;
-        shareCopyLinkBtn.classList.remove("hidden");
-        shareRevokeBtn.classList.remove("hidden");
-        showShareNotice(data.message || `Download link sent to ${recipient}.`);
+        snap.shareId = data.share_id;
+        snap.shareUrl = data.share_url;
+        if (activeShareTarget === snap) {
+          shareLinkInput.value = data.share_url;
+          shareCopyLinkBtn.classList.remove("hidden");
+          shareRevokeBtn.classList.remove("hidden");
+          showShareNotice(data.message || `Download link sent to ${recipient}.`);
+        }
       } catch (err) {
-        showShareError(err?.message || "Could not send share email.");
+        if (activeShareTarget === snap) {
+          showShareError(err?.message || "Could not send share email.");
+        }
       } finally {
         shareEmailSendBtn.disabled = false;
         shareEmailSendBtn.textContent = "Send email";
@@ -2680,6 +2790,9 @@
           }
           fd.append("target_size", String(val));
           fd.append("target_unit", targetUnitSelect.value);
+          if (allowRasterizeToggle && allowRasterizeToggle.checked) {
+            fd.append("allow_rasterize", "true");
+          }
         } else {
           const useCustom = customModeToggle.checked;
           fd.append("preset", useCustom ? "custom" : selectedPreset);
@@ -2724,58 +2837,97 @@
       await ensureSession();
 
       const extraHeaders = {};
-      if (DIRECT_BACKEND && currentUser) {
-        try {
-          const tokRes = await fetch("/api/auth/upload-token", {
-            method: "GET",
-            headers: { "X-Requested-With": "LocalFileStudio" },
-            cache: "no-store",
-          });
-          if (tokRes.ok) {
-            const tokData = await tokRes.json();
-            if (tokData.upload_token) {
-              extraHeaders["X-Upload-Auth"] = tokData.upload_token;
-            }
-          }
-        } catch {}
+      if (DIRECT_BACKEND && currentUser && window.LFCAppBridge?.getUploadToken) {
+        const tok = await window.LFCAppBridge.getUploadToken();
+        if (tok) extraHeaders["X-Upload-Auth"] = tok;
       }
 
-      const res = await fetch(directUrl(endpoint), {
-        method: "POST",
-        headers: authHeaders(extraHeaders),
-        body: fd,
-        cache: "no-store",
+      const setProgress = (pct) => {
+        if (!uploadProgressWrap || !uploadProgressBar) return;
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        uploadProgressWrap.classList.remove("hidden");
+        uploadProgressWrap.setAttribute("aria-valuenow", String(clamped));
+        uploadProgressBar.style.width = `${clamped}%`;
+      };
+      if (cancelRunBtn) cancelRunBtn.classList.remove("hidden");
+      setProgress(4);
+
+      const { status, rawText } = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        activeRunXhr = xhr;
+        xhr.open("POST", directUrl(endpoint), true);
+        xhr.timeout = 180000;
+        const hdrs = authHeaders(extraHeaders);
+        Object.keys(hdrs).forEach((k) => xhr.setRequestHeader(k, hdrs[k]));
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            setProgress((ev.loaded / ev.total) * 90);
+          }
+        };
+        xhr.onload = () => {
+          setProgress(100);
+          resolve({ status: xhr.status, rawText: xhr.responseText || "" });
+        };
+        xhr.onerror = () => reject(new TypeError("Failed to fetch"));
+        xhr.ontimeout = () => reject(new Error("Request timed out. Try fewer or smaller files."));
+        xhr.onabort = () => reject(Object.assign(new Error("Processing cancelled."), { name: "AbortError" }));
+        xhr.send(fd);
       });
-      const rawText = await res.text();
+      activeRunXhr = null;
+
       let data = {};
       try {
         data = JSON.parse(rawText);
       } catch {
-        throw new Error(res.ok ? "Invalid server response." : `Server error (${res.status}).`);
+        throw new Error(status >= 200 && status < 300 ? "Invalid server response." : `Server error (${status}).`);
       }
-      if (res.status === 401) {
-        tabSessionId = null;
-        tabSessionToken = null;
-        await ensureSession();
-        throw new Error("Session was wiped or expired. Please click Run again.");
+      if (status === 401) {
+        const errText = String(data.error || "");
+        if (/session|ticket|wiped|missing/i.test(errText) && !/sign in|vault|upload/i.test(errText)) {
+          tabSessionId = null;
+          tabSessionToken = null;
+          closeTicketWebSocket();
+          await ensureSession();
+          throw new Error("Session was wiped or expired. Please click Run again.");
+        }
+        window.LFCAppBridge?.clearUploadToken?.();
+        throw new Error(errText || "Authorization failed. Please sign in and try again.");
       }
-      if (!res.ok) {
+      if (status < 200 || status >= 300) {
         throw new Error(data.error || "Processing failed.");
       }
       renderResults(data);
     } catch (err) {
+      activeRunXhr = null;
       const msg = err?.message || "";
-      if (err?.name === "TypeError" || /failed to fetch|networkerror/i.test(msg)) {
+      if (err?.name === "AbortError") {
+        showError("Cancelled.");
+      } else if (err?.name === "TypeError" || /failed to fetch|networkerror/i.test(msg)) {
         await checkBackendHealth();
         showError(BACKEND_MISSING_MSG);
       } else {
         showError(msg || "Unexpected error during processing.");
       }
     } finally {
+      activeRunXhr = null;
+      if (cancelRunBtn) cancelRunBtn.classList.add("hidden");
+      if (uploadProgressWrap) {
+        uploadProgressWrap.classList.add("hidden");
+        uploadProgressWrap.setAttribute("aria-valuenow", "0");
+      }
+      if (uploadProgressBar) uploadProgressBar.style.width = "0%";
       isBusy = false;
       updateRunButton();
     }
   });
+
+  if (cancelRunBtn) {
+    cancelRunBtn.addEventListener("click", () => {
+      if (activeRunXhr) {
+        try { activeRunXhr.abort(); } catch {}
+      }
+    });
+  }
 
   function renderResults(data, opts = {}) {
     currentResultData = data;
@@ -3118,13 +3270,24 @@
       if (mcpErrorBox) mcpErrorBox.classList.add("hidden");
       if (mcpNewTokenBox) mcpNewTokenBox.classList.add("hidden");
       if (mcpNewTokenInput) mcpNewTokenInput.value = "";
+      if (mcpJsonPreview) mcpJsonPreview.textContent = "";
       if (mcpLabelInput) mcpLabelInput.value = "";
       mcpDialog.showModal();
-      refreshMcpTokens();
+      refreshMcpTokens().catch(() => showMcpMsg(mcpErrorBox, "Could not load MCP tokens."));
+    });
+    mcpDialog.addEventListener("close", () => {
+      if (mcpNewTokenInput) mcpNewTokenInput.value = "";
+      if (mcpJsonPreview) mcpJsonPreview.textContent = "";
+      if (mcpNewTokenBox) mcpNewTokenBox.classList.add("hidden");
     });
   }
   if (mcpCloseBtn && mcpDialog) {
-    mcpCloseBtn.addEventListener("click", () => mcpDialog.close());
+    mcpCloseBtn.addEventListener("click", () => {
+      if (mcpNewTokenInput) mcpNewTokenInput.value = "";
+      if (mcpJsonPreview) mcpJsonPreview.textContent = "";
+      if (mcpNewTokenBox) mcpNewTokenBox.classList.add("hidden");
+      mcpDialog.close();
+    });
   }
   if (mcpCopyUrlBtn && mcpUrlInput) {
     mcpCopyUrlBtn.addEventListener("click", () => copyTextHelper(mcpUrlInput.value, mcpCopyUrlBtn));
@@ -3232,6 +3395,8 @@
 
   forgotPwToggleBtn.addEventListener("click", () => {
     clearAuthAlerts();
+    pendingResetToken = "";
+    if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
     if (!forgotEmailInput.value && loginEmailInput.value) {
       forgotEmailInput.value = loginEmailInput.value.trim();
     }
@@ -3240,8 +3405,11 @@
 
   forgotPwCancelBtn.addEventListener("click", () => {
     clearAuthAlerts();
+    pendingResetToken = "";
+    if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
     forgotPwBox.classList.add("hidden");
   });
+  if (resetPwToggle && resetNewPwInput) bindPwToggle(resetPwToggle, resetNewPwInput);
 
   showVerifyBtn.addEventListener("click", () => {
     clearAuthAlerts();
@@ -3273,6 +3441,7 @@
     clearAuthAlerts();
     sessionStorage.setItem("lfc_guest", "1");
     applyAuthUI(null);
+    ensureSession().catch(() => {});
   });
 
   logoutBtn.addEventListener("click", async () => {
@@ -3336,18 +3505,77 @@
         body: JSON.stringify({ email }),
       });
       if (!res.ok) {
-        if (data.code === "needs_verification") openVerifyBox(email);
-        showAuthError(data.error || "Could not send password email.");
+        showAuthError(data.error || "Could not send password reset email.");
         return;
       }
-      showAuthNotice(data.message || "Password recovery email sent.");
+      pendingResetToken = "";
+      if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
+      showAuthNotice(data.message || "Password reset email sent.");
     } catch {
-      showAuthError("Network error while sending password recovery email.");
+      showAuthError("Network error while sending password reset email.");
     } finally {
       forgotSubmitBtn.disabled = false;
-      forgotSubmitBtn.textContent = "Send Password to Mail";
+      forgotSubmitBtn.textContent = "Send reset email";
     }
   });
+
+  if (resetSubmitBtn) {
+    resetSubmitBtn.addEventListener("click", async () => {
+      clearAuthAlerts();
+      const email = forgotEmailInput.value.trim();
+      const code = resetCodeInput ? resetCodeInput.value.trim() : "";
+      const newPw = resetNewPwInput ? resetNewPwInput.value : "";
+      const confPw = resetConfirmPwInput ? resetConfirmPwInput.value : "";
+      if (!pendingResetToken && (!email || !code)) {
+        showAuthError("Enter your email and the 6-digit reset code from your inbox.");
+        return;
+      }
+      const pwValid =
+        newPw.length >= 16 &&
+        /[A-Z]/.test(newPw) &&
+        /[a-z]/.test(newPw) &&
+        /\d/.test(newPw) &&
+        /[^A-Za-z0-9]/.test(newPw);
+      if (!pwValid) {
+        showAuthError("New password must be 16+ characters with uppercase, lowercase, digit, and special character.");
+        return;
+      }
+      if (newPw !== confPw) {
+        showAuthError("New password and confirmation do not match.");
+        return;
+      }
+      resetSubmitBtn.disabled = true;
+      resetSubmitBtn.textContent = "Resetting...";
+      try {
+        const { res, data } = await apiJson("/api/auth/reset-password", {
+          method: "POST",
+          body: JSON.stringify(
+            pendingResetToken
+              ? { token: pendingResetToken, new_password: newPw }
+              : { email, code, new_password: newPw }
+          ),
+        });
+        if (!res.ok) {
+          showAuthError(data.error || "Could not reset password.");
+          return;
+        }
+        pendingResetToken = "";
+        if (resetCodeInput) {
+          resetCodeInput.value = "";
+          resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
+        }
+        if (resetNewPwInput) resetNewPwInput.value = "";
+        if (resetConfirmPwInput) resetConfirmPwInput.value = "";
+        forgotPwBox.classList.add("hidden");
+        applyAuthUI(data.user);
+      } catch {
+        showAuthError("Network error while resetting password.");
+      } finally {
+        resetSubmitBtn.disabled = false;
+        resetSubmitBtn.textContent = "Reset password & sign in";
+      }
+    });
+  }
 
   registerForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -3535,11 +3763,17 @@
     },
   };
 
-  window.addEventListener("pagehide", wipeSessionOnUnload);
-  window.addEventListener("beforeunload", wipeSessionOnUnload);
+  window.addEventListener("pagehide", (e) => {
+    stopScanCamera();
+    if (!e.persisted) wipeSessionOnUnload();
+  });
   window.addEventListener("pageshow", (e) => {
-    if (e.persisted || !tabSessionId) {
+    if (e.persisted) {
       filesQueue = [];
+      vaultFilesQueue = [];
+      clearScanPages();
+      currentResultData = null;
+      currentBundleUrl = null;
       resultsCard.classList.add("hidden");
       resultsList.replaceChildren();
       renderQueue();

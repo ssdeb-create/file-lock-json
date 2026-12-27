@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import math
 import mimetypes
 import os
 import re
@@ -12,12 +11,8 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-
-# Force strictly local, zero-database, zero-network mode before importing app.py
-os.environ["DATABASE_URL"] = ""
-os.environ["LFC_DATABASE_URL"] = ""
-os.environ["LFC_AUTH_MASTER_KEY"] = ""
 
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
@@ -25,18 +20,14 @@ if str(APP_DIR) not in sys.path:
 
 from file_lock import (  # noqa: E402
     FileLockError,
-    is_locked_container,
-    is_pdf_encrypted,
     lock_file_bytes,
     safe_rename_preserving_ext,
     sanitize_filename,
     split_filename_parts,
     unlock_file_bytes,
 )
-
-DIGILOCKER_MAX_BYTES = 10 * 1024 * 1024
-DIGILOCKER_ALLOWED_EXTS = {".pdf", ".jpg", ".jpeg", ".png"}
-SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgGbB]{0,2})\s*$")
+from lfc_core.digilocker import evaluate_digilocker_bytes  # noqa: E402
+from lfc_core.naming import fmt_bytes as _fmt_bytes, parse_size_bytes as _core_parse_size_bytes  # noqa: E402
 
 
 class CliError(Exception):
@@ -52,36 +43,11 @@ def _configure_stdio() -> None:
             pass
 
 
-def _fmt_bytes(n: int) -> str:
-    val = float(max(0, int(n)))
-    for unit in ("B", "KB", "MB", "GB"):
-        if val < 1024.0 or unit == "GB":
-            return f"{int(val)} B" if unit == "B" else f"{val:.2f} {unit}"
-        val /= 1024.0
-    return f"{int(n)} B"
-
-
 def _parse_size_bytes(raw: str) -> int:
-    m = SIZE_RE.match(str(raw or ""))
-    if not m:
-        raise CliError(f"Invalid size '{raw}'. Examples: 250KB, 1.5MB, 9MB, 512000B.")
-    num = float(m.group(1))
-    unit = m.group(2).upper()
-    if not math.isfinite(num) or num <= 0:
-        raise CliError("Size must be greater than 0.")
-    mult_map = {
-        "": 1024,  # default KB
-        "B": 1,
-        "K": 1024,
-        "KB": 1024,
-        "M": 1024 * 1024,
-        "MB": 1024 * 1024,
-        "G": 1024 * 1024 * 1024,
-        "GB": 1024 * 1024 * 1024,
-    }
-    if unit not in mult_map:
-        raise CliError(f"Unsupported size unit '{unit}'. Use B, KB, or MB.")
-    return max(1024, int(round(num * mult_map[unit])))
+    try:
+        return _core_parse_size_bytes(raw)
+    except ValueError as exc:
+        raise CliError(str(exc)) from exc
 
 
 def _resolve_input_files(raw_paths: list[str]) -> list[Path]:
@@ -161,9 +127,60 @@ def _stage_inputs(inputs: list[Path], in_dir: Path) -> list[Path]:
     return staged
 
 
-def _load_app_engine():
-    import app as app_mod  # lazy import so lock/unlock/rename/digilocker-check start instantaneously
-    return app_mod
+def _load_processing_engine():
+    # Lazy import so lock/unlock/rename/digilocker-check start instantaneously without heavy image/PDF deps.
+    from lfc_core.imaging import scan_pages_to_pdf_sync
+    from lfc_core.jobs import compress_sync, convert_sync, expand_sync, merge_sync
+    from lfc_core.markdown import markdown_sync
+    from lfc_core.shred import secure_delete_dir
+
+    return SimpleNamespace(
+        convert_sync=convert_sync,
+        compress_sync=compress_sync,
+        expand_sync=expand_sync,
+        merge_sync=merge_sync,
+        scan_pages_to_pdf_sync=scan_pages_to_pdf_sync,
+        markdown_sync=markdown_sync,
+        secure_delete_dir=secure_delete_dir,
+    )
+
+
+def _resolve_dest_and_name(
+    explicit_out: str | None,
+    total: int,
+    default_dest_dir: Path,
+    raw_name: str,
+    explicit_name: str | None,
+    item_idx: int,
+) -> tuple[Path, str]:
+    final_name = raw_name
+    if explicit_out:
+        raw_out_str = str(explicit_out).strip()
+        dir_hint = raw_out_str.endswith(("/", "\\")) or raw_out_str in (".", "..")
+        explicit_out_path = Path(raw_out_str).expanduser().resolve()
+        treat_as_file = (
+            not dir_hint
+            and total == 1
+            and explicit_out_path.suffix != ""
+            and not explicit_out_path.is_dir()
+        )
+        if treat_as_file:
+            dest_dir = explicit_out_path.parent
+            if not explicit_name:
+                final_name = safe_rename_preserving_ext(final_name, explicit_out_path.name)
+        else:
+            dest_dir = explicit_out_path
+    else:
+        dest_dir = default_dest_dir
+
+    if explicit_name:
+        if total == 1:
+            final_name = safe_rename_preserving_ext(final_name, explicit_name)
+        else:
+            req_stem, _ = split_filename_parts(explicit_name)
+            final_name = safe_rename_preserving_ext(final_name, f"{req_stem}_{item_idx}")
+
+    return dest_dir, final_name
 
 
 def _finalize_outputs(
@@ -180,14 +197,6 @@ def _finalize_outputs(
     explicit_name = getattr(args, "name", None)
     overwrite = bool(getattr(args, "overwrite", False))
 
-    explicit_out_path = Path(explicit_out).expanduser().resolve() if explicit_out else None
-    treat_out_as_file = bool(
-        explicit_out_path is not None
-        and total == 1
-        and explicit_out_path.suffix != ""
-        and not explicit_out_path.is_dir()
-    )
-
     dest_records: list[dict[str, Any]] = []
     for idx, item in enumerate(items, start=1):
         raw_out_name = str(item.get("output_name") or Path(str(item.get("download_url", ""))).name)
@@ -201,25 +210,17 @@ def _finalize_outputs(
             raw_out_name = alt.name
 
         data = src_out.read_bytes()
-        final_name = raw_out_name
         is_locked = False
         lock_format: str | None = None
 
-        if treat_out_as_file and explicit_out_path is not None:
-            dest_dir = explicit_out_path.parent
-            if not explicit_name:
-                final_name = safe_rename_preserving_ext(final_name, explicit_out_path.name)
-        elif explicit_out_path is not None:
-            dest_dir = explicit_out_path
-        else:
-            dest_dir = default_dest_dir
-
-        if explicit_name:
-            if total == 1:
-                final_name = safe_rename_preserving_ext(final_name, explicit_name)
-            else:
-                req_stem, _ = split_filename_parts(explicit_name)
-                final_name = safe_rename_preserving_ext(final_name, f"{req_stem}_{idx}")
+        dest_dir, final_name = _resolve_dest_and_name(
+            explicit_out,
+            total,
+            default_dest_dir,
+            raw_out_name,
+            explicit_name,
+            idx,
+        )
 
         if lock_password is not None:
             final_name, _mime, data, lock_format = lock_file_bytes(final_name, data, lock_password)
@@ -290,8 +291,9 @@ def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
 def _run_job(args: argparse.Namespace, inputs: list[Path], worker_cb) -> dict[str, Any]:
     lock_pw = _resolve_password(args, for_unlock=False) if getattr(args, "lock", False) else None
     default_dest = inputs[0].parent
-    with tempfile.TemporaryDirectory(prefix="filelock_cli_") as tmp:
-        job_dir = Path(tmp)
+    engine = _load_processing_engine()
+    job_dir = Path(tempfile.mkdtemp(prefix="filelock_cli_"))
+    try:
         (job_dir / "out").mkdir(parents=True, exist_ok=True)
         staged = _stage_inputs(inputs, job_dir / "in")
         result = worker_cb(staged, "cli", job_dir)
@@ -302,6 +304,8 @@ def _run_job(args: argparse.Namespace, inputs: list[Path], worker_cb) -> dict[st
             args=args,
             lock_password=lock_pw,
         )
+    finally:
+        engine.secure_delete_dir(job_dir)
     payload: dict[str, Any] = {
         "ok": True,
         "command": args.command,
@@ -314,19 +318,21 @@ def _run_job(args: argparse.Namespace, inputs: list[Path], worker_cb) -> dict[st
 
 def cmd_convert(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
-    app_mod = _load_app_engine()
+    dpi = max(72, min(400, int(args.dpi)))
+    quality = max(30, min(100, int(args.quality)))
+    engine = _load_processing_engine()
     return _run_job(
         args,
         inputs,
-        lambda staged, jid, jdir: app_mod._convert_sync(
+        lambda staged, jid, jdir: engine.convert_sync(
             staged,
             jid,
             jdir,
             args.to,
             bool(args.merge),
-            int(args.dpi),
+            dpi,
             args.page_size,
-            int(args.quality),
+            quality,
         ),
     )
 
@@ -335,19 +341,21 @@ def cmd_compress(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
     target_bytes = _parse_size_bytes(args.target) if args.target else None
     cmode = "target_size" if target_bytes is not None else "preset"
-    app_mod = _load_app_engine()
+    quality = max(10, min(95, int(args.quality))) if args.quality is not None else None
+    engine = _load_processing_engine()
     return _run_job(
         args,
         inputs,
-        lambda staged, jid, jdir: app_mod._compress_sync(
+        lambda staged, jid, jdir: engine.compress_sync(
             staged,
             jid,
             jdir,
             cmode,
             args.preset,
-            args.quality,
+            quality,
             args.max_dim,
             target_bytes,
+            bool(getattr(args, "allow_rasterize", False)),
         ),
     )
 
@@ -356,19 +364,21 @@ def cmd_expand(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
     target_bytes = _parse_size_bytes(args.target) if args.target else None
     emode = "exact_size" if target_bytes is not None else "preset"
-    app_mod = _load_app_engine()
+    quality = max(60, min(100, int(args.quality))) if args.quality is not None else None
+    pdf_raster_dpi = max(150, min(400, int(args.pdf_raster_dpi))) if int(args.pdf_raster_dpi) > 0 else 0
+    engine = _load_processing_engine()
     return _run_job(
         args,
         inputs,
-        lambda staged, jid, jdir: app_mod._expand_sync(
+        lambda staged, jid, jdir: engine.expand_sync(
             staged,
             jid,
             jdir,
             emode,
             args.preset,
             args.scale,
-            args.quality,
-            int(args.pdf_raster_dpi),
+            quality,
+            pdf_raster_dpi,
             target_bytes,
             bool(args.preserve_dims),
             bool(args.shrink_if_larger),
@@ -381,21 +391,23 @@ def cmd_merge(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
     if len(inputs) < 2:
         raise CliError("Merge requires at least 2 input files.")
-    app_mod = _load_app_engine()
+    dpi = max(72, min(400, int(args.dpi)))
+    gap = max(0, min(100, int(args.gap)))
+    engine = _load_processing_engine()
     return _run_job(
         args,
         inputs,
-        lambda staged, jid, jdir: app_mod._merge_sync(
+        lambda staged, jid, jdir: engine.merge_sync(
             staged,
             jid,
             jdir,
             args.to,
             args.layout,
             args.match_scale,
-            int(args.gap),
+            gap,
             args.page_size,
             bool(args.page_break),
-            int(args.dpi),
+            dpi,
         ),
     )
 
@@ -404,17 +416,18 @@ def cmd_scan_pdf(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
     rotations = [int(x.strip()) for x in str(args.rotate or "").split(",") if x.strip()]
     stem = args.name or f"{inputs[0].stem}_scanned"
-    app_mod = _load_app_engine()
+    quality = max(30, min(100, int(args.quality)))
+    engine = _load_processing_engine()
     return _run_job(
         args,
         inputs,
-        lambda staged, jid, jdir: app_mod._scan_pages_to_pdf_sync(
+        lambda staged, jid, jdir: engine.scan_pages_to_pdf_sync(
             staged,
             jid,
             jdir,
             args.page_size,
             args.filter,
-            int(args.quality),
+            quality,
             rotations,
             stem,
             "",
@@ -425,15 +438,16 @@ def cmd_scan_pdf(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_markdown(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
-    app_mod = _load_app_engine()
+    preset = "preserve" if args.preset == "raw" else args.preset
+    engine = _load_processing_engine()
     return _run_job(
         args,
         inputs,
-        lambda staged, jid, jdir: app_mod._markdown_sync(
+        lambda staged, jid, jdir: engine.markdown_sync(
             staged,
             jid,
             jdir,
-            args.preset,
+            preset,
             args.tokenizer,
             bool(args.combine),
         ),
@@ -443,19 +457,19 @@ def cmd_markdown(args: argparse.Namespace) -> dict[str, Any]:
 def cmd_lock(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
     pw = _resolve_password(args, for_unlock=False)
-    out_dir_opt = Path(args.out).expanduser().resolve() if args.out else None
     outputs: list[dict[str, Any]] = []
     for idx, src in enumerate(inputs, start=1):
         raw = src.read_bytes()
         mime = mimetypes.guess_type(src.name)[0] or "application/octet-stream"
         locked_name, _lmime, locked_bytes, lock_fmt = lock_file_bytes(src.name, raw, pw, mime_type=mime)
-        if args.name:
-            if len(inputs) == 1:
-                locked_name = safe_rename_preserving_ext(locked_name, args.name)
-            else:
-                stem, _ = split_filename_parts(args.name)
-                locked_name = safe_rename_preserving_ext(locked_name, f"{stem}_{idx}")
-        dest_dir = out_dir_opt if out_dir_opt else src.parent
+        dest_dir, locked_name = _resolve_dest_and_name(
+            args.out,
+            len(inputs),
+            src.parent,
+            locked_name,
+            args.name,
+            idx,
+        )
         dst = _unique_path(dest_dir, locked_name, overwrite=bool(args.overwrite))
         dst.write_bytes(locked_bytes)
         if args.delete_original and dst.resolve() != src.resolve():
@@ -476,18 +490,18 @@ def cmd_lock(args: argparse.Namespace) -> dict[str, Any]:
 def cmd_unlock(args: argparse.Namespace) -> dict[str, Any]:
     inputs = _resolve_input_files(args.files)
     pw = _resolve_password(args, for_unlock=True)
-    out_dir_opt = Path(args.out).expanduser().resolve() if args.out else None
     outputs: list[dict[str, Any]] = []
     for idx, src in enumerate(inputs, start=1):
         raw = src.read_bytes()
         unlocked_name, _umime, unlocked_bytes = unlock_file_bytes(src.name, raw, pw)
-        if args.name:
-            if len(inputs) == 1:
-                unlocked_name = safe_rename_preserving_ext(unlocked_name, args.name)
-            else:
-                stem, _ = split_filename_parts(args.name)
-                unlocked_name = safe_rename_preserving_ext(unlocked_name, f"{stem}_{idx}")
-        dest_dir = out_dir_opt if out_dir_opt else src.parent
+        dest_dir, unlocked_name = _resolve_dest_and_name(
+            args.out,
+            len(inputs),
+            src.parent,
+            unlocked_name,
+            args.name,
+            idx,
+        )
         dst = _unique_path(dest_dir, unlocked_name, overwrite=bool(args.overwrite))
         dst.write_bytes(unlocked_bytes)
         if args.delete_original and dst.resolve() != src.resolve():
@@ -545,32 +559,20 @@ def cmd_digilocker_check(args: argparse.Namespace) -> dict[str, Any]:
     for f in targets:
         sz = f.stat().st_size
         ext = f.suffix.lower()
-        if ext == ".locked":
-            rec = {"path": str(f), "name": f.name, "size": sz, "ready": False, "status": "locked",
-                   "reason": "Unlock first — DigiLocker Drive rejects .locked files."}
-        elif ext not in DIGILOCKER_ALLOWED_EXTS:
-            rec = {"path": str(f), "name": f.name, "size": sz, "ready": False, "status": "unsupported",
-                   "reason": "DigiLocker Drive accepts PDF, JPG, or PNG only."}
-        elif sz > DIGILOCKER_MAX_BYTES:
-            rec = {"path": str(f), "name": f.name, "size": sz, "ready": False, "status": "too_large",
-                   "reason": f"Exceeds 10 MB limit ({_fmt_bytes(sz)}). Run 'filelock compress' under 10MB."}
-        else:
-            note = "Meets DigiLocker Drive rules (PDF/JPG/PNG <= 10 MB)."
-            status = "ready"
-            if ext == ".pdf":
-                try:
-                    head = f.read_bytes()
-                    if is_pdf_encrypted(head):
-                        note = "Valid PDF size/format, but password-locked — unlock if you want DigiLocker preview."
-                        status = "pdf_locked"
-                except OSError:
-                    pass
-            elif is_locked_container(f.read_bytes()[:32]):
-                rec = {"path": str(f), "name": f.name, "size": sz, "ready": False, "status": "locked",
-                       "reason": "Encrypted container — unlock first."}
-                files_report.append(rec)
-                continue
-            rec = {"path": str(f), "name": f.name, "size": sz, "ready": True, "status": status, "reason": note}
+        head = b""
+        try:
+            if ext == ".pdf" and sz <= 10 * 1024 * 1024:
+                head = f.read_bytes()
+            elif ext in (".jpg", ".jpeg", ".png"):
+                with f.open("rb") as fh:
+                    head = fh.read(16)
+        except OSError:
+            head = b""
+        rec = evaluate_digilocker_bytes(f.name, head, sz)
+        rec["path"] = str(f)
+        if rec.get("status") == "too_large":
+            rec["reason"] = f"Exceeds 10 MB limit ({_fmt_bytes(sz)}). Run 'filelock compress' under 10MB."
+        if rec["ready"]:
             ready += 1
         files_report.append(rec)
     return {
@@ -587,9 +589,25 @@ def cmd_sort(args: argparse.Namespace) -> dict[str, Any]:
     root = Path(args.folder).expanduser().resolve()
     if not root.is_dir():
         raise CliError(f"Not a directory: {root}")
+    known_sorted_folders = {
+        str(r.get("folder", "")).strip().lower()
+        for r in getattr(ai_sorter, "_DOMAIN_RULES", [])
+        if r.get("folder")
+    } | {"images & scans", "scans & images", "unsorted", "duplicates", "documents"}
+
+    def _is_sort_candidate(p: Path) -> bool:
+        if not p.is_file():
+            return False
+        rel_parts = p.relative_to(root).parts
+        if any(part.startswith(".") for part in rel_parts):
+            return False
+        if args.recursive and len(rel_parts) > 1 and rel_parts[0].lower() in known_sorted_folders:
+            return False
+        return True
+
     candidates = sorted(
         p for p in (root.rglob("*") if args.recursive else root.iterdir())
-        if p.is_file() and not p.name.startswith(".")
+        if _is_sort_candidate(p)
     )
     folder_hints: list[dict[str, Any]] = [
         {"name": d.name, "description": ""}
@@ -613,8 +631,9 @@ def cmd_sort(args: argparse.Namespace) -> dict[str, Any]:
             folder_hints.append({"name": folder_name, "description": str(decision.get("folderDescription") or "")})
 
         target_dir = root / folder_name
-        dst_path = _unique_path(target_dir, f.name, overwrite=False) if not args.dry_run else (target_dir / f.name)
-        if not args.dry_run and f.parent.resolve() != target_dir.resolve():
+        already_there = f.parent.resolve() == target_dir.resolve()
+        dst_path = f if already_there else (_unique_path(target_dir, f.name, overwrite=False) if not args.dry_run else (target_dir / f.name))
+        if not args.dry_run and not already_there:
             f.replace(dst_path)
         results.append({
             "file": f.name,
@@ -661,6 +680,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_comp.add_argument("--target", help="Target max size, e.g. 250KB or 9MB.")
     p_comp.add_argument("--quality", type=int, default=None, help="Custom JPEG quality (10-95).")
     p_comp.add_argument("--max-dim", type=int, default=None, help="Max image dimension in pixels.")
+    p_comp.add_argument(
+        "--allow-rasterize",
+        action="store_true",
+        help="Allow PDF page rasterization to meet tight --target size when stream/image recompression alone cannot.",
+    )
     _add_common_output_args(p_comp)
     p_comp.set_defaults(func=cmd_compress)
 

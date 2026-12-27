@@ -1,7 +1,7 @@
 @echo off
-title Local File Studio (Offline)
-cd /d C:\LocalFileConverter
+title Local File Studio
+cd /d "%~dp0"
 
-echo Starting Local File Studio (100%% Offline)...
-C:\Python315\python.exe C:\LocalFileConverter\app.py --host 127.0.0.1 --open-browser
+echo Starting Local File Studio...
+C:\Python315\python.exe "%~dp0app.py" --host 127.0.0.1 --open-browser
 pause

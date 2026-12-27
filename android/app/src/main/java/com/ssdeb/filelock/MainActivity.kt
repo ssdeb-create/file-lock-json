@@ -29,6 +29,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -73,6 +74,13 @@ class MainActivity : AppCompatActivity() {
 
     private data class LegacyPendingDownload(val file: File, val filename: String, val mimeType: String)
     private var pendingLegacyDownload: LegacyPendingDownload? = null
+    private var notificationPermissionRequested: Boolean = false
+    private var pendingTempWebView: WebView? = null
+    private var pendingTempDestroyRunnable: Runnable? = null
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -176,7 +184,9 @@ class MainActivity : AppCompatActivity() {
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
             val barsAndIme = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.ime()
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
             )
             view.setPadding(barsAndIme.left, barsAndIme.top, barsAndIme.right, barsAndIme.bottom)
             insets
@@ -222,6 +232,7 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript(
                     "(function(){try{return !!(window.FileLockAndroidHooks&&window.FileLockAndroidHooks.handleBack&&window.FileLockAndroidHooks.handleBack());}catch(e){return false;}})()"
                 ) { result ->
+                    if (isFinishing || isDestroyed) return@evaluateJavascript
                     if (result == "true") return@evaluateJavascript
                     if (webView.canGoBack()) {
                         webView.goBack()
@@ -265,7 +276,7 @@ class MainActivity : AppCompatActivity() {
         settings.displayZoomControls = false
         settings.mediaPlaybackRequiresUserGesture = false
         settings.setSupportMultipleWindows(true)
-        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.javaScriptCanOpenWindowsAutomatically = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.textZoom = 100
@@ -273,7 +284,7 @@ class MainActivity : AppCompatActivity() {
 
         val cookies = CookieManager.getInstance()
         cookies.setAcceptCookie(true)
-        cookies.setAcceptThirdPartyCookies(webView, true)
+        cookies.setAcceptThirdPartyCookies(webView, false)
 
         webView.addJavascriptInterface(jsBridge, "FileLockAndroid")
 
@@ -321,6 +332,22 @@ class MainActivity : AppCompatActivity() {
                     errorOverlay.visibility = View.VISIBLE
                 }
             }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?,
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                val status = errorResponse?.statusCode ?: 0
+                if (request?.isForMainFrame == true && status >= 500) {
+                    initialPageSettled = true
+                    hasMainFrameError = true
+                    progressBar.visibility = View.GONE
+                    webView.visibility = View.GONE
+                    errorOverlay.visibility = View.VISIBLE
+                }
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -341,8 +368,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPermissionRequest(request: PermissionRequest?) {
                 if (request == null) return
-                val isTrusted = request.origin.scheme.equals("https", ignoreCase = true) &&
-                    request.origin.host.equals(APP_HOST, ignoreCase = true)
+                val isTrusted = isAppHostUrl(request.origin?.toString().orEmpty())
                 val wantsVideo = request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
                 if (!isTrusted || !wantsVideo) {
                     request.deny()
@@ -380,6 +406,7 @@ class MainActivity : AppCompatActivity() {
                 if (hasFine || hasCoarse) {
                     callback.invoke(origin, true, false)
                 } else {
+                    pendingGeoCallback?.invoke(pendingGeoOrigin, false, false)
                     pendingGeoOrigin = origin
                     pendingGeoCallback = callback
                     locationPermissionLauncher.launch(
@@ -397,12 +424,21 @@ class MainActivity : AppCompatActivity() {
                 isUserGesture: Boolean,
                 resultMsg: Message?,
             ): Boolean {
+                if (!isUserGesture) return false
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val tempWebView = WebView(this@MainActivity)
+                pendingTempDestroyRunnable?.let { pendingTempWebView?.removeCallbacks(it) }
+                pendingTempWebView?.destroy()
+                pendingTempWebView = tempWebView
                 var tempDestroyed = false
                 fun destroyTemp() {
                     if (!tempDestroyed) {
                         tempDestroyed = true
+                        pendingTempDestroyRunnable?.let { tempWebView.removeCallbacks(it) }
+                        if (pendingTempWebView === tempWebView) {
+                            pendingTempWebView = null
+                            pendingTempDestroyRunnable = null
+                        }
                         tempWebView.destroy()
                     }
                 }
@@ -416,11 +452,13 @@ class MainActivity : AppCompatActivity() {
                                 openExternalUri(uri.toString())
                             }
                         }
-                        destroyTemp()
+                        v?.post { destroyTemp() }
                         return true
                     }
                 }
-                tempWebView.postDelayed({ destroyTemp() }, 15_000L)
+                val timeoutRunnable = Runnable { destroyTemp() }
+                pendingTempDestroyRunnable = timeoutRunnable
+                tempWebView.postDelayed(timeoutRunnable, 15_000L)
                 transport.webView = tempWebView
                 resultMsg.sendToTarget()
                 return true
@@ -495,9 +533,16 @@ class MainActivity : AppCompatActivity() {
             }
             if (!url.startsWith("https://", ignoreCase = true)) return@setDownloadListener
             try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationPermissionRequested &&
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationPermissionRequested = true
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
                 val request = DownloadManager.Request(Uri.parse(url)).apply {
                     setTitle(guessedName)
-                    setDescription("Downloading via file-lock")
+                    setDescription("Downloading via File Studio")
                     if (!mimetype.isNullOrBlank()) setMimeType(mimetype)
                     val cookie = CookieManager.getInstance().getCookie(url)
                     if (!cookie.isNullOrBlank()) addRequestHeader("Cookie", cookie)
@@ -559,6 +604,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun createCameraCaptureIntent(): Intent? {
         return try {
+            pendingCameraFile?.delete()
+            pendingCameraFile = null
+            pendingCameraUri = null
             val camDir = File(cacheDir, "camera").apply { mkdirs() }
             val photoFile = File(camDir, "capture_${System.currentTimeMillis()}.jpg")
             val photoUri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", photoFile)
@@ -588,29 +636,48 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Could not decode download data.", Toast.LENGTH_SHORT).show()
             return
         }
-        val tmp = File.createTempFile("data_", ".bin", cacheDir)
-        try {
-            tmp.writeBytes(bytes)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                jsBridge.saveViaMediaStore(tmp, filename, FileLockJsBridge.resolveMimeType(filename, mime))
+        val transfersDir = File(cacheDir, "transfers").apply { mkdirs() }
+        Thread {
+            val tmp = File.createTempFile("data_", ".bin", transfersDir)
+            try {
+                tmp.writeBytes(bytes)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    jsBridge.saveViaMediaStore(tmp, filename, FileLockJsBridge.resolveMimeType(filename, mime))
+                    tmp.delete()
+                } else {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            handleLegacyDownload(tmp, filename, FileLockJsBridge.resolveMimeType(filename, mime))
+                        } else {
+                            tmp.delete()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
                 tmp.delete()
-            } else {
-                handleLegacyDownload(tmp, filename, FileLockJsBridge.resolveMimeType(filename, mime))
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(this, "Could not save $filename.", Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
-        } catch (_: Exception) {
-            tmp.delete()
-            Toast.makeText(this, "Could not save $filename.", Toast.LENGTH_SHORT).show()
-        }
+        }.start()
     }
 
     private fun handleLegacyDownload(sourceFile: File, safeName: String, mimeType: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            runCatching {
-                jsBridge.saveViaMediaStore(sourceFile, safeName, mimeType)
-            }.onFailure {
-                Toast.makeText(this, "Could not save $safeName.", Toast.LENGTH_SHORT).show()
-            }
-            sourceFile.delete()
+            Thread {
+                runCatching {
+                    jsBridge.saveViaMediaStore(sourceFile, safeName, mimeType)
+                }.onFailure {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, "Could not save $safeName.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                sourceFile.delete()
+            }.start()
             return
         }
         val hasPerm = ContextCompat.checkSelfPermission(
@@ -618,12 +685,18 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.WRITE_EXTERNAL_STORAGE,
         ) == PackageManager.PERMISSION_GRANTED
         if (hasPerm) {
-            runCatching {
-                jsBridge.writeLegacyDownloadFile(sourceFile, safeName, mimeType)
-            }.onFailure {
-                sourceFile.delete()
-                Toast.makeText(this, "Could not save $safeName.", Toast.LENGTH_SHORT).show()
-            }
+            Thread {
+                runCatching {
+                    jsBridge.writeLegacyDownloadFile(sourceFile, safeName, mimeType)
+                }.onFailure {
+                    sourceFile.delete()
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            Toast.makeText(this, "Could not save $safeName.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }.start()
         } else {
             pendingLegacyDownload?.file?.delete()
             pendingLegacyDownload = LegacyPendingDownload(sourceFile, safeName, mimeType)
@@ -634,7 +707,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleNavigationUri(uri: Uri): Boolean {
         val raw = uri.toString()
         val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
-        if (scheme == "https" && uri.host.equals(APP_HOST, ignoreCase = true)) {
+        if (isAppHostUrl(raw)) {
             return false
         }
         if (scheme == "blob" || scheme == "about") {
@@ -671,7 +744,9 @@ class MainActivity : AppCompatActivity() {
     private fun isAppHostUrl(raw: String): Boolean {
         val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return false
         return uri.scheme.equals("https", ignoreCase = true) &&
-            uri.host.equals(APP_HOST, ignoreCase = true)
+            uri.host.equals(APP_HOST, ignoreCase = true) &&
+            uri.port == -1 &&
+            uri.userInfo.isNullOrEmpty()
     }
 
     private fun mapAcceptTypesToMimeTypes(acceptTypes: List<String>): List<String> {
@@ -714,15 +789,19 @@ class MainActivity : AppCompatActivity() {
         filePathCallback = null
         pendingLegacyDownload?.file?.delete()
         pendingLegacyDownload = null
-        jsBridge.shutdown()
+        pendingTempDestroyRunnable?.let { pendingTempWebView?.removeCallbacks(it) }
+        pendingTempWebView?.destroy()
+        pendingTempWebView = null
+        pendingTempDestroyRunnable = null
+        jsBridge.cleanupOnDestroy()
         webView.stopLoading()
         webView.destroy()
         super.onDestroy()
     }
 
     companion object {
-        const val APP_HOST = "file-lock-json.vercel.app"
-        const val APP_URL = "https://file-lock-json.vercel.app/"
+        val APP_HOST: String = BuildConfig.APP_HOST
+        val APP_URL: String = BuildConfig.APP_URL
         private val ALLOWED_EXTERNAL_SCHEMES = setOf("https", "http", "mailto", "tel", "sms", "whatsapp")
     }
 }

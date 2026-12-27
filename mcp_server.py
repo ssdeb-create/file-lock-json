@@ -18,11 +18,6 @@ import sys
 from pathlib import Path
 from typing import Any, Literal
 
-# Enforce strictly local, zero-database, zero-network processing
-os.environ["DATABASE_URL"] = ""
-os.environ["LFC_DATABASE_URL"] = ""
-os.environ["LFC_AUTH_MASTER_KEY"] = ""
-
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
@@ -35,21 +30,19 @@ import cli as filelock_cli  # noqa: E402
 def _parse_allowed_dirs() -> list[Path]:
     raw = os.environ.get("FILELOCK_MCP_ALLOWED_DIRS", "").strip()
     if not raw:
-        return []
+        return [Path.cwd().resolve()]
     dirs: list[Path] = []
     for part in raw.split(os.pathsep):
         cleaned = part.strip().strip('"')
         if cleaned:
             dirs.append(Path(cleaned).expanduser().resolve())
-    return dirs
+    return dirs or [Path.cwd().resolve()]
 
 
 def _check_path_allowed(raw_path: str | None) -> None:
     if not raw_path:
         return
     allowed = _parse_allowed_dirs()
-    if not allowed:
-        return
     target = Path(raw_path).expanduser().resolve()
     for base in allowed:
         try:
@@ -59,6 +52,18 @@ def _check_path_allowed(raw_path: str | None) -> None:
             continue
     allowed_str = ", ".join(str(d) for d in allowed)
     raise ValueError(f"Path '{target}' is outside FILELOCK_MCP_ALLOWED_DIRS ({allowed_str}).")
+
+
+def _check_tree_no_symlink_escape(root_dir: str, *, recursive: bool = True) -> None:
+    allowed = _parse_allowed_dirs()
+    root = Path(root_dir).expanduser().resolve()
+    if root.is_dir():
+        it = root.rglob("*") if recursive else root.iterdir()
+        for item in it:
+            if item.is_symlink():
+                resolved = item.resolve()
+                if not any(resolved == b or b in resolved.parents for b in allowed):
+                    raise ValueError(f"Blocked symlink pointing outside allowed directories: '{item}'.")
 
 
 def _check_paths_allowed(paths: list[str] | None, out: str | None = None) -> None:
@@ -84,11 +89,12 @@ def _ns(**kwargs: Any) -> argparse.Namespace:
 mcp = MCPServer(
     name="filelock",
     instructions=(
-        "Local document workspace tools (convert, compress, expand, merge, scan-to-PDF, "
-        "PDF/DOCX-to-Markdown, safe extension-preserving rename, DigiLocker Drive readiness check, "
-        "and local topic sorting). Password locking/unlocking is intentionally excluded from MCP "
-        "for security — tell the user to run `filelock lock` / `filelock unlock --prompt-password` "
-        "directly in PowerShell for password operations. "
+        "Local document workspace tools (convert with page_size='fit'|'a4'|'letter', compress with "
+        "optional allow_rasterize=True for tight PDF targets, expand, merge, scan-to-PDF, "
+        "PDF/DOCX-to-Markdown with 'clean'|'compact'|'preserve'|'raw', safe extension-preserving rename, "
+        "DigiLocker Drive readiness check, and local topic sorting). Password locking/unlocking "
+        "(8-char minimum on Web/CLI) is intentionally excluded from MCP for security — tell the user to run "
+        "`filelock lock` / `filelock unlock --prompt-password` directly in PowerShell for password operations. "
         "For `sort_folder`, always preview with `dry_run=True` before calling with `dry_run=False`."
     ),
 )
@@ -130,6 +136,7 @@ def compress_files(
     target: str | None = None,
     quality: int | None = None,
     max_dim: int | None = None,
+    allow_rasterize: bool = False,
     out: str | None = None,
     name: str | None = None,
     overwrite: bool = False,
@@ -143,6 +150,7 @@ def compress_files(
         target=target,
         quality=quality,
         max_dim=max_dim,
+        allow_rasterize=allow_rasterize,
         out=out,
         name=name,
         overwrite=overwrite,
@@ -248,7 +256,7 @@ def scan_to_pdf(
 @mcp.tool()
 def prepare_markdown(
     files: list[str],
-    preset: Literal["clean", "compact", "raw"] = "clean",
+    preset: Literal["clean", "compact", "preserve", "raw"] = "clean",
     tokenizer: str = "o200k_base",
     combine: bool = False,
     out: str | None = None,
@@ -289,6 +297,8 @@ def digilocker_check(
 ) -> dict[str, Any]:
     """Check whether files/folders meet DigiLocker Drive rules (PDF, JPG, or PNG <= 10 MB; no .locked/.zip)."""
     _check_paths_allowed(paths)
+    for p in paths:
+        _check_tree_no_symlink_escape(p, recursive=recursive)
     args = _ns(command="digilocker-check", paths=paths, recursive=recursive)
     return filelock_cli.cmd_digilocker_check(args)
 
@@ -301,6 +311,7 @@ def sort_folder(
 ) -> dict[str, Any]:
     """Locally auto-sort a folder into topic subfolders (zero network). Defaults to dry_run=True."""
     _check_path_allowed(folder)
+    _check_tree_no_symlink_escape(folder, recursive=recursive)
     args = _ns(command="sort", folder=folder, dry_run=dry_run, recursive=recursive)
     return filelock_cli.cmd_sort(args)
 
@@ -322,6 +333,11 @@ def main(argv: list[str] | None = None) -> None:
         mcp.run(transport="stdio")
     else:
         if args.host not in ("127.0.0.1", "localhost", "::1"):
+            if os.environ.get("FILELOCK_MCP_ALLOW_UNAUTH_REMOTE", "").strip() != "1":
+                raise SystemExit(
+                    "Refusing to bind unauthenticated local MCP HTTP server beyond localhost. "
+                    "Use --host 127.0.0.1 or set FILELOCK_MCP_ALLOW_UNAUTH_REMOTE=1 behind an authenticated reverse proxy."
+                )
             print(
                 "[WARN] Binding streamable-http beyond localhost — put it behind HTTPS and authentication!",
                 file=sys.stderr,

@@ -73,9 +73,9 @@ class TestFileLockUnit(unittest.TestCase):
         self.assertFalse(is_file_locked("doc.pdf", raw))
 
         with self.assertRaises(FileLockError):
-            lock_file_bytes("doc.pdf", raw, "abc")
+            lock_file_bytes("doc.pdf", raw, "abc1234")  # < 8 chars rejected
 
-        locked_name, locked_mime, locked_bytes, fmt = lock_file_bytes("doc.pdf", raw, "s3cr3t!")
+        locked_name, locked_mime, locked_bytes, fmt = lock_file_bytes("doc.pdf", raw, "s3cr3t!8")
         self.assertEqual(locked_name, "doc_locked.pdf")
         self.assertEqual(locked_mime, "application/pdf")
         self.assertEqual(fmt, "pdf_aes256")
@@ -83,13 +83,13 @@ class TestFileLockUnit(unittest.TestCase):
         self.assertTrue(is_file_locked(locked_name, locked_bytes))
 
         with self.assertRaises(FileLockError):
-            lock_file_bytes(locked_name, locked_bytes, "other")
+            lock_file_bytes(locked_name, locked_bytes, "other1234")
 
         with self.assertRaises(FileLockError) as wrong_ctx:
             unlock_file_bytes(locked_name, locked_bytes, "wrong-pw")
         self.assertEqual(wrong_ctx.exception.status_code, 403)
 
-        unlocked_name, unlocked_mime, unlocked_bytes = unlock_file_bytes(locked_name, locked_bytes, "s3cr3t!")
+        unlocked_name, unlocked_mime, unlocked_bytes = unlock_file_bytes(locked_name, locked_bytes, "s3cr3t!8")
         self.assertEqual(unlocked_name, "doc.pdf")
         self.assertEqual(unlocked_mime, "application/pdf")
         self.assertFalse(is_pdf_encrypted(unlocked_bytes))
@@ -119,6 +119,20 @@ class TestFileLockUnit(unittest.TestCase):
         with self.assertRaises(FileLockError) as tamper_ctx:
             unlock_file_bytes(locked_name, bytes(tampered), "myPass123")
         self.assertEqual(tamper_ctx.exception.status_code, 403)
+
+        # Verify legacy 4-char .locked container still unlocks after raising minimum to 8 chars
+        import json as _json
+        import struct as _struct
+        from cryptography.hazmat.primitives import hashes as _h
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+        from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC as _PBKDF2
+        hdr_b = _json.dumps({"v": 1, "algo": "AES-256-GCM", "kdf": "PBKDF2-HMAC-SHA256", "iters": 150000, "orig_name": "legacy.png", "mime": "image/png"}).encode("utf-8")
+        aad_b = b"LFCLCK01" + _struct.pack(">I", len(hdr_b)) + hdr_b
+        salt_b, nonce_b = os.urandom(16), os.urandom(12)
+        key_b = _PBKDF2(algorithm=_h.SHA256(), length=32, salt=salt_b, iterations=150000).derive(b"ab12")
+        legacy_blob = aad_b + salt_b + nonce_b + _AESGCM(key_b).encrypt(nonce_b, raw, aad_b)
+        leg_name, leg_mime, leg_pt = unlock_file_bytes("legacy.png.locked", legacy_blob, "ab12")
+        self.assertEqual((leg_name, leg_mime, leg_pt), ("legacy.png", "image/png", raw))
 
         unlocked_name, unlocked_mime, unlocked_bytes = unlock_file_bytes(locked_name, locked_bytes, "myPass123")
         self.assertEqual(unlocked_name, "photo.png")
@@ -160,6 +174,7 @@ class TestRenameAndLockAPI(unittest.TestCase):
         app_mod.EMAIL_SERVICE = self.mailer
         app_mod.AUTH_SERVICE = self.auth
         app_mod.VAULT_SERVICE = self.vault
+        app_mod._RATE_BUCKETS.clear()
 
         self.hdr = {"X-Requested-With": "LocalFileStudio"}
 
@@ -426,7 +441,7 @@ class TestRenameAndLockAPI(unittest.TestCase):
         lk_pdf = self.client_a.post(
             f"/api/vault/files/{pdf_id}/lock",
             headers=self.hdr,
-            json={"password": "pdfPw77", "save_to_vault": True},
+            json={"password": "pdfPw7788", "save_to_vault": True},
         )
         self.assertEqual(lk_pdf.status_code, 200, lk_pdf.text)
         lk_pdf_file = lk_pdf.json()["vault_result"]["file"]
@@ -437,12 +452,79 @@ class TestRenameAndLockAPI(unittest.TestCase):
         ulk_pdf = self.client_a.post(
             f"/api/vault/files/{lk_pdf_file['id']}/unlock",
             headers=self.hdr,
-            json={"password": "pdfPw77", "save_to_vault": True},
+            json={"password": "pdfPw7788", "save_to_vault": True},
         )
         self.assertEqual(ulk_pdf.status_code, 200, ulk_pdf.text)
         ulk_pdf_file = ulk_pdf.json()["vault_result"]["file"]
         dl_ulk_pdf = self.client_a.get(f"/api/vault/files/{ulk_pdf_file['id']}", headers=self.hdr)
         self.assertFalse(is_pdf_encrypted(dl_ulk_pdf.content))
+
+    def test_p1_dotfiles_encrypted_pdf_guards_and_batch_converted_zip(self) -> None:
+        # 1. Dotfile splitting (without leading-dot corruption) & lock/unlock roundtrip
+        self.assertEqual(split_filename_parts(".gitignore"), (".gitignore", ""))
+        self.assertEqual(split_filename_parts(".env.locked"), (".env", ".locked"))
+        lk_name, _mime, lk_bytes, _fmt = lock_file_bytes(".gitignore", b"node_modules/\n", "StrongPass88")
+        self.assertTrue(lk_name.endswith(".locked"))
+        ul_name, _umime, ul_bytes = unlock_file_bytes(lk_name, lk_bytes, "StrongPass88")
+        self.assertEqual(ul_bytes, b"node_modules/\n")
+
+        # 2. Encrypted PDFs raise clear ValueError across image/word/merge/compress/scan/markdown
+        tmp_d = Path(self.tmp.name)
+        _lname, _lm, enc_pdf_bytes, _lfmt = lock_file_bytes("sec.pdf", make_pdf_bytes("Secret PDF"), "StrongPass88")
+        enc_path = tmp_d / "sec_locked.pdf"
+        enc_path.write_bytes(enc_pdf_bytes)
+        with self.assertRaises(ValueError):
+            app_mod.pdf_to_images(enc_path, tmp_d, "sec", "png")
+        with self.assertRaises(ValueError):
+            app_mod._build_docx_from_pdf(enc_path, tmp_d / "sec.docx")
+        with self.assertRaises(ValueError):
+            app_mod.compress_single_file(enc_path, tmp_d / "sec_c.pdf")
+        with self.assertRaises(ValueError):
+            app_mod.merge_files([enc_path, enc_path], tmp_d / "m.pdf", "pdf", tmp_d)
+        with self.assertRaises(ValueError):
+            app_mod._scan_pages_to_pdf_sync([enc_path], "j1", tmp_d, "a4", "enhanced", 85, [], "sc", "")
+        with self.assertRaises(ValueError):
+            app_mod._extract_pdf_to_markdown(enc_path, "clean")
+
+        # 3. batch_converted.zip for 2 multi-page PDFs -> jpg contains flat JPGs (no ZIP-of-ZIPs),
+        #    and dirty rebuild flattens unlocked *_pages.zip while keeping locked .zip.locked intact
+        two_pg = pymupdf.open()
+        for i in range(2):
+            two_pg.new_page().insert_text((72, 72), f"Pg {i + 1}")
+        pdf_bytes = two_pg.tobytes()
+        two_pg.close()
+
+        sh = self._new_session_headers(self.guest)
+        conv = self.guest.post(
+            "/api/convert",
+            headers=sh,
+            data={"target_format": "jpg", "dpi": "100"},
+            files=[("files", ("doc1.pdf", pdf_bytes, "application/pdf")), ("files", ("doc2.pdf", pdf_bytes, "application/pdf"))],
+        )
+        self.assertEqual(conv.status_code, 200, conv.text)
+        cdata = conv.json()
+        bundle_url = cdata["bundle_url"]
+        dl_b = self.guest.get(bundle_url, headers=sh)
+        self.assertEqual(dl_b.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(dl_b.content), "r") as zf:
+            names = zf.namelist()
+            self.assertEqual(len(names), 4)
+            self.assertTrue(all(n.lower().endswith(".jpg") for n in names), f"Unexpected nested ZIPs: {names}")
+
+        # Rename one page bundle -> dirty rebuild still flattens unlocked *_pages.zip without nesting
+        first_item = cdata["items"][0]
+        ren = self.guest.post(
+            "/api/session/files/rename",
+            headers=sh,
+            json={"job_id": cdata["job_id"], "download_url": first_item["download_url"], "name": "Renamed Pages"},
+        )
+        self.assertEqual(ren.status_code, 200, ren.text)
+        dl_dirty = self.guest.get(bundle_url, headers=sh)
+        self.assertEqual(dl_dirty.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(dl_dirty.content), "r") as zf2:
+            names2 = zf2.namelist()
+            self.assertEqual(len(names2), 4)
+            self.assertTrue(all(n.lower().endswith(".jpg") for n in names2), f"Dirty rebuild nested ZIPs: {names2}")
 
 
 if __name__ == "__main__":
