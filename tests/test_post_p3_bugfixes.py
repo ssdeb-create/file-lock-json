@@ -164,6 +164,45 @@ class PostP3BugfixTests(unittest.TestCase):
         self.assertIn("COPY --chown=appuser:appgrp lfc_core /app/lfc_core", df)
         self.assertIn("COPY --chown=appuser:appgrp routes /app/routes", df)
 
+    def test_init_schema_migrates_legacy_mcp_tokens_without_expires_at(self) -> None:
+        import sqlite3
+        legacy_db_path = self.tmp / "legacy.db"
+        conn = sqlite3.connect(str(legacy_db_path))
+        conn.execute(
+            """
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                password_enc BLOB NOT NULL,
+                is_verified INTEGER NOT NULL DEFAULT 0,
+                verified_at REAL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE mcp_tokens (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT UNIQUE NOT NULL,
+                created_at REAL NOT NULL,
+                last_used_at REAL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.commit()
+        conn.close()
+        migrated = Database(self.tmp, database_url="", sqlite_path=legacy_db_path)
+        migrated.init_schema()
+        self.assertIsNone(migrated.fetchone("SELECT id FROM mcp_tokens WHERE expires_at IS NOT NULL LIMIT 1"))
+        self.assertIsNone(migrated.fetchone("SELECT id FROM password_resets LIMIT 1"))
+
     def test_purge_expired_preserves_active_oauth_refresh_tokens(self) -> None:
         user, _ = self._create_verified_user()
         now = time.time()

@@ -521,7 +521,6 @@ class Database:
                 )
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_user ON mcp_tokens(user_id)",
-                "CREATE INDEX IF NOT EXISTS idx_mcp_tokens_exp ON mcp_tokens(expires_at)",
                 f"""
                 CREATE TABLE IF NOT EXISTS mcp_upload_jtis (
                     jti TEXT PRIMARY KEY,
@@ -593,6 +592,8 @@ class Database:
                         "UPDATE users SET password_enc = ? WHERE password_enc IS NOT NULL AND length(password_enc) > 0",
                         (b"",),
                     )
+                # Create indexes on columns introduced by additive migrations after ALTER TABLE completes
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_mcp_tokens_exp ON mcp_tokens(expires_at)")
                 cur.close()
             self._initialized = True
 
