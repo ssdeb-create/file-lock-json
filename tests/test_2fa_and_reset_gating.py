@@ -226,16 +226,25 @@ class TwoFactorTotpAndResetGatingTests(unittest.TestCase):
         base_step = int(time.time() // 30)
         totp_enroll = totp_code_for_step(totp_secret, base_step - 1)
 
-        # Wrong authenticator code fails
+        # Wrong authenticator code fails with specific enroll diagnostic
         wrong_totp = "000000" if totp_enroll != "000000" else "111111"
-        self.assertEqual(
-            self.client_a.post(
-                "/api/auth/2fa/setup/confirm",
-                headers=self._headers(),
-                json={"challenge_id": chal_id, "recovery_code": em_code, "totp_code": wrong_totp},
-            ).status_code,
-            400,
+        r_wrong = self.client_a.post(
+            "/api/auth/2fa/setup/confirm",
+            headers=self._headers(),
+            json={"challenge_id": chal_id, "recovery_code": em_code, "totp_code": wrong_totp},
         )
+        self.assertEqual(r_wrong.status_code, 400)
+        self.assertIn("authenticator app code", r_wrong.json()["error"].lower())
+
+        # Expired TOTP code (~2.5 min old) is rejected with clock-skew/expired hint
+        stale_totp = totp_code_for_step(totp_secret, base_step - 5)
+        r_stale = self.client_a.post(
+            "/api/auth/2fa/setup/confirm",
+            headers=self._headers(),
+            json={"challenge_id": chal_id, "recovery_code": em_code, "totp_code": stale_totp},
+        )
+        self.assertEqual(r_stale.status_code, 400)
+        self.assertIn("expired", r_stale.json()["error"].lower())
 
         # Confirm with BOTH valid codes
         r_conf = self.client_a.post(

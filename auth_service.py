@@ -904,12 +904,33 @@ class AuthRetentionService:
 
         expected_em = self._hash_challenge_code(rec["id"], "email", email_code)
         em_ok = hmac.compare_digest(expected_em, rec["email_code_hash"])
-        matched_step = verify_totp_code(totp_secret, totp_code, last_step=last_step, window=1, now=now)
+        matched_step = verify_totp_code(totp_secret, totp_code, last_step=last_step, window=2, now=now)
         totp_ok = matched_step is not None
         if not (em_ok and totp_ok):
             remaining = max(0, MAX_TWO_FACTOR_ATTEMPTS - int(rec["attempts"]) - 1)
+            att_txt = f"{remaining} attempt{'s' if remaining != 1 else ''} left"
+            if purpose == "enroll":
+                if not em_ok and not totp_ok:
+                    detail = "Both the recovery email code and authenticator app code did not match"
+                elif not em_ok:
+                    detail = "The recovery email code did not match. Check the latest email sent to your recovery address"
+                else:
+                    skew_step = verify_totp_code(totp_secret, totp_code, last_step=None, window=20, now=now)
+                    if skew_step is not None:
+                        cur_step = int(now // TOTP_STEP_SECONDS)
+                        mins = max(1, round(abs(cur_step - skew_step) * TOTP_STEP_SECONDS / 60))
+                        detail = (
+                            f"That authenticator app code expired (or your phone clock is off by ~{mins} min). "
+                            "Enter the newest 6-digit code in your app, and turn on Automatic date & time on your phone"
+                        )
+                    else:
+                        detail = (
+                            "The authenticator app code did not match. Make sure you scanned the latest QR code "
+                            "and enter the newest 6-digit code shown in your app"
+                        )
+                raise AuthError(f"{detail} ({att_txt}).", status_code=400, code="wrong_code")
             raise AuthError(
-                f"Incorrect verification code(s). Both your recovery email code and a fresh authenticator app code must match ({remaining} attempt{'s' if remaining != 1 else ''} left).",
+                f"Incorrect verification code(s). Both your recovery email code and a fresh authenticator app code must match ({att_txt}).",
                 status_code=400,
                 code="wrong_code",
             )
