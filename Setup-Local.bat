@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Local File Studio - Setup & Environment Check
+title Local File Studio - Setup ^& Environment Check
 set "APP_DIR=%~dp0"
 if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
 cd /d "%APP_DIR%"

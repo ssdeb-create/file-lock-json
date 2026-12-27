@@ -76,6 +76,6 @@ git clone --branch v1.0-zero-retention https://github.com/ssdeb-create/file-lock
 ## Privacy & Security
 
 - **No Persistent User Data:** Uploaded inputs and temp files are overwritten (random + zeros), `fsync`ed, renamed, and unlinked immediately after processing finishes.
-- **Per-Tab Live Ticket & AES-256-GCM Encryption:** Each tab holds an isolated RAM-only key bound to its session token and IP; outputs awaiting download are encrypted in memory and wiped on tab close (`pagehide`/`beforeunload` + WebSocket disconnect 8s reaper + 90s heartbeat backup).
+- **Per-Tab Live Ticket & AES-256-GCM Encryption:** Each tab holds an isolated RAM-only key bound to its session token and IP; outputs awaiting download are encrypted in memory and wiped on tab close (`pagehide` + WebSocket disconnect 25s reaper + 90s heartbeat backup).
 - **Local Hardening:** Enforces Host allowlist (anti-DNS-rebinding), same-origin `Origin` / `Sec-Fetch-Site` / custom client header checks, strict CSP (`frame-ancestors 'none'`), magic-byte content checks, and rate limiting.
 - **Office Support:** Images, PDF, and DOCX work natively in Python; `.doc` conversion uses locally installed Microsoft Word (`Office16`) on Windows (or LibreOffice on Linux/macOS).

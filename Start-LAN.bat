@@ -15,7 +15,7 @@ if errorlevel 1 (
 echo Starting Local File Studio in Home LAN mode (Database-less, 100%% Offline)...
 echo Use the LAN link printed below on your phone or other device on the same Wi-Fi:
 echo.
-"%PY_EXE%" %PY_ARGS% "%APP_DIR%\app.py" --host 0.0.0.0 --port 8765 --open-browser
+"%PY_EXE%" %PY_ARGS% "%APP_DIR%\app.py" --host 0.0.0.0 --open-browser
 pause
 exit /b %ERRORLEVEL%
 

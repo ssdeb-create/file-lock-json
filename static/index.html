@@ -3,378 +3,815 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Local database-less, zero-retention file converter, compressor, exact-size expander, and lossless merger for JPG, JPEG, PNG, PDF, DOC, and DOCX." />
+  <meta name="description" content="Local database-less, zero-retention file studio: convert, compress, expand, merge, scan to PDF, convert to Markdown, and password-lock offline." />
   <meta name="robots" content="noindex, nofollow" />
-  <title>Local File Studio — Local Offline Edition (No DB, No Sign-In)</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261220-local1" />
+  <title>Local File Studio — Offline Edition (No DB, No Sign-In)</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261227-nobadge" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
         <div class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-            <polyline points="14 2 14 8 20 8"/>
-            <path d="M9 15l2 2 4-4"/>
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/>
+            <polyline points="14 2 14 7 19 7"/>
+            <line x1="9" y1="13" x2="15" y2="13"/>
+            <line x1="9" y1="17" x2="13" y2="17"/>
           </svg>
         </div>
-        <div>
+        <div class="brand-copy">
           <h1>Local File Studio</h1>
-          <p class="subtitle">Offline Converter, Compressor, Expander &amp; Lossless Merger</p>
+          <p class="subtitle">Offline · No DB · No Sign-In · Zero-Retention</p>
         </div>
       </div>
 
       <div class="topbar-right">
-        <span id="offlineBadge" class="status-pill">
-          <span class="dot"></span> 100% Offline • Zero-Retention Encrypted
-        </span>
+        <span class="account-pill">Local PC</span>
+        <button id="openUnlockBtn" class="ghost-btn" type="button">Unlock file</button>
         <button id="infoBtn" class="ghost-btn" type="button">Hosting &amp; Offline Info</button>
       </div>
     </div>
   </header>
 
   <main class="container">
-    <nav class="mode-tabs mode-tabs-4" role="tablist" aria-label="Tool Mode">
-      <button class="tab-btn active" data-mode="convert" type="button" role="tab" aria-selected="true">
-        <span class="tab-title">Convert Files</span>
-        <span class="tab-sub">JPG · JPEG · PNG · DOC · DOCX · PDF</span>
-      </button>
-      <button class="tab-btn" data-mode="compress" type="button" role="tab" aria-selected="false">
-        <span class="tab-title">Compress Files</span>
-        <span class="tab-sub">Presets or exact KB / MB limit</span>
-      </button>
-      <button class="tab-btn" data-mode="expand" type="button" role="tab" aria-selected="false">
-        <span class="tab-title">Expand Files</span>
-        <span class="tab-sub">Exact size required or upscale</span>
-      </button>
-      <button class="tab-btn" data-mode="merge" type="button" role="tab" aria-selected="false">
-        <span class="tab-title">Merge Files</span>
-        <span class="tab-sub">Combine JPG, JPEG, PNG, PDF, DOC</span>
-      </button>
-    </nav>
-
-    <section class="workspace-card">
-      <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop files here or click to select">
-        <input id="fileInput" type="file" multiple accept=".jpg,.jpeg,.png,.doc,.docx,.pdf" hidden />
-        <div class="drop-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="17 8 12 3 7 8"/>
-            <line x1="12" y1="3" x2="12" y2="15"/>
-          </svg>
-        </div>
-        <h2>Drop files here, or <span class="browse-link">browse from PC</span></h2>
-        <p class="drop-hint">Supports <strong>JPG, JPEG, PNG, DOC, DOCX, PDF</strong> — single or multiple files</p>
-      </div>
-
-      <div id="fileQueueWrap" class="queue-wrap hidden">
-        <div class="queue-header">
-          <span id="queueCount" class="queue-count">0 files selected</span>
-          <button id="clearFilesBtn" class="text-btn" type="button">Clear all</button>
-        </div>
-        <ul id="fileList" class="file-list"></ul>
-      </div>
-
-      <!-- CONVERT PANEL -->
-      <div id="convertPanel" class="options-panel">
-        <div class="section-label">Convert To</div>
-        <div class="format-grid" role="radiogroup" aria-label="Convert target format">
-          <button type="button" class="fmt-pill active" data-fmt="pdf">PDF</button>
-          <button type="button" class="fmt-pill" data-fmt="jpg">JPG</button>
-          <button type="button" class="fmt-pill" data-fmt="jpeg">JPEG</button>
-          <button type="button" class="fmt-pill" data-fmt="png">PNG</button>
-          <button type="button" class="fmt-pill" data-fmt="doc">DOC</button>
-          <button type="button" class="fmt-pill" data-fmt="docx">DOCX</button>
-        </div>
-
-        <div class="sub-options">
-          <label id="mergeWrap" class="checkbox-card hidden">
-            <input id="mergeToggle" type="checkbox" checked />
-            <span>Combine multiple images into a single <strong id="mergeTargetLabel">PDF</strong></span>
-          </label>
-
-          <div id="pageSizeWrap" class="opt-field">
-            <label for="pageSizeSelect">PDF Page Layout</label>
-            <select id="pageSizeSelect">
-              <option value="fit" selected>Fit Page to Image</option>
-              <option value="a4">Standard A4</option>
-            </select>
-          </div>
-
-          <div id="dpiWrap" class="opt-field hidden">
-            <label for="dpiSelect">Render Resolution</label>
-            <select id="dpiSelect">
-              <option value="150">150 DPI (Fast, compact)</option>
-              <option value="200" selected>200 DPI (Sharp, balanced)</option>
-              <option value="300">300 DPI (Print quality)</option>
-            </select>
-          </div>
-
-          <div id="convQualityWrap" class="opt-field hidden">
-            <label for="convQualitySelect">JPG Output Quality</label>
-            <select id="convQualitySelect">
-              <option value="92" selected>High (92%)</option>
-              <option value="82">Balanced (82%)</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <!-- COMPRESS PANEL -->
-      <div id="compressPanel" class="options-panel hidden">
-        <div class="section-label">Compression Method</div>
-        <div class="sub-tabs" role="tablist" aria-label="Compression method">
-          <button type="button" class="sub-tab-btn active" data-cmode="preset">Quality Presets</button>
-          <button type="button" class="sub-tab-btn" data-cmode="target_size">Exact Target Size (KB / MB)</button>
-        </div>
-
-        <div id="presetCompBox">
-          <div class="preset-grid" role="radiogroup" aria-label="Compression preset">
-            <button type="button" class="preset-card" data-preset="light">
-              <strong>Light</strong>
-              <span>High fidelity, minimal visual change</span>
+    <section id="workspaceSection" class="dashboard-shell">
+      <aside class="sidebar" aria-label="Document tools navigation">
+        <div class="sidebar-group">
+          <div class="sidebar-label">Tools</div>
+          <nav class="mode-tabs" role="tablist" aria-label="Document tools">
+            <button class="tab-btn active" data-mode="convert" type="button" role="tab" aria-selected="true">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Convert</span>
+                <span class="tab-sub">Change file format</span>
+              </span>
             </button>
-            <button type="button" class="preset-card active" data-preset="balanced">
-              <strong>Balanced <em>Recommended</em></strong>
-              <span>Big size savings with sharp visuals</span>
+            <button class="tab-btn" data-mode="compress" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Compress</span>
+                <span class="tab-sub">Reduce file size</span>
+              </span>
             </button>
-            <button type="button" class="preset-card" data-preset="maximum">
-              <strong>Maximum</strong>
-              <span>Smallest file size for easy sharing</span>
+            <button class="tab-btn" data-mode="expand" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Expand</span>
+                <span class="tab-sub">Match exact KB / MB</span>
+              </span>
             </button>
+            <button class="tab-btn" data-mode="merge" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="8" y="13" width="8" height="8" rx="1.5"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Merge</span>
+                <span class="tab-sub">Combine into one file</span>
+              </span>
+            </button>
+            <button class="tab-btn" data-mode="scan" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Scan to PDF</span>
+                <span class="tab-sub">Camera &amp; multi-page</span>
+              </span>
+            </button>
+            <button class="tab-btn" data-mode="markdown" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 15v-4l2 2 2-2v4"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Markdown</span>
+                <span class="tab-sub">Reduce AI tokens</span>
+              </span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="sidebar-privacy">
+          <div class="sidebar-privacy-head">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span>Zero-retention offline</span>
+          </div>
+          <p>Runs locally with zero database or internet. Originals are shredded right after processing; outputs wipe when you close this tab.</p>
+        </div>
+      </aside>
+
+      <div id="toolsWorkspaceMain" class="workspace-main">
+        <div class="workspace-head">
+          <div>
+            <h2 id="toolHeading">Convert files</h2>
+            <p id="toolSubheading" class="workspace-sub">Turn images, PDFs, and Word documents into another format cleanly.</p>
+          </div>
+          <div class="format-chips-inline" aria-label="Supported formats">
+            <span>JPG</span><span>PNG</span><span>PDF</span><span>DOC</span><span>DOCX</span>
+          </div>
+        </div>
+
+        <section class="workspace-card">
+          <div class="job-title-bar">
+            <label for="jobTitleInput">Output Name Hint <span class="label-hint">Optional — used for scanned PDF filenames</span></label>
+            <input id="jobTitleInput" class="text-input" type="text" maxlength="120" placeholder="e.g., Passport Scan" />
           </div>
 
-          <details class="advanced-box">
-            <summary>Custom quality &amp; resolution options</summary>
-            <div class="sub-options mt-12">
-              <label class="checkbox-card">
-                <input id="customModeToggle" type="checkbox" />
-                <span>Use custom settings instead of preset</span>
+          <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop files here or click to select">
+            <input id="fileInput" type="file" multiple accept=".jpg,.jpeg,.png,.doc,.docx,.pdf" hidden />
+            <div class="drop-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <h3>Drop files here, or <span class="browse-link">browse from PC</span></h3>
+            <p class="drop-hint">JPG, JPEG, PNG, DOC, DOCX, or PDF · single or multiple files</p>
+          </div>
+
+          <div id="fileQueueWrap" class="queue-wrap hidden">
+            <div class="queue-header">
+              <span id="queueCount" class="queue-count">0 files selected</span>
+              <button id="clearFilesBtn" class="text-btn" type="button">Clear all</button>
+            </div>
+            <ul id="fileList" class="file-list"></ul>
+          </div>
+
+          <!-- CONVERT PANEL -->
+          <div id="convertPanel" class="options-panel">
+            <div class="section-label">Output format</div>
+            <div class="format-grid" role="radiogroup" aria-label="Convert target format">
+              <button type="button" class="fmt-pill active" data-fmt="pdf">PDF</button>
+              <button type="button" class="fmt-pill" data-fmt="jpg">JPG</button>
+              <button type="button" class="fmt-pill" data-fmt="jpeg">JPEG</button>
+              <button type="button" class="fmt-pill" data-fmt="png">PNG</button>
+              <button type="button" class="fmt-pill" data-fmt="doc">DOC</button>
+              <button type="button" class="fmt-pill" data-fmt="docx">DOCX</button>
+            </div>
+
+            <div class="sub-options">
+              <label id="mergeWrap" class="checkbox-card hidden">
+                <input id="mergeToggle" type="checkbox" checked />
+                <span>Combine images into a single <strong id="mergeTargetLabel">PDF</strong></span>
               </label>
-              <div class="opt-field">
-                <label for="customQualityRange">Quality: <strong id="customQualityVal">68%</strong></label>
-                <input id="customQualityRange" type="range" min="15" max="95" value="68" />
+
+              <div id="pageSizeWrap" class="opt-field">
+                <label for="pageSizeSelect">PDF page size</label>
+                <select id="pageSizeSelect" class="select-input">
+                  <option value="fit" selected>Match image size</option>
+                  <option value="a4">A4 standard</option>
+                  <option value="letter">US Letter</option>
+                </select>
               </div>
-              <div class="opt-field">
-                <label for="maxDimSelect">Max Image Dimension</label>
-                <select id="maxDimSelect">
-                  <option value="0">Keep original dimensions</option>
-                  <option value="2560">2560 px (QHD)</option>
-                  <option value="1920" selected>1920 px (Full HD)</option>
-                  <option value="1280">1280 px (Compact)</option>
+
+              <div id="dpiWrap" class="opt-field hidden">
+                <label for="dpiSelect">Image clarity</label>
+                <select id="dpiSelect" class="select-input">
+                  <option value="150">Standard (150 DPI)</option>
+                  <option value="200" selected>Balanced (200 DPI)</option>
+                  <option value="300">Print ready (300 DPI)</option>
+                </select>
+              </div>
+
+              <div id="convQualityWrap" class="opt-field hidden">
+                <label for="convQualitySelect">JPG quality</label>
+                <select id="convQualitySelect" class="select-input">
+                  <option value="92" selected>High (92%)</option>
+                  <option value="82">Balanced (82%)</option>
                 </select>
               </div>
             </div>
-          </details>
-        </div>
-
-        <div id="targetSizeBox" class="target-size-box hidden">
-          <div class="target-input-row">
-            <div class="opt-field min-w-150">
-              <label for="targetSizeInput">Compress Each File Under</label>
-              <input id="targetSizeInput" class="num-input" type="number" min="1" step="any" value="100" />
-            </div>
-            <div class="opt-field min-w-100">
-              <label for="targetUnitSelect">Unit</label>
-              <select id="targetUnitSelect">
-                <option value="kb" selected>KB</option>
-                <option value="mb">MB</option>
-              </select>
-            </div>
-          </div>
-          <div class="quick-chips">
-            <span class="quick-label">Quick targets:</span>
-            <button type="button" class="chip-btn" data-val="50" data-unit="kb">50 KB</button>
-            <button type="button" class="chip-btn" data-val="100" data-unit="kb">100 KB</button>
-            <button type="button" class="chip-btn" data-val="200" data-unit="kb">200 KB</button>
-            <button type="button" class="chip-btn" data-val="500" data-unit="kb">500 KB</button>
-            <button type="button" class="chip-btn" data-val="1" data-unit="mb">1 MB</button>
-          </div>
-          <p class="helper-note">Automatically finds the highest quality &amp; resolution that fits under your target size (e.g., 1 MB → 100 KB or 50 KB).</p>
-        </div>
-      </div>
-
-      <!-- EXPAND PANEL -->
-      <div id="expandPanel" class="options-panel hidden">
-        <div class="section-label">Expansion Method</div>
-        <div class="sub-tabs" role="tablist" aria-label="Expansion method">
-          <button type="button" class="expand-sub-tab-btn active" data-emode="exact_size">Exact Size Required (KB / MB)</button>
-          <button type="button" class="expand-sub-tab-btn" data-emode="preset">Scale &amp; Quality Presets</button>
-        </div>
-
-        <div id="expandExactBox" class="target-size-box">
-          <div class="target-input-row">
-            <div class="opt-field min-w-165">
-              <label for="expandTargetSizeInput">Exact Size Required</label>
-              <input id="expandTargetSizeInput" class="num-input" type="number" min="1" step="any" value="500" />
-            </div>
-            <div class="opt-field min-w-100">
-              <label for="expandTargetUnitSelect">Unit</label>
-              <select id="expandTargetUnitSelect">
-                <option value="kb" selected>KB</option>
-                <option value="mb">MB</option>
-              </select>
-            </div>
-            <div class="opt-field min-w-205">
-              <label for="expandMatchModeSelect">Match Behavior</label>
-              <select id="expandMatchModeSelect">
-                <option value="exact" selected>Exact Size (= Target)</option>
-                <option value="at_least">Minimum Size (&#8805; Target)</option>
-              </select>
-            </div>
           </div>
 
-          <div class="quick-chips">
-            <span class="quick-label">Quick sizes:</span>
-            <button type="button" class="expand-chip-btn" data-val="50" data-unit="kb">50 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="100" data-unit="kb">100 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="200" data-unit="kb">200 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="500" data-unit="kb">500 KB</button>
-            <button type="button" class="expand-chip-btn" data-val="1" data-unit="mb">1 MB</button>
-            <button type="button" class="expand-chip-btn" data-val="2" data-unit="mb">2 MB</button>
-            <button type="button" class="expand-chip-btn" data-val="5" data-unit="mb">5 MB</button>
-          </div>
-
-          <div class="sub-options">
-            <div class="opt-field min-w-270">
-              <label for="expandContentModeSelect">Content &amp; Resolution Handling</label>
-              <select id="expandContentModeSelect">
-                <option value="upscale" selected>Smart Upscale + Exact Fit (Higher Res)</option>
-                <option value="preserve">Preserve Original Dimensions / Layout</option>
-              </select>
+          <!-- COMPRESS PANEL -->
+          <div id="compressPanel" class="options-panel hidden">
+            <div class="section-label">Method</div>
+            <div class="sub-tabs" role="tablist" aria-label="Compression method">
+              <button type="button" class="sub-tab-btn active" data-cmode="preset" role="tab" aria-selected="true">Quality presets</button>
+              <button type="button" class="sub-tab-btn" data-cmode="target_size" role="tab" aria-selected="false">Target file size</button>
             </div>
-            <label class="checkbox-card mt-18">
-              <input id="expandShrinkToggle" type="checkbox" />
-              <span>Fit exact size even if original is already larger</span>
-            </label>
-          </div>
 
-          <p class="helper-note">Expands <strong>JPG, JPEG, PNG, PDF, DOC, and DOCX</strong> to your exact required file size while keeping every output 100% valid and openable.</p>
-        </div>
-
-        <div id="expandPresetBox" class="hidden">
-          <div class="preset-grid" role="radiogroup" aria-label="Expansion preset">
-            <button type="button" class="expand-preset-card" data-epreset="moderate">
-              <strong>Moderate (1.5&#215;)</strong>
-              <span>1.5&#215; resolution &amp; high quality (95%)</span>
-            </button>
-            <button type="button" class="expand-preset-card active" data-epreset="high">
-              <strong>High (2&#215;) <em>Recommended</em></strong>
-              <span>2&#215; resolution &amp; lossless-grade output</span>
-            </button>
-            <button type="button" class="expand-preset-card" data-epreset="maximum">
-              <strong>Maximum (3&#215;)</strong>
-              <span>3&#215; resolution &amp; uncompressed streams</span>
-            </button>
-          </div>
-
-          <details class="advanced-box">
-            <summary>Custom scale &amp; quality options</summary>
-            <div class="sub-options mt-12">
-              <label class="checkbox-card">
-                <input id="expandCustomToggle" type="checkbox" />
-                <span>Use custom settings instead of preset</span>
-              </label>
-              <div class="opt-field">
-                <label for="expandScaleRange">Scale Factor: <strong id="expandScaleVal">2.0&#215;</strong></label>
-                <input id="expandScaleRange" type="range" min="1" max="4" step="0.5" value="2" />
+            <div id="presetCompBox">
+              <div class="preset-grid" role="radiogroup" aria-label="Compression preset">
+                <button type="button" class="preset-card" data-preset="light">
+                  <strong>Light</strong>
+                  <span>High detail, gentle reduction</span>
+                </button>
+                <button type="button" class="preset-card active" data-preset="balanced">
+                  <strong>Balanced <em>Recommended</em></strong>
+                  <span>Noticeably smaller, stays crisp</span>
+                </button>
+                <button type="button" class="preset-card" data-preset="maximum">
+                  <strong>Compact</strong>
+                  <span>Smallest size for fast sharing</span>
+                </button>
               </div>
-              <div class="opt-field">
-                <label for="expandQualityRange">JPEG Quality: <strong id="expandQualityVal">98%</strong></label>
-                <input id="expandQualityRange" type="range" min="80" max="100" value="98" />
+
+              <details class="advanced-box">
+                <summary>Fine-tune quality &amp; dimensions</summary>
+                <div class="sub-options mt-12">
+                  <label class="checkbox-card">
+                    <input id="customModeToggle" type="checkbox" />
+                    <span>Use custom values</span>
+                  </label>
+                  <div class="opt-field">
+                    <label for="customQualityRange">Quality: <strong id="customQualityVal">68%</strong></label>
+                    <input id="customQualityRange" type="range" min="15" max="95" value="68" />
+                  </div>
+                  <div class="opt-field">
+                    <label for="maxDimSelect">Maximum dimension</label>
+                    <select id="maxDimSelect" class="select-input">
+                      <option value="0">Keep original</option>
+                      <option value="2560">2560 px</option>
+                      <option value="1920" selected>1920 px</option>
+                      <option value="1280">1280 px</option>
+                    </select>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div id="targetSizeBox" class="target-size-box hidden">
+              <div class="target-input-row">
+                <div class="opt-field min-w-150">
+                  <label for="targetSizeInput">Maximum size per file</label>
+                  <input id="targetSizeInput" class="num-input" type="number" min="1" step="any" value="100" />
+                </div>
+                <div class="opt-field min-w-100">
+                  <label for="targetUnitSelect">Unit</label>
+                  <select id="targetUnitSelect" class="select-input">
+                    <option value="kb" selected>KB</option>
+                    <option value="mb">MB</option>
+                  </select>
+                </div>
               </div>
-              <label id="expandPdfRasterWrap" class="checkbox-card">
-                <input id="expandPdfRasterToggle" type="checkbox" />
-                <span>Render PDF pages at 300 DPI (visual upscale)</span>
+              <div class="quick-chips">
+                <span class="quick-label">Presets:</span>
+                <button type="button" class="chip-btn" data-val="50" data-unit="kb">50 KB</button>
+                <button type="button" class="chip-btn" data-val="100" data-unit="kb">100 KB</button>
+                <button type="button" class="chip-btn" data-val="200" data-unit="kb">200 KB</button>
+                <button type="button" class="chip-btn" data-val="500" data-unit="kb">500 KB</button>
+                <button type="button" class="chip-btn" data-val="1" data-unit="mb">1 MB</button>
+              </div>
+              <div class="sub-options">
+                <label class="checkbox-card">
+                  <input id="allowRasterizeToggle" type="checkbox" />
+                  <span>Allow PDF page rasterization to meet very tight limits (turns vector PDF pages into compact images)</span>
+                </label>
+              </div>
+              <p class="helper-note">Automatically balances clarity and dimensions to stay under your target limit.</p>
+            </div>
+          </div>
+
+          <!-- EXPAND PANEL -->
+          <div id="expandPanel" class="options-panel hidden">
+            <div class="section-label">Method</div>
+            <div class="sub-tabs" role="tablist" aria-label="Expansion method">
+              <button type="button" class="expand-sub-tab-btn active" data-emode="exact_size" role="tab" aria-selected="true">Exact file size</button>
+              <button type="button" class="expand-sub-tab-btn" data-emode="preset" role="tab" aria-selected="false">Scale presets</button>
+            </div>
+
+            <div id="expandExactBox" class="target-size-box">
+              <div class="target-input-row">
+                <div class="opt-field min-w-165">
+                  <label for="expandTargetSizeInput">Required size</label>
+                  <input id="expandTargetSizeInput" class="num-input" type="number" min="1" step="any" value="500" />
+                </div>
+                <div class="opt-field min-w-100">
+                  <label for="expandTargetUnitSelect">Unit</label>
+                  <select id="expandTargetUnitSelect" class="select-input">
+                    <option value="kb" selected>KB</option>
+                    <option value="mb">MB</option>
+                  </select>
+                </div>
+                <div class="opt-field min-w-205">
+                  <label for="expandMatchModeSelect">Target matching</label>
+                  <select id="expandMatchModeSelect" class="select-input">
+                    <option value="exact" selected>Exact match (= target)</option>
+                    <option value="at_least">Minimum size (&#8805; target)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="quick-chips">
+                <span class="quick-label">Presets:</span>
+                <button type="button" class="expand-chip-btn" data-val="50" data-unit="kb">50 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="100" data-unit="kb">100 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="200" data-unit="kb">200 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="500" data-unit="kb">500 KB</button>
+                <button type="button" class="expand-chip-btn" data-val="1" data-unit="mb">1 MB</button>
+                <button type="button" class="expand-chip-btn" data-val="2" data-unit="mb">2 MB</button>
+                <button type="button" class="expand-chip-btn" data-val="5" data-unit="mb">5 MB</button>
+              </div>
+
+              <div class="sub-options">
+                <div class="opt-field min-w-270">
+                  <label for="expandContentModeSelect">Image &amp; page handling</label>
+                  <select id="expandContentModeSelect" class="select-input">
+                    <option value="upscale" selected>Enhance resolution to match size</option>
+                    <option value="preserve">Keep original dimensions</option>
+                  </select>
+                </div>
+                <label class="checkbox-card mt-18">
+                  <input id="expandShrinkToggle" type="checkbox" />
+                  <span>Also shrink if already larger</span>
+                </label>
+              </div>
+
+              <p class="helper-note">Adjusts files to your required size while keeping every output valid and readable.</p>
+            </div>
+
+            <div id="expandPresetBox" class="hidden">
+              <div class="preset-grid" role="radiogroup" aria-label="Expansion preset">
+                <button type="button" class="expand-preset-card" data-epreset="moderate">
+                  <strong>Moderate (1.5&#215;)</strong>
+                  <span>1.5&#215; resolution, high clarity</span>
+                </button>
+                <button type="button" class="expand-preset-card active" data-epreset="high">
+                  <strong>High (2&#215;) <em>Recommended</em></strong>
+                  <span>2&#215; resolution, crisp output</span>
+                </button>
+                <button type="button" class="expand-preset-card" data-epreset="maximum">
+                  <strong>Maximum (3&#215;)</strong>
+                  <span>3&#215; resolution, full fidelity</span>
+                </button>
+              </div>
+
+              <details class="advanced-box">
+                <summary>Fine-tune scale &amp; quality</summary>
+                <div class="sub-options mt-12">
+                  <label class="checkbox-card">
+                    <input id="expandCustomToggle" type="checkbox" />
+                    <span>Use custom values</span>
+                  </label>
+                  <div class="opt-field">
+                    <label for="expandScaleRange">Scale factor: <strong id="expandScaleVal">2.0&#215;</strong></label>
+                    <input id="expandScaleRange" type="range" min="1" max="4" step="0.5" value="2" />
+                  </div>
+                  <div class="opt-field">
+                    <label for="expandQualityRange">JPG quality: <strong id="expandQualityVal">98%</strong></label>
+                    <input id="expandQualityRange" type="range" min="80" max="100" value="98" />
+                  </div>
+                  <label id="expandPdfRasterWrap" class="checkbox-card">
+                    <input id="expandPdfRasterToggle" type="checkbox" />
+                    <span>Render PDF pages at 300 DPI</span>
+                  </label>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- MERGE PANEL -->
+          <div id="mergePanel" class="options-panel hidden">
+            <div class="section-label">Output format</div>
+            <div class="format-grid" role="radiogroup" aria-label="Merge target format">
+              <button type="button" class="merge-fmt-pill active" data-mfmt="pdf">PDF</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="jpg">JPG</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="jpeg">JPEG</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="png">PNG</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="doc">DOC</button>
+              <button type="button" class="merge-fmt-pill" data-mfmt="docx">DOCX</button>
+            </div>
+
+            <div class="sub-options">
+              <div id="mergeImgOpts" class="sub-options hidden mt-0">
+                <div class="opt-field">
+                  <label for="mergeLayoutSelect">Layout</label>
+                  <select id="mergeLayoutSelect" class="select-input">
+                    <option value="vertical" selected>Vertical stack</option>
+                    <option value="horizontal">Side by side</option>
+                    <option value="grid">Two-column grid</option>
+                  </select>
+                </div>
+                <div class="opt-field">
+                  <label for="mergeScaleSelect">Sizing</label>
+                  <select id="mergeScaleSelect" class="select-input">
+                    <option value="original" selected>Keep original resolution</option>
+                    <option value="fit_width">Match width / height</option>
+                  </select>
+                </div>
+                <div class="opt-field min-w-140">
+                  <label for="mergeGapSelect">Spacing</label>
+                  <select id="mergeGapSelect" class="select-input">
+                    <option value="0" selected>None (0 px)</option>
+                    <option value="12">Clean gap (12 px)</option>
+                  </select>
+                </div>
+                <div id="mergeDpiWrap" class="opt-field hidden">
+                  <label for="mergeDpiSelect">Document clarity</label>
+                  <select id="mergeDpiSelect" class="select-input">
+                    <option value="200" selected>Balanced (200 DPI)</option>
+                    <option value="300">Print ready (300 DPI)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="mergePdfOpts" class="opt-field">
+                <label for="mergePageSizeSelect">Page size for images</label>
+                <select id="mergePageSizeSelect" class="select-input">
+                  <option value="fit" selected>Match original image</option>
+                  <option value="a4">A4 standard</option>
+                  <option value="letter">US Letter</option>
+                </select>
+              </div>
+
+              <label id="mergeDocOpts" class="checkbox-card hidden">
+                <input id="mergePageBreakToggle" type="checkbox" checked />
+                <span>Start each file on a new page</span>
               </label>
             </div>
-          </details>
-        </div>
-      </div>
+            <p id="mergeQualityNote" class="helper-note"></p>
+          </div>
 
-      <!-- MERGE PANEL -->
-      <div id="mergePanel" class="options-panel hidden">
-        <div class="section-label">Merge Into Single Output (Full Quality)</div>
-        <div class="format-grid" role="radiogroup" aria-label="Merge target format">
-          <button type="button" class="merge-fmt-pill active" data-mfmt="pdf">PDF</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="jpg">JPG</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="jpeg">JPEG</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="png">PNG</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="doc">DOC</button>
-          <button type="button" class="merge-fmt-pill" data-mfmt="docx">DOCX</button>
-        </div>
+          <!-- SCAN TO PDF PANEL -->
+          <div id="scanPanel" class="scan-panel hidden">
+            <div class="scan-source-tabs" role="tablist" aria-label="Scan source">
+              <button type="button" class="scan-source-tab active" data-ssource="camera" role="tab" aria-selected="true">
+                <strong>Camera</strong>
+                <span>Built-in or USB cam</span>
+              </button>
+              <button type="button" class="scan-source-tab" data-ssource="hardware" role="tab" aria-selected="false">
+                <strong>Scanner machine</strong>
+                <span>USB, Wi-Fi &amp; flatbed</span>
+              </button>
+              <button type="button" class="scan-source-tab" data-ssource="device" role="tab" aria-selected="false">
+                <strong>USB / Bluetooth</strong>
+                <span>Direct &amp; handheld</span>
+              </button>
+              <button type="button" class="scan-source-tab" data-ssource="folder" role="tab" aria-selected="false">
+                <strong>Import / Folder</strong>
+                <span>Watch, drop or paste</span>
+              </button>
+            </div>
 
-        <div class="sub-options">
-          <div id="mergeImgOpts" class="sub-options hidden mt-0">
-            <div class="opt-field">
-              <label for="mergeLayoutSelect">Stitch Layout</label>
-              <select id="mergeLayoutSelect">
-                <option value="vertical" selected>Vertical Stack (Top to Bottom)</option>
-                <option value="horizontal">Horizontal Strip (Side by Side)</option>
-                <option value="grid">2-Column Grid</option>
-              </select>
+            <div id="scanSrcCamera" class="scan-source-pane">
+              <div class="scan-perms-grid">
+                <div class="scan-perm-card">
+                  <div class="scan-perm-copy">
+                    <strong>Camera access</strong>
+                    <span id="scanCamStatus">Off until you enable it</span>
+                  </div>
+                  <div class="opt-field scan-inline-field">
+                    <label for="scanCamDeviceSelect">Camera device</label>
+                    <select id="scanCamDeviceSelect" class="select-input">
+                      <option value="">Default camera</option>
+                    </select>
+                  </div>
+                  <div class="scan-perm-actions">
+                    <button id="scanCamToggleBtn" type="button" class="primary-btn compact-btn">Enable camera</button>
+                    <button id="scanCamRefreshBtn" type="button" class="ghost-dark-btn">Refresh</button>
+                    <button id="scanPickPhotoBtn" type="button" class="ghost-dark-btn">Add photo</button>
+                    <input id="scanFileInput" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff,application/pdf,.tif,.tiff" multiple hidden />
+                  </div>
+                </div>
+
+                <div class="scan-perm-card">
+                  <div class="scan-perm-copy">
+                    <strong>Location tag <span class="label-hint">Optional</span></strong>
+                    <span id="scanLocStatus">Not requested</span>
+                  </div>
+                  <div class="scan-perm-actions">
+                    <label class="checkbox-card">
+                      <input id="scanLocToggle" type="checkbox" />
+                      <span>Include location</span>
+                    </label>
+                    <button id="scanLocClearBtn" type="button" class="text-btn hidden">Clear</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="scanViewfinderWrap" class="scan-viewfinder-wrap hidden">
+                <div class="scan-viewfinder">
+                  <video id="scanVideo" autoplay playsinline muted></video>
+                  <div class="scan-frame-guide" aria-hidden="true">
+                    <span class="corner tl"></span>
+                    <span class="corner tr"></span>
+                    <span class="corner bl"></span>
+                    <span class="corner br"></span>
+                  </div>
+                  <div id="scanFlash" class="scan-flash" aria-hidden="true"></div>
+                </div>
+                <div class="scan-capture-bar">
+                  <button id="scanCaptureBtn" type="button" class="primary-btn compact-btn">Capture page</button>
+                  <button id="scanStopCamBtn" type="button" class="ghost-dark-btn">Close camera</button>
+                </div>
+              </div>
             </div>
-            <div class="opt-field">
-              <label for="mergeScaleSelect">Image Sizing</label>
-              <select id="mergeScaleSelect">
-                <option value="original" selected>Keep Original Resolution (No Resampling)</option>
-                <option value="fit_width">Align Uniform Width / Height</option>
-              </select>
+
+            <div id="scanSrcHardware" class="scan-source-pane hidden">
+              <div class="scan-perm-card">
+                <div class="scan-card-head">
+                  <div class="scan-perm-copy">
+                    <strong>Connected scanning machines</strong>
+                    <span id="scanHwStatus">Checking for scanners on this computer...</span>
+                  </div>
+                  <span id="scanHwBadge" class="scan-status-pill">Not checked</span>
+                </div>
+
+                <div id="scanHwSetupBox" class="scan-bridge-setup hidden">
+                  <p class="helper-note mt-0">
+                    Run the lightweight <strong>File Studio Scanner Helper</strong> on your computer to detect Windows WIA, Linux/macOS SANE, and AirScan/eSCL scanners — pages transfer straight into this tab over loopback (<code>127.0.0.1</code>).
+                  </p>
+                  <div class="scan-perm-actions">
+                    <button id="scanHwRetryBtn" type="button" class="primary-btn compact-btn">Check again</button>
+                    <button id="scanHwDlScriptBtn" type="button" class="ghost-dark-btn">Download helper (.py)</button>
+                    <button id="scanHwDlBatBtn" type="button" class="ghost-dark-btn">Windows launcher (.bat)</button>
+                  </div>
+                  <ol class="scan-steps-list">
+                    <li>Save both files in the same folder and double-click <code>Start-ScannerBridge.bat</code> (or run <code>python scanner_bridge.py</code>).</li>
+                    <li>Keep the small helper window open, then click <strong>Check again</strong>.</li>
+                  </ol>
+                </div>
+
+                <div id="scanHwControls" class="scan-hw-controls hidden">
+                  <div class="sub-options">
+                    <div class="opt-field">
+                      <label for="scanHwDeviceSelect">Scanner</label>
+                      <select id="scanHwDeviceSelect" class="select-input">
+                        <option value="">No scanners found</option>
+                      </select>
+                    </div>
+                    <div class="opt-field">
+                      <label for="scanHwSourceSelect">Paper source</label>
+                      <select id="scanHwSourceSelect" class="select-input">
+                        <option value="flatbed">Flatbed glass</option>
+                        <option value="adf">Document feeder (ADF)</option>
+                      </select>
+                    </div>
+                    <div class="opt-field">
+                      <label for="scanHwColorSelect">Color mode</label>
+                      <select id="scanHwColorSelect" class="select-input">
+                        <option value="color" selected>Color</option>
+                        <option value="grayscale">Grayscale</option>
+                        <option value="bw">Black &amp; white</option>
+                      </select>
+                    </div>
+                    <div class="opt-field">
+                      <label for="scanHwDpiSelect">Resolution</label>
+                      <select id="scanHwDpiSelect" class="select-input">
+                        <option value="150">150 DPI (Fast)</option>
+                        <option value="200" selected>200 DPI (Standard)</option>
+                        <option value="300">300 DPI (Sharp)</option>
+                        <option value="600">600 DPI (Archive)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div id="scanHwMaxPagesWrap" class="opt-field scan-inline-field hidden">
+                    <label for="scanHwMaxPagesInput">Max feeder pages</label>
+                    <input id="scanHwMaxPagesInput" class="text-input" type="number" min="1" max="25" value="10" />
+                  </div>
+                  <div class="scan-perm-actions">
+                    <button id="scanHwScanBtn" type="button" class="primary-btn compact-btn" disabled>Scan page</button>
+                    <button id="scanHwRefreshBtn" type="button" class="ghost-dark-btn">Refresh scanners</button>
+                  </div>
+
+                  <div class="scan-escl-box">
+                    <div class="section-label">Add Wi-Fi / network scanner (AirScan / eSCL)</div>
+                    <div class="scan-escl-row">
+                      <input id="scanEsclUrlInput" class="text-input" type="text" placeholder="http://192.168.1.50" />
+                      <button id="scanEsclAddBtn" type="button" class="ghost-dark-btn">Detect</button>
+                    </div>
+                    <label class="checkbox-card scan-inline-check">
+                      <input id="scanEsclInsecureTls" type="checkbox" />
+                      <span>Allow self-signed HTTPS certificate on local network</span>
+                    </label>
+                  </div>
+                </div>
+                <div id="scanHwAlert" class="scan-inline-note hidden"></div>
+              </div>
             </div>
-            <div class="opt-field min-w-140">
-              <label for="mergeGapSelect">Spacing</label>
-              <select id="mergeGapSelect">
-                <option value="0" selected>None (0 px)</option>
-                <option value="12">Clean Gap (12 px)</option>
-              </select>
+
+            <div id="scanSrcDevice" class="scan-source-pane hidden">
+              <div class="scan-device-grid">
+                <div class="scan-perm-card">
+                  <div class="scan-card-head">
+                    <div class="scan-perm-copy">
+                      <strong>Bluetooth scanner</strong>
+                      <span id="scanBtStatus">Ready to pair a Bluetooth Low Energy device</span>
+                    </div>
+                    <span id="scanBtBadge" class="scan-status-pill">Idle</span>
+                  </div>
+                  <div id="scanBtMeta" class="scan-device-meta hidden"></div>
+                  <div class="scan-perm-actions">
+                    <button id="scanBtConnectBtn" type="button" class="primary-btn compact-btn">Pair Bluetooth</button>
+                    <button id="scanBtDisconnectBtn" type="button" class="ghost-dark-btn hidden">Disconnect</button>
+                  </div>
+                </div>
+
+                <div class="scan-perm-card">
+                  <div class="scan-card-head">
+                    <div class="scan-perm-copy">
+                      <strong>USB device</strong>
+                      <span id="scanUsbStatus">Plug in a USB scanner and click connect</span>
+                    </div>
+                    <span id="scanUsbBadge" class="scan-status-pill">Idle</span>
+                  </div>
+                  <div id="scanUsbMeta" class="scan-device-meta hidden"></div>
+                  <div class="scan-perm-actions">
+                    <button id="scanUsbConnectBtn" type="button" class="primary-btn compact-btn">Connect USB</button>
+                    <button id="scanUsbDisconnectBtn" type="button" class="ghost-dark-btn hidden">Disconnect</button>
+                  </div>
+                </div>
+
+                <div class="scan-perm-card">
+                  <div class="scan-card-head">
+                    <div class="scan-perm-copy">
+                      <strong>Serial / Bluetooth COM</strong>
+                      <span id="scanSerStatus">For paired Classic Bluetooth SPP or USB-serial scanners</span>
+                    </div>
+                    <span id="scanSerBadge" class="scan-status-pill">Idle</span>
+                  </div>
+                  <div class="opt-field scan-inline-field">
+                    <label for="scanSerBaudSelect">Baud rate</label>
+                    <select id="scanSerBaudSelect" class="select-input">
+                      <option value="9600">9600 (Barcode / handheld)</option>
+                      <option value="19200">19200</option>
+                      <option value="38400">38400</option>
+                      <option value="57600">57600</option>
+                      <option value="115200" selected>115200 (Standard)</option>
+                      <option value="921600">921600 (High speed)</option>
+                    </select>
+                  </div>
+                  <div id="scanSerMeta" class="scan-device-meta hidden"></div>
+                  <div class="scan-perm-actions">
+                    <button id="scanSerConnectBtn" type="button" class="primary-btn compact-btn">Connect port</button>
+                    <button id="scanSerDisconnectBtn" type="button" class="ghost-dark-btn hidden">Disconnect</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="scanStreamBox" class="scan-perm-card hidden">
+                <div class="scan-card-head">
+                  <div class="scan-perm-copy">
+                    <strong>Incoming device data</strong>
+                    <span id="scanStreamStats">0 bytes received · JPEG/PNG images import automatically</span>
+                  </div>
+                  <label class="checkbox-card scan-inline-check">
+                    <input id="scanStreamAutoToggle" type="checkbox" checked />
+                    <span>Auto-import images</span>
+                  </label>
+                </div>
+                <pre id="scanStreamTextPreview" class="scan-text-preview hidden"></pre>
+                <div class="scan-perm-actions">
+                  <button id="scanStreamToPageBtn" type="button" class="primary-btn compact-btn hidden">Turn text into page</button>
+                  <button id="scanStreamClearBtn" type="button" class="ghost-dark-btn">Clear buffer</button>
+                </div>
+              </div>
             </div>
-            <div id="mergeDpiWrap" class="opt-field hidden">
-              <label for="mergeDpiSelect">PDF/DOC Render DPI</label>
-              <select id="mergeDpiSelect">
-                <option value="200" selected>200 DPI (Sharp)</option>
-                <option value="300">300 DPI (Print Quality)</option>
-              </select>
+
+            <div id="scanSrcFolder" class="scan-source-pane hidden">
+              <div class="scan-perm-card">
+                <div class="scan-card-head">
+                  <div class="scan-perm-copy">
+                    <strong>Auto-watch scanner folder</strong>
+                    <span id="scanFolderStatus">Link your scanner&apos;s output folder, SD card, or Bluetooth downloads folder</span>
+                  </div>
+                  <span id="scanFolderBadge" class="scan-status-pill">Off</span>
+                </div>
+                <div class="scan-perm-actions">
+                  <button id="scanFolderPickBtn" type="button" class="primary-btn compact-btn">Watch folder</button>
+                  <button id="scanFolderCheckBtn" type="button" class="ghost-dark-btn hidden">Check now</button>
+                  <button id="scanFolderStopBtn" type="button" class="ghost-dark-btn hidden">Stop watching</button>
+                </div>
+              </div>
+
+              <div id="scanImportDropZone" class="scan-drop-target" tabindex="0" role="button" aria-label="Drop scanned files here">
+                <input id="scanImportInput" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/tiff,application/pdf,.tif,.tiff" multiple hidden />
+                <strong>Drop scanned pages here</strong>
+                <span>JPG, PNG, TIFF (multi-page), BMP, WebP, or PDF</span>
+                <div class="scan-perm-actions">
+                  <button id="scanImportPickBtn" type="button" class="ghost-dark-btn">Choose files</button>
+                  <button id="scanPasteBtn" type="button" class="ghost-dark-btn">Paste from clipboard</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="scanPagesWrap" class="scan-pages-wrap hidden">
+              <div class="queue-header">
+                <span id="scanPagesCount" class="queue-count">0 pages scanned</span>
+                <button id="scanClearPagesBtn" class="text-btn" type="button">Clear pages</button>
+              </div>
+              <ul id="scanPagesGrid" class="scan-pages-grid"></ul>
+            </div>
+
+            <div class="options-panel">
+              <div class="section-label">Scan style</div>
+              <div class="format-grid format-grid-4" role="radiogroup" aria-label="Scan filter">
+                <button type="button" class="scan-filter-pill" data-sfilter="original">Original</button>
+                <button type="button" class="scan-filter-pill active" data-sfilter="enhanced">Enhanced</button>
+                <button type="button" class="scan-filter-pill" data-sfilter="grayscale">Grayscale</button>
+                <button type="button" class="scan-filter-pill" data-sfilter="bw">B&amp;W crisp</button>
+              </div>
+              <div class="sub-options">
+                <div class="opt-field">
+                  <label for="scanPageSizeSelect">PDF page size</label>
+                  <select id="scanPageSizeSelect" class="select-input">
+                    <option value="a4" selected>A4 standard</option>
+                    <option value="letter">US Letter</option>
+                    <option value="fit">Match page image</option>
+                  </select>
+                </div>
+                <div class="opt-field">
+                  <label for="scanQualitySelect">Output quality</label>
+                  <select id="scanQualitySelect" class="select-input">
+                    <option value="90">High (90%)</option>
+                    <option value="84" selected>Balanced (84%)</option>
+                    <option value="72">Compact (72%)</option>
+                  </select>
+                </div>
+              </div>
+              <p class="helper-note">Zero retention: scanned PDFs remain encrypted in RAM only until you close this tab.</p>
             </div>
           </div>
 
-          <div id="mergePdfOpts" class="opt-field">
-            <label for="mergePageSizeSelect">Image Page Size (if mixing images)</label>
-            <select id="mergePageSizeSelect">
-              <option value="fit" selected>Fit Page to Original Image</option>
-              <option value="a4">Standard A4</option>
-            </select>
+          <!-- MARKDOWN PANEL -->
+          <div id="markdownPanel" class="options-panel hidden">
+            <div class="section-label">Cleanup style</div>
+            <div class="preset-grid" role="radiogroup" aria-label="Markdown cleanup style">
+              <button type="button" class="md-preset-card" data-mpreset="compact">
+                <strong>Compact for AI</strong>
+                <span>Tight spacing &amp; minimal boilerplate for lowest token usage</span>
+              </button>
+              <button type="button" class="md-preset-card active" data-mpreset="clean">
+                <strong>Clean <em>Recommended</em></strong>
+                <span>Headings, lists &amp; tables kept; headers &amp; page numbers stripped</span>
+              </button>
+              <button type="button" class="md-preset-card" data-mpreset="preserve">
+                <strong>Preserve structure</strong>
+                <span>Keeps page markers, emphasis &amp; full original wording</span>
+              </button>
+            </div>
+            <div class="sub-options">
+              <div class="opt-field min-w-270">
+                <label for="mdTokenizerSelect">Token counter standard</label>
+                <select id="mdTokenizerSelect" class="select-input">
+                  <option value="o200k_base" selected>o200k_base (GPT-4o / modern standard)</option>
+                  <option value="cl100k_base">cl100k_base (GPT-4 / standard)</option>
+                </select>
+              </div>
+              <label class="checkbox-card mt-18">
+                <input id="mdCombineToggle" type="checkbox" />
+                <span>Combine multiple files into one .md</span>
+              </label>
+            </div>
+            <p class="helper-note">Works with <strong>PDF, DOC, and DOCX</strong> locally with 0 internet calls.</p>
           </div>
 
-          <label id="mergeDocOpts" class="checkbox-card hidden">
-            <input id="mergePageBreakToggle" type="checkbox" checked />
-            <span>Start each merged file on a new page</span>
-          </label>
-        </div>
-        <p id="mergeQualityNote" class="helper-note"></p>
-      </div>
+          <div class="action-bar">
+            <button id="runBtn" class="primary-btn" type="button" disabled>
+              Select files to start
+            </button>
+            <button id="cancelRunBtn" class="ghost-dark-btn hidden" type="button">Cancel</button>
+          </div>
+          <div id="uploadProgressWrap" class="upload-progress-wrap hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Upload progress">
+            <div id="uploadProgressBar" class="upload-progress-bar"></div>
+          </div>
 
-      <div class="action-bar">
-        <button id="runBtn" class="primary-btn" type="button" disabled>
-          Select files to start
-        </button>
-      </div>
+          <div id="errorBox" class="alert-error hidden" role="alert"></div>
+        </section>
 
-      <div id="errorBox" class="alert-error hidden" role="alert"></div>
-    </section>
-
-    <section id="resultsCard" class="workspace-card results-card hidden">
-      <div class="results-header">
-        <div>
-          <h3 id="resultsTitle">Completed</h3>
-          <p id="resultsSummary" class="subtitle-dark"></p>
-        </div>
-        <div class="results-actions">
-          <button id="wipeNowBtn" class="wipe-btn" type="button">Wipe Data Now</button>
-          <button id="bundleBtn" class="bundle-btn hidden" type="button">Download All (.zip)</button>
-        </div>
+        <section id="resultsCard" class="workspace-card results-card hidden">
+          <div class="results-header">
+            <div>
+              <h3 id="resultsTitle">Ready to download</h3>
+              <p id="resultsSummary" class="subtitle-dark"></p>
+            </div>
+            <div class="results-actions">
+              <button id="wipeNowBtn" class="wipe-btn" type="button">Wipe Data Now</button>
+              <button id="bundleBtn" class="bundle-btn hidden" type="button">Download all (.zip)</button>
+            </div>
+          </div>
+          <div id="resultsNoticeBox" class="alert-success hidden" role="status"></div>
+          <div id="mdMetricsBox" class="md-metrics-box hidden">
+            <div class="md-metrics-head">
+              <strong>Token summary</strong>
+              <span id="mdTokenizerBadge" class="md-std-badge">o200k_base</span>
+            </div>
+            <div class="md-kpi-grid">
+              <div class="md-kpi"><span class="md-kpi-label">Original tokens</span><strong id="mdOrigTokens">0</strong></div>
+              <div class="md-kpi"><span class="md-kpi-label">Markdown tokens</span><strong id="mdOutTokens">0</strong></div>
+              <div class="md-kpi"><span class="md-kpi-label">Tokens saved</span><strong id="mdSavedTokens" class="accent">0</strong></div>
+              <div class="md-kpi"><span class="md-kpi-label">Reduction</span><strong id="mdReductionPct" class="accent">0%</strong></div>
+            </div>
+            <p id="mdDetailLine" class="helper-note mt-12"></p>
+            <div class="md-preview-wrap">
+              <div class="md-preview-head">
+                <span>Preview</span>
+                <button id="mdCopyBtn" type="button" class="ghost-dark-btn">Copy Markdown</button>
+              </div>
+              <pre id="mdPreviewCode" class="md-preview-code"></pre>
+            </div>
+          </div>
+          <ul id="resultsList" class="results-list"></ul>
+        </section>
       </div>
-      <ul id="resultsList" class="results-list"></ul>
     </section>
   </main>
 
@@ -386,24 +823,80 @@
     <div class="dialog-body">
       <p><strong>Internet Required?</strong> <span class="badge-green">No — 0% Internet Needed</span></p>
       <p><strong>Database / Account Required?</strong> <span class="badge-green">No — Database-less, No Sign-In</span></p>
-      <p>All processing runs directly on your PC using local Python libraries and Microsoft Word. No files ever leave your computer.</p>
-      <h4>Privacy &amp; Permanent Auto-Deletion</h4>
+      <p>All processing runs directly on your PC using local Python libraries and Microsoft Word / LibreOffice. No files ever leave your computer.</p>
+      <h4>Privacy &amp; Auto-Deletion</h4>
       <ul>
-        <li><strong>Zero Storage:</strong> Uploaded input files and temp files are permanently overwritten (random + zeros) and deleted immediately after processing finishes.</li>
+        <li><strong>Zero Storage:</strong> Uploaded inputs and temp files are permanently overwritten and deleted immediately after processing finishes.</li>
         <li><strong>Per-Tab Ephemeral AES-256-GCM Encryption:</strong> Outputs ready for download are encrypted in volatile RAM with a per-tab key bound to your session token and IP.</li>
-        <li><strong>Instant Wipe on Tab Close:</strong> Closing or refreshing the tab automatically triggers immediate wipe of keys, memory buffers, and any temporary files (with a 90s heartbeat backup reaper if the browser crashes).</li>
-        <li><strong>Anti-Bot, Anti-Phishing &amp; Anti-CSRF:</strong> Protected by strict Host, Origin, `Sec-Fetch-Site`, CSP (`frame-ancestors 'none'`), magic-byte file checks, and rate limiting.</li>
+        <li><strong>Instant Wipe on Tab Close:</strong> Closing or refreshing the tab automatically wipes keys, memory buffers, and temporary files.</li>
+        <li><strong>File Lock (8+ chars):</strong> Password-protect outputs locally with native AES-256 PDF or AES-256-GCM <code>.locked</code> containers.</li>
       </ul>
-      <h4>Ways to Host &amp; Launch Locally</h4>
+      <h4>Local Launchers</h4>
       <ul>
-        <li><strong>On-Demand Launcher (Localhost Only):</strong> Double-click <code>Start-LocalFileConverter.bat</code> inside this folder whenever needed. Close its console window (or run <code>Stop-LocalFileConverter.bat</code>) when finished to free 100% of RAM.</li>
-        <li><strong>Standalone App Window Mode:</strong> Double-click <code>Start-AppWindow.bat</code> to launch in a dedicated Edge or Chrome app window without browser tabs.</li>
-        <li><strong>Home Wi-Fi / LAN Mode:</strong> Double-click <code>Start-LAN.bat</code> to access from your phone/tablet on the same Private Wi-Fi (each tab session stays strictly isolated).</li>
-        <li><strong>Environment Check &amp; Setup:</strong> Run <code>Setup-Local.bat</code> to verify Python dependencies and Microsoft Word / LibreOffice availability.</li>
+        <li><code>Start-LocalFileConverter.bat</code> — localhost browser launch.</li>
+        <li><code>Start-AppWindow.bat</code> — standalone Edge/Chrome app window.</li>
+        <li><code>Start-LAN.bat</code> — offline Home Wi-Fi / LAN access.</li>
+        <li><code>Setup-Local.bat</code> — dependency setup &amp; diagnostics.</li>
       </ul>
     </div>
   </dialog>
 
-  <script src="/static/app.js?v=20261220-local1"></script>
+  <dialog id="fileLockDialog" class="info-dialog">
+    <div class="dialog-head">
+      <h3 id="flDialogTitle">Set password</h3>
+      <button id="flCloseBtn" class="text-btn" type="button">Close</button>
+    </div>
+    <div class="dialog-body">
+      <div class="share-file-banner">
+        <strong id="flFileName">file.pdf</strong>
+        <span id="flDesc" class="subtitle-dark">Encrypts your file with a password.</span>
+      </div>
+      <div id="flNoticeBox" class="alert-success hidden" role="status"></div>
+      <div id="flErrorBox" class="alert-error hidden" role="alert"></div>
+      <form id="fileLockForm" class="auth-form mt-12" novalidate>
+        <div class="opt-field">
+          <label for="flPasswordInput">Password</label>
+          <div class="pw-input-wrap">
+            <input id="flPasswordInput" class="text-input" type="password" autocomplete="new-password" placeholder="8+ characters" required />
+            <button id="flPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <div id="flConfirmWrap" class="opt-field">
+          <label for="flConfirmInput">Confirm password</label>
+          <input id="flConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
+        </div>
+        <button id="flSubmitBtn" type="submit" class="primary-btn">Set password &amp; Lock</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="unlockFileDialog" class="info-dialog">
+    <div class="dialog-head">
+      <h3>Unlock a locked file</h3>
+      <button id="ufCloseBtn" class="text-btn" type="button">Close</button>
+    </div>
+    <div class="dialog-body">
+      <p class="helper-note mt-0">Pick any <strong>.locked</strong> file or password-protected <strong>PDF</strong> from your device, enter the password, and download the unlocked original.</p>
+      <div id="ufNoticeBox" class="alert-success hidden" role="status"></div>
+      <div id="ufErrorBox" class="alert-error hidden" role="alert"></div>
+      <form id="unlockFileForm" class="auth-form mt-12" novalidate>
+        <div class="opt-field">
+          <label for="ufFileInput">Locked file</label>
+          <input id="ufFileInput" class="text-input" type="file" accept=".locked,.pdf,application/pdf,application/octet-stream" required />
+        </div>
+        <div class="opt-field">
+          <label for="ufPasswordInput">Password</label>
+          <div class="pw-input-wrap">
+            <input id="ufPasswordInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter file password" required />
+            <button id="ufPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <button id="ufSubmitBtn" type="submit" class="primary-btn">Unlock &amp; Download</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js?v=20261227-nobadge"></script>
+  <script src="/static/scanner.js?v=20261227-nobadge"></script>
 </body>
 </html>

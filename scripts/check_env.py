@@ -59,16 +59,25 @@ def main() -> int:
     lo_path = shutil.which("soffice") or shutil.which("libreoffice")
     print("Office Conversion Engines:")
     if word_path:
-        print(f"  [OK     ] Microsoft Word: {word_path}")
+        has_pywin32 = (
+            importlib.util.find_spec("win32com") is not None
+            and importlib.util.find_spec("pythoncom") is not None
+        )
+        if has_pywin32:
+            print(f"  [OK     ] Microsoft Word + pywin32: {word_path}")
+        elif lo_path:
+            print(f"  [WARN   ] Microsoft Word found ({word_path}) but pywin32 is missing; using LibreOffice: {lo_path}")
+        else:
+            print(f"  [WARN   ] Microsoft Word found ({word_path}) but pywin32 is missing (.doc conversion requires `pip install pywin32` or LibreOffice)")
     elif lo_path:
         print(f"  [OK     ] LibreOffice: {lo_path}")
     else:
         print("  [WARN   ] Neither Microsoft Word nor LibreOffice found (images/PDF/DOCX still work; .doc requires Word/LibreOffice)")
 
     jobs_dir = APP_DIR / "jobs"
-    jobs_dir.mkdir(parents=True, exist_ok=True)
     probe = jobs_dir / ".write_probe"
     try:
+        jobs_dir.mkdir(parents=True, exist_ok=True)
         probe.write_text("ok", encoding="utf-8")
         probe.unlink()
         print("  [OK     ] Workspace folder writable: jobs\\")
