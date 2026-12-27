@@ -18,7 +18,9 @@
   <meta name="twitter:title" content="File Lock (File Studio) — Convert, Compress, Merge &amp; Lock Documents" />
   <meta name="twitter:description" content="Private online workspace to convert, compress, resize, merge, and password-lock PDF, Word, and image files." />
   <title>File Lock (File Studio) — Convert, Compress, Merge &amp; Lock Documents</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261227-nobadge" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227-2fa" />
+  <script src="/static/analytics-init.js"></script>
+  <script defer src="/_vercel/insights/script.js"></script>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -54,6 +56,7 @@
         <button id="openAuthBtn" class="ghost-btn hidden" type="button">Sign In / Sign Up</button>
         <button id="jumpHistoryBtn" class="ghost-btn hidden" type="button">Activity</button>
         <button id="openChangePwBtn" class="ghost-btn hidden" type="button">Password</button>
+        <button id="open2faBtn" class="ghost-btn hidden" type="button">2FA</button>
         <button id="openMcpBtn" class="ghost-btn hidden" type="button">AI Connectors</button>
         <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign out</button>
         <button id="openUnlockBtn" class="ghost-btn" type="button">Unlock file</button>
@@ -142,33 +145,76 @@
                 </div>
               </form>
 
+              <div id="login2faBox" class="sub-auth-box hidden">
+                <div class="sub-auth-head">
+                  <strong>Two-factor verification required</strong>
+                  <button id="login2faCancelBtn" type="button" class="text-btn">Cancel</button>
+                </div>
+                <p id="login2faHint" class="helper-note mt-0">New device detected. Enter both 6-digit codes sent to your recovery email and phone number.</p>
+                <div class="auth-fields-grid mt-12">
+                  <div class="opt-field">
+                    <label for="login2faEmailCodeInput">Recovery email code</label>
+                    <input id="login2faEmailCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                  </div>
+                  <div class="opt-field">
+                    <label for="login2faPhoneCodeInput">Phone SMS code</label>
+                    <input id="login2faPhoneCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                  </div>
+                </div>
+                <label class="checkbox-inline mt-12">
+                  <input id="login2faTrustDevice" type="checkbox" checked />
+                  <span>Trust this device (skip 2FA here next time)</span>
+                </label>
+                <div class="auth-actions-row mt-12">
+                  <button id="login2faVerifyBtn" type="button" class="primary-btn compact-btn">Verify &amp; sign in</button>
+                  <button id="login2faResendBtn" type="button" class="ghost-dark-btn">Resend codes</button>
+                </div>
+              </div>
+
               <div id="forgotPwBox" class="sub-auth-box hidden">
                 <div class="sub-auth-head">
                   <strong>Reset password</strong>
                   <button id="forgotPwCancelBtn" type="button" class="text-btn">Close</button>
                 </div>
-                <p class="helper-note mt-0">Enter your verified email to receive a one-time 6-digit reset code and link.</p>
+                <p id="resetStepHint" class="helper-note mt-0">Enter your verified email to receive a one-time 6-digit reset code. New password fields stay locked until the code is verified.</p>
                 <div class="inline-action-row">
                   <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
                   <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send reset email</button>
                 </div>
-                <div id="resetPwFieldsBox" class="auth-form mt-12">
-                  <div class="opt-field">
-                    <label for="resetCodeInput">Reset code (from email)</label>
-                    <input id="resetCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+                <div id="resetSingleCodeWrap" class="opt-field mt-12">
+                  <label for="resetCodeInput">Reset code (from email)</label>
+                  <div class="inline-action-row mt-4">
+                    <input id="resetCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                    <button id="verifyResetCodeBtn" type="button" class="ghost-dark-btn" disabled>Verify code</button>
                   </div>
+                </div>
+                <div id="reset2faCodeWrap" class="auth-form mt-12 hidden">
+                  <p id="reset2faHint" class="helper-note mt-0">Two-factor recovery is required. Enter both codes sent to your recovery email and phone number.</p>
+                  <div class="auth-fields-grid">
+                    <div class="opt-field">
+                      <label for="resetRecoveryCodeInput">Recovery email code</label>
+                      <input id="resetRecoveryCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                    </div>
+                    <div class="opt-field">
+                      <label for="resetPhoneCodeInput">Phone SMS code</label>
+                      <input id="resetPhoneCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                    </div>
+                  </div>
+                  <button id="verifyReset2faBtn" type="button" class="ghost-dark-btn" disabled>Verify both codes</button>
+                </div>
+                <div id="resetPwFieldsBox" class="auth-form mt-12 pw-fields-locked" aria-disabled="true">
                   <div class="opt-field">
                     <label for="resetNewPwInput">New password</label>
                     <div class="pw-input-wrap">
-                      <input id="resetNewPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="16+ characters" />
-                      <button id="resetPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+                      <input id="resetNewPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="Verify code first to unlock" disabled />
+                      <button id="resetPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password" disabled>Show</button>
                     </div>
                   </div>
                   <div class="opt-field">
                     <label for="resetConfirmPwInput">Confirm new password</label>
-                    <input id="resetConfirmPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter new password" />
+                    <input id="resetConfirmPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter new password" disabled />
                   </div>
-                  <button id="resetSubmitBtn" type="button" class="primary-btn compact-btn">Reset password &amp; sign in</button>
+                  <button id="resetSubmitBtn" type="button" class="primary-btn compact-btn" disabled>Reset password &amp; sign in</button>
                 </div>
               </div>
             </div>
@@ -198,6 +244,25 @@
                   <li id="ruleDigit">Number</li>
                   <li id="ruleSpecial">Symbol</li>
                 </ul>
+
+                <div class="optional-2fa-box">
+                  <label class="checkbox-inline">
+                    <input id="regEnable2faToggle" type="checkbox" />
+                    <span>Set up optional 2-Factor Authentication</span>
+                  </label>
+                  <p class="helper-note mt-4">Require both a recovery email and phone number to recover your account or sign in from a new device.</p>
+                  <div id="reg2faFields" class="auth-form mt-12 hidden">
+                    <div class="opt-field">
+                      <label for="regRecoveryEmailInput">Recovery email <span class="label-hint">Must differ from sign-in email</span></label>
+                      <input id="regRecoveryEmailInput" class="text-input" type="email" autocomplete="email" placeholder="recovery@example.com" />
+                    </div>
+                    <div class="opt-field">
+                      <label for="regPhoneInput">Phone number <span class="label-hint">Include country code</span></label>
+                      <input id="regPhoneInput" class="text-input" type="tel" autocomplete="tel" placeholder="+91 98765 43210" />
+                    </div>
+                    <p class="helper-note mt-0">After you verify your primary email, we&rsquo;ll send verification codes to both contacts before activating 2FA.</p>
+                  </div>
+                </div>
 
                 <button id="regSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Create account</button>
                 <div class="auth-switch-foot">
@@ -280,6 +345,10 @@
           <details>
             <summary>Which file formats are supported?</summary>
             <p>File Lock supports common document and image formats including PDF, DOC, DOCX, JPG, PNG, and Markdown conversion workflows.</p>
+          </details>
+          <details>
+            <summary>Do you collect website analytics or use tracking cookies?</summary>
+            <p>We use cookieless <strong>Vercel Web Analytics</strong> to measure aggregate traffic (page views, referrers, country, and device type). No tracking cookies or raw IP addresses are stored, URL query parameters are stripped before reporting, and analytics never see your files or account details. See the <strong>Privacy</strong> button inside the workspace for full details.</p>
           </details>
         </div>
       </div>
@@ -1245,9 +1314,15 @@
         <li><strong>Scanner Helper (optional):</strong> Runs only on your own computer (<code>127.0.0.1</code>) to bridge desktop WIA/SANE/eSCL scanning machines directly into this tab.</li>
         <li><strong>Activity &amp; Sort logs:</strong> Tool activity stores titles and filenames for 7 days. Sort log tracks Vault moves so you can undo them.</li>
       </ul>
+      <h4>Website analytics</h4>
+      <ul>
+        <li><strong>Aggregate traffic only:</strong> We use cookieless <strong>Vercel Web Analytics</strong> to measure page views, approximate visitor counts, referrers, country, and device/browser type.</li>
+        <li><strong>No cross-site tracking or sensitive URLs:</strong> No tracking cookies are set, raw IP addresses are not stored, and daily visitor hashes are discarded after 24 hours. Query strings and fragments (such as verification or reset links) are stripped before events are sent, and analytics never include your files, filenames, or account email.</li>
+      </ul>
       <h4>Account protection</h4>
       <ul>
         <li>Verified email sign-in with strong 16+ character passwords.</li>
+        <li>Optional 2-Factor Authentication requiring both a verified recovery email and phone number for account recovery and new device sign-ins.</li>
         <li>Encrypted file handling and strict same-origin browser protections.</li>
       </ul>
     </div>
@@ -1596,6 +1671,85 @@
     </div>
   </dialog>
 
+  <dialog id="twoFactorDialog" class="info-dialog">
+    <div class="dialog-head">
+      <h3>Two-Factor Authentication</h3>
+      <button id="close2faBtn" class="text-btn" type="button">Close</button>
+    </div>
+    <div class="dialog-body">
+      <div id="tfaStatusBanner" class="share-file-banner">
+        <strong id="tfaStatusTitle">Checking 2FA status…</strong>
+        <span id="tfaStatusMeta" class="subtitle-dark"></span>
+      </div>
+      <div id="tfaSmsWarning" class="alert-error mt-12 hidden" role="status">
+        SMS delivery is not configured on the server yet. Set Twilio, Brevo SMS, or an HTTPS SMS webhook env var before enabling phone 2FA.
+      </div>
+      <div id="tfaNoticeBox" class="alert-success mt-12 hidden" role="status"></div>
+      <div id="tfaErrorBox" class="alert-error mt-12 hidden" role="alert"></div>
+
+      <p class="helper-note mt-12">
+        Optional extra protection: when enabled, <strong>both</strong> a 6-digit recovery email code and a 6-digit phone SMS code are required to reset your password or sign in from a different device where your account isn&rsquo;t already trusted.
+      </p>
+
+      <div id="tfaSetupSection" class="sub-auth-box mt-12">
+        <div class="sub-auth-head">
+          <strong id="tfaSetupTitle">Set up 2FA</strong>
+          <button id="tfaSkipPendingBtn" type="button" class="text-btn hidden">Skip for now</button>
+        </div>
+        <div class="auth-form">
+          <div id="tfaCurPwWrap" class="opt-field hidden">
+            <label for="tfaCurPwInput">Current password <span class="label-hint">Required to change 2FA contacts</span></label>
+            <input id="tfaCurPwInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter current password" />
+          </div>
+          <div class="opt-field">
+            <label for="tfaRecoveryEmailInput">Recovery email <span class="label-hint">Different from primary email</span></label>
+            <input id="tfaRecoveryEmailInput" class="text-input" type="email" autocomplete="email" placeholder="recovery@example.com" />
+          </div>
+          <div class="opt-field">
+            <label for="tfaPhoneInput">Phone number <span class="label-hint">With country code (E.164)</span></label>
+            <input id="tfaPhoneInput" class="text-input" type="tel" autocomplete="tel" placeholder="+91 98765 43210" />
+          </div>
+          <button id="tfaSendCodesBtn" type="button" class="primary-btn compact-btn">Send verification codes</button>
+        </div>
+
+        <div id="tfaVerifyFieldsBox" class="auth-form mt-12 pw-fields-locked" aria-disabled="true">
+          <p id="tfaVerifyHint" class="helper-note mt-0">Send verification codes first to unlock these fields.</p>
+          <div class="auth-fields-grid">
+            <div class="opt-field">
+              <label for="tfaEmailCodeInput">Recovery email code</label>
+              <input id="tfaEmailCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" disabled />
+            </div>
+            <div class="opt-field">
+              <label for="tfaPhoneCodeInput">Phone SMS code</label>
+              <input id="tfaPhoneCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" disabled />
+            </div>
+          </div>
+          <button id="tfaConfirmBtn" type="button" class="primary-btn compact-btn" disabled>Verify &amp; enable 2FA</button>
+        </div>
+      </div>
+
+      <div id="tfaManageSection" class="sub-auth-box mt-12 hidden">
+        <div class="sub-auth-head">
+          <strong>Trusted devices</strong>
+          <span id="tfaDeviceCount" class="subtitle-dark">0 devices</span>
+        </div>
+        <div class="auth-actions-row mt-8">
+          <button id="tfaRevokeOthersBtn" type="button" class="ghost-dark-btn">Revoke other devices</button>
+          <button id="tfaRevokeAllBtn" type="button" class="del-small-btn">Revoke all devices</button>
+        </div>
+        <div class="vault-rail-divider mt-16"></div>
+        <form id="tfaDisableForm" class="auth-form mt-12" novalidate>
+          <strong>Turn off 2FA</strong>
+          <div class="opt-field">
+            <label for="tfaDisablePwInput">Current password</label>
+            <input id="tfaDisablePwInput" class="text-input" type="password" autocomplete="current-password" placeholder="Confirm with your password" required />
+          </div>
+          <button id="tfaDisableBtn" type="submit" class="del-small-btn">Disable 2FA</button>
+        </form>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="mcpDialog" class="info-dialog vdl-dialog">
     <div class="dialog-head">
       <div>
@@ -1676,7 +1830,7 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=20261227-nobadge"></script>
+  <script src="/static/app.js?v=20261227-2fa"></script>
   <script src="/static/scanner.js?v=20261227-p3"></script>
   <script src="/static/vault.js?v=20261227-p3"></script>
 </body>

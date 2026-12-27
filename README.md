@@ -18,6 +18,8 @@ Then open `http://127.0.0.1:8765` in your browser.
    - **1-Day Output File Retention:** Only newly created or modified output files are encrypted at rest (`AES-256-GCM`) and kept for **24 hours** so you can close your tab and come back to download them within 1 day.
    - **7-Day Task History:** Stores your Job Title, exact uploaded filenames (names only, zero file bytes), and created filenames for up to **7 days**, then automatically purges expired records.
    - **Account Security:** Email ID verification (6-digit code + clickable email link), password policy (`>= 16` chars with upper, lower, digit, and special characters), and Forgot Password email recovery.
+3. **Website Analytics (Aggregate Only):**
+   - Uses cookieless **Vercel Web Analytics** (`static/analytics-init.js` + `/_vercel/insights/script.js`) to count aggregate page views, approximate visitors, referrers, country, and device/browser type. Query strings and URL hashes are stripped via `beforeSend`, and no tracking cookies, raw IPs, files, or account emails are sent.
 
 ## Live Cloud Deployment (Render Free + Neon Free PostgreSQL)
 1. **Free Permanent PostgreSQL Database (Neon):**
