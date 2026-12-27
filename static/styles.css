@@ -3512,3 +3512,142 @@ input[type="checkbox"] {
   background: #e5f4ea;
   border: 1px solid #b8dfc6;
 }
+
+/* Public SEO overview & footer (shown below auth split panel only) */
+body:not(.auth-active) .seo-showcase {
+  display: none;
+}
+
+.seo-showcase {
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  padding: 64px 24px 0;
+}
+
+.seo-inner {
+  max-width: 1080px;
+  margin: 0 auto;
+}
+
+.seo-head {
+  max-width: 680px;
+  margin-bottom: 36px;
+}
+
+.seo-eyebrow {
+  display: inline-block;
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--primary);
+  background: var(--primary-soft);
+  padding: 4px 10px;
+  border-radius: 999px;
+  margin-bottom: 12px;
+}
+
+.seo-head h2 {
+  margin: 0 0 12px;
+  font-size: 1.65rem;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+  color: var(--text);
+}
+
+.seo-lead {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.98rem;
+  line-height: 1.65;
+}
+
+.seo-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 44px;
+}
+
+.seo-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px;
+  box-shadow: var(--shadow-sm);
+}
+
+.seo-card h3 {
+  margin: 0 0 8px;
+  font-size: 1rem;
+  color: var(--text);
+}
+
+.seo-card p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.seo-faq {
+  max-width: 760px;
+  margin-bottom: 52px;
+}
+
+.seo-faq h3 {
+  margin: 0 0 16px;
+  font-size: 1.15rem;
+  color: var(--text);
+}
+
+.seo-faq details {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 14px 18px;
+  margin-bottom: 10px;
+}
+
+.seo-faq summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.seo-faq details p {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.6;
+}
+
+.site-footer {
+  border-top: 1px solid var(--border);
+  padding: 20px 0 28px;
+  color: var(--subtle);
+  font-size: 0.84rem;
+}
+
+.site-footer-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 920px) {
+  .seo-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .seo-showcase {
+    padding: 44px 16px 0;
+  }
+  .seo-grid {
+    grid-template-columns: 1fr;
+  }
+}
