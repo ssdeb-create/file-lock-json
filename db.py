@@ -339,6 +339,13 @@ class Database:
                     password_enc {blob_type},
                     is_verified {bool_type} NOT NULL DEFAULT {bool_false},
                     verified_at {double_type},
+                    two_factor_enabled {bool_type} NOT NULL DEFAULT {bool_false},
+                    two_factor_enabled_at {double_type},
+                    two_factor_setup_pending {bool_type} NOT NULL DEFAULT {bool_false},
+                    recovery_email_enc {blob_type},
+                    totp_secret_enc {blob_type},
+                    last_totp_step {bigint_type},
+                    pending_recovery_email_enc {blob_type},
                     created_at {double_type} NOT NULL,
                     updated_at {double_type} NOT NULL
                 )
@@ -351,6 +358,8 @@ class Database:
                     code_hash TEXT NOT NULL,
                     token_hash TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
+                    verified_at {double_type},
+                    grant_token_hash TEXT,
                     expires_at {double_type} NOT NULL,
                     consumed_at {double_type},
                     created_at {double_type} NOT NULL
@@ -359,6 +368,38 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_password_resets_email ON password_resets(email)",
                 "CREATE INDEX IF NOT EXISTS idx_password_resets_token ON password_resets(token_hash)",
                 "CREATE INDEX IF NOT EXISTS idx_password_resets_exp ON password_resets(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS two_factor_challenges (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    purpose TEXT NOT NULL,
+                    email_target_enc {blob_type} NOT NULL,
+                    totp_secret_enc {blob_type},
+                    email_code_hash TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    verified_at {double_type},
+                    grant_token_hash TEXT,
+                    expires_at {double_type} NOT NULL,
+                    consumed_at {double_type},
+                    created_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_2fa_challenges_user ON two_factor_challenges(user_id)",
+                "CREATE INDEX IF NOT EXISTS idx_2fa_challenges_exp ON two_factor_challenges(expires_at)",
+                "CREATE INDEX IF NOT EXISTS idx_2fa_challenges_grant ON two_factor_challenges(grant_token_hash)",
+                f"""
+                CREATE TABLE IF NOT EXISTS trusted_devices (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    created_at {double_type} NOT NULL,
+                    last_used_at {double_type} NOT NULL,
+                    expires_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_trusted_devices_user ON trusted_devices(user_id)",
+                "CREATE INDEX IF NOT EXISTS idx_trusted_devices_exp ON trusted_devices(expires_at)",
                 f"""
                 CREATE TABLE IF NOT EXISTS email_verifications (
                     id TEXT PRIMARY KEY,
@@ -579,6 +620,16 @@ class Database:
                     cur.execute("ALTER TABLE mcp_tokens ADD COLUMN IF NOT EXISTS expires_at DOUBLE PRECISION")
                     cur.execute("ALTER TABLE users ALTER COLUMN password_enc DROP NOT NULL")
                     cur.execute("UPDATE users SET password_enc = NULL WHERE password_enc IS NOT NULL")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_enabled BOOLEAN NOT NULL DEFAULT FALSE")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_enabled_at DOUBLE PRECISION")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_setup_pending BOOLEAN NOT NULL DEFAULT FALSE")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_email_enc BYTEA")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_secret_enc BYTEA")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_totp_step BIGINT")
+                    cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pending_recovery_email_enc BYTEA")
+                    cur.execute("ALTER TABLE two_factor_challenges ADD COLUMN IF NOT EXISTS totp_secret_enc BYTEA")
+                    cur.execute("ALTER TABLE password_resets ADD COLUMN IF NOT EXISTS verified_at DOUBLE PRECISION")
+                    cur.execute("ALTER TABLE password_resets ADD COLUMN IF NOT EXISTS grant_token_hash TEXT")
                 else:
                     cur.execute("PRAGMA table_info(vault_files)")
                     cols = {r[1] for r in cur.fetchall()}
@@ -588,12 +639,38 @@ class Database:
                     mcp_cols = {r[1] for r in cur.fetchall()}
                     if "expires_at" not in mcp_cols:
                         cur.execute("ALTER TABLE mcp_tokens ADD COLUMN expires_at REAL")
+                    cur.execute("PRAGMA table_info(users)")
+                    user_cols = {r[1] for r in cur.fetchall()}
+                    for col_name, col_def in (
+                        ("two_factor_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                        ("two_factor_enabled_at", "REAL"),
+                        ("two_factor_setup_pending", "INTEGER NOT NULL DEFAULT 0"),
+                        ("recovery_email_enc", "BLOB"),
+                        ("totp_secret_enc", "BLOB"),
+                        ("last_totp_step", "INTEGER"),
+                        ("pending_recovery_email_enc", "BLOB"),
+                    ):
+                        if col_name not in user_cols:
+                            cur.execute(f"ALTER TABLE users ADD COLUMN {col_name} {col_def}")
+                    cur.execute("PRAGMA table_info(two_factor_challenges)")
+                    ch_cols = {r[1] for r in cur.fetchall()}
+                    if "totp_secret_enc" not in ch_cols:
+                        cur.execute("ALTER TABLE two_factor_challenges ADD COLUMN totp_secret_enc BLOB")
+                    cur.execute("PRAGMA table_info(password_resets)")
+                    pr_cols = {r[1] for r in cur.fetchall()}
+                    for col_name, col_def in (
+                        ("verified_at", "REAL"),
+                        ("grant_token_hash", "TEXT"),
+                    ):
+                        if col_name not in pr_cols:
+                            cur.execute(f"ALTER TABLE password_resets ADD COLUMN {col_name} {col_def}")
                     cur.execute(
                         "UPDATE users SET password_enc = ? WHERE password_enc IS NOT NULL AND length(password_enc) > 0",
                         (b"",),
                     )
                 # Create indexes on columns introduced by additive migrations after ALTER TABLE completes
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_mcp_tokens_exp ON mcp_tokens(expires_at)")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_password_resets_grant ON password_resets(grant_token_hash)")
                 cur.close()
             self._initialized = True
 

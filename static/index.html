@@ -150,15 +150,15 @@
                   <strong>Two-factor verification required</strong>
                   <button id="login2faCancelBtn" type="button" class="text-btn">Cancel</button>
                 </div>
-                <p id="login2faHint" class="helper-note mt-0">New device detected. Enter both 6-digit codes sent to your recovery email and phone number.</p>
+                <p id="login2faHint" class="helper-note mt-0">New device detected. Enter both your recovery email code and the 6-digit code from your authenticator app.</p>
                 <div class="auth-fields-grid mt-12">
                   <div class="opt-field">
                     <label for="login2faEmailCodeInput">Recovery email code</label>
                     <input id="login2faEmailCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
                   </div>
                   <div class="opt-field">
-                    <label for="login2faPhoneCodeInput">Phone SMS code</label>
-                    <input id="login2faPhoneCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                    <label for="login2faTotpCodeInput">Authenticator app code</label>
+                    <input id="login2faTotpCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
                   </div>
                 </div>
                 <label class="checkbox-inline mt-12">
@@ -167,7 +167,7 @@
                 </label>
                 <div class="auth-actions-row mt-12">
                   <button id="login2faVerifyBtn" type="button" class="primary-btn compact-btn">Verify &amp; sign in</button>
-                  <button id="login2faResendBtn" type="button" class="ghost-dark-btn">Resend codes</button>
+                  <button id="login2faResendBtn" type="button" class="ghost-dark-btn">Resend email code</button>
                 </div>
               </div>
 
@@ -189,15 +189,15 @@
                   </div>
                 </div>
                 <div id="reset2faCodeWrap" class="auth-form mt-12 hidden">
-                  <p id="reset2faHint" class="helper-note mt-0">Two-factor recovery is required. Enter both codes sent to your recovery email and phone number.</p>
+                  <p id="reset2faHint" class="helper-note mt-0">Two-factor recovery is required. Enter both your recovery email code and a 6-digit code from your authenticator app.</p>
                   <div class="auth-fields-grid">
                     <div class="opt-field">
                       <label for="resetRecoveryCodeInput">Recovery email code</label>
                       <input id="resetRecoveryCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
                     </div>
                     <div class="opt-field">
-                      <label for="resetPhoneCodeInput">Phone SMS code</label>
-                      <input id="resetPhoneCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+                      <label for="resetTotpCodeInput">Authenticator app code</label>
+                      <input id="resetTotpCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
                     </div>
                   </div>
                   <button id="verifyReset2faBtn" type="button" class="ghost-dark-btn" disabled>Verify both codes</button>
@@ -250,17 +250,13 @@
                     <input id="regEnable2faToggle" type="checkbox" />
                     <span>Set up optional 2-Factor Authentication</span>
                   </label>
-                  <p class="helper-note mt-4">Require both a recovery email and phone number to recover your account or sign in from a new device.</p>
+                  <p class="helper-note mt-4">Require both a recovery email and an authenticator app (Google Authenticator, Authy, Microsoft Authenticator, or Bitwarden) to recover your account or sign in from a new device.</p>
                   <div id="reg2faFields" class="auth-form mt-12 hidden">
                     <div class="opt-field">
                       <label for="regRecoveryEmailInput">Recovery email <span class="label-hint">Must differ from sign-in email</span></label>
                       <input id="regRecoveryEmailInput" class="text-input" type="email" autocomplete="email" placeholder="recovery@example.com" />
                     </div>
-                    <div class="opt-field">
-                      <label for="regPhoneInput">Phone number <span class="label-hint">Include country code</span></label>
-                      <input id="regPhoneInput" class="text-input" type="tel" autocomplete="tel" placeholder="+91 98765 43210" />
-                    </div>
-                    <p class="helper-note mt-0">After you verify your primary email, we&rsquo;ll send verification codes to both contacts before activating 2FA.</p>
+                    <p class="helper-note mt-0">After you verify your primary email, we&rsquo;ll show a QR code to link your authenticator app and send a code to your recovery email before turning 2FA on.</p>
                   </div>
                 </div>
 
@@ -1322,7 +1318,7 @@
       <h4>Account protection</h4>
       <ul>
         <li>Verified email sign-in with strong 16+ character passwords.</li>
-        <li>Optional 2-Factor Authentication requiring both a verified recovery email and phone number for account recovery and new device sign-ins.</li>
+        <li>Optional 2-Factor Authentication requiring both a verified recovery email and an authenticator app (TOTP) for account recovery and new device sign-ins.</li>
         <li>Encrypted file handling and strict same-origin browser protections.</li>
       </ul>
     </div>
@@ -1681,14 +1677,11 @@
         <strong id="tfaStatusTitle">Checking 2FA status…</strong>
         <span id="tfaStatusMeta" class="subtitle-dark"></span>
       </div>
-      <div id="tfaSmsWarning" class="alert-error mt-12 hidden" role="status">
-        SMS delivery is not configured on the server yet. Set Twilio, Brevo SMS, or an HTTPS SMS webhook env var before enabling phone 2FA.
-      </div>
       <div id="tfaNoticeBox" class="alert-success mt-12 hidden" role="status"></div>
       <div id="tfaErrorBox" class="alert-error mt-12 hidden" role="alert"></div>
 
       <p class="helper-note mt-12">
-        Optional extra protection: when enabled, <strong>both</strong> a 6-digit recovery email code and a 6-digit phone SMS code are required to reset your password or sign in from a different device where your account isn&rsquo;t already trusted.
+        Optional extra protection: when enabled, <strong>both</strong> a 6-digit recovery email code and a 6-digit code from your authenticator app (Google Authenticator, Authy, Microsoft Authenticator, or Bitwarden) are required to reset your password or sign in from a different device.
       </p>
 
       <div id="tfaSetupSection" class="sub-auth-box mt-12">
@@ -1698,30 +1691,38 @@
         </div>
         <div class="auth-form">
           <div id="tfaCurPwWrap" class="opt-field hidden">
-            <label for="tfaCurPwInput">Current password <span class="label-hint">Required to change 2FA contacts</span></label>
+            <label for="tfaCurPwInput">Current password <span class="label-hint">Required to update 2FA</span></label>
             <input id="tfaCurPwInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter current password" />
           </div>
           <div class="opt-field">
             <label for="tfaRecoveryEmailInput">Recovery email <span class="label-hint">Different from primary email</span></label>
             <input id="tfaRecoveryEmailInput" class="text-input" type="email" autocomplete="email" placeholder="recovery@example.com" />
           </div>
-          <div class="opt-field">
-            <label for="tfaPhoneInput">Phone number <span class="label-hint">With country code (E.164)</span></label>
-            <input id="tfaPhoneInput" class="text-input" type="tel" autocomplete="tel" placeholder="+91 98765 43210" />
+          <button id="tfaSendCodesBtn" type="button" class="primary-btn compact-btn">Generate QR &amp; send email code</button>
+        </div>
+
+        <div id="tfaQrSetupBox" class="tfa-qr-box hidden mt-12">
+          <img id="tfaQrImg" class="tfa-qr-img" alt="Authenticator app QR code" width="180" height="180" />
+          <div class="tfa-qr-meta">
+            <strong>Scan with your authenticator app</strong>
+            <p class="helper-note mt-4">Or enter this setup key manually:</p>
+            <div class="inline-action-row mt-4">
+              <code id="tfaManualKey" class="tfa-secret-code"></code>
+              <button id="tfaCopyKeyBtn" type="button" class="ghost-dark-btn">Copy key</button>
+            </div>
           </div>
-          <button id="tfaSendCodesBtn" type="button" class="primary-btn compact-btn">Send verification codes</button>
         </div>
 
         <div id="tfaVerifyFieldsBox" class="auth-form mt-12 pw-fields-locked" aria-disabled="true">
-          <p id="tfaVerifyHint" class="helper-note mt-0">Send verification codes first to unlock these fields.</p>
+          <p id="tfaVerifyHint" class="helper-note mt-0">Generate your QR code and send the email code first to unlock these fields.</p>
           <div class="auth-fields-grid">
             <div class="opt-field">
               <label for="tfaEmailCodeInput">Recovery email code</label>
               <input id="tfaEmailCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" disabled />
             </div>
             <div class="opt-field">
-              <label for="tfaPhoneCodeInput">Phone SMS code</label>
-              <input id="tfaPhoneCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" disabled />
+              <label for="tfaTotpCodeInput">Authenticator app code</label>
+              <input id="tfaTotpCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" disabled />
             </div>
           </div>
           <button id="tfaConfirmBtn" type="button" class="primary-btn compact-btn" disabled>Verify &amp; enable 2FA</button>

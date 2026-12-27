@@ -8,8 +8,10 @@ import json
 import os
 import re
 import secrets
+import struct
 import threading
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -18,9 +20,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from db import Database
 from file_lock import FileLockError, lock_file_bytes, safe_rename_preserving_ext, unlock_file_bytes
-from lfc_core.config import AUTH_SESSION_TTL_SECONDS
+from lfc_core.config import AUTH_SESSION_TTL_SECONDS, TRUSTED_DEVICE_TTL_SECONDS
+from lfc_core.naming import make_qr_png_bytes
 from lfc_core.security import hkdf_sha256, sign_json_token, verify_json_token
-from mailer import EmailService
+from mailer import EmailConfigError, EmailService
 
 HISTORY_RETENTION_SECONDS = 7 * 86400
 FILE_RETENTION_SECONDS = 1 * 86400
@@ -28,14 +31,18 @@ SCAN_RETENTION_SECONDS = 7 * 86400
 SESSION_CACHE_TTL_SECONDS = max(0.0, min(300.0, float(os.environ.get("LFC_SESSION_CACHE_TTL_SECONDS", "45"))))
 VERIFICATION_TTL_SECONDS = 15 * 60
 PASSWORD_RESET_TTL_SECONDS = 15 * 60
+TWO_FACTOR_TTL_SECONDS = 15 * 60
 MAX_VERIFICATION_ATTEMPTS = 5
 MAX_PASSWORD_RESET_ATTEMPTS = 5
+MAX_TWO_FACTOR_ATTEMPTS = 5
 
 MAX_RETAINED_FILE_BYTES = int(os.environ.get("LFC_MAX_RETAINED_FILE_BYTES", str(50 * 1024 * 1024)))
 MAX_RETAINED_USER_BYTES = int(os.environ.get("LFC_MAX_RETAINED_USER_BYTES", str(150 * 1024 * 1024)))
 MAX_RETAINED_GLOBAL_BYTES = int(os.environ.get("LFC_MAX_RETAINED_GLOBAL_BYTES", str(700 * 1024 * 1024)))
 
 _EMAIL_RE = re.compile(r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+$")
+TOTP_STEP_SECONDS = 30
+TOTP_ISSUER = "File Studio"
 
 
 class AuthError(Exception):
@@ -51,6 +58,79 @@ def normalize_email(raw: str) -> str:
     if not email or len(email) > 254 or any(c.isspace() for c in email) or not _EMAIL_RE.match(email):
         raise AuthError("Please enter a valid email address.", status_code=400, code="invalid_email")
     return email
+
+
+def mask_email(email: str) -> str:
+    em = (email or "").strip().lower()
+    if "@" not in em:
+        return ""
+    local, domain = em.split("@", 1)
+    if not local:
+        return f"***@{domain}"
+    return f"{local[0]}***@{domain}"
+
+
+def generate_totp_secret() -> str:
+    return base64.b32encode(os.urandom(20)).decode("ascii").rstrip("=")
+
+
+def format_totp_secret(secret_b32: str) -> str:
+    cleaned = re.sub(r"[^A-Z2-7]", "", (secret_b32 or "").strip().upper())
+    return " ".join(cleaned[i : i + 4] for i in range(0, len(cleaned), 4))
+
+
+def totp_code_for_step(secret_b32: str, step: int, digits: int = 6) -> str:
+    cleaned = re.sub(r"[^A-Z2-7]", "", (secret_b32 or "").strip().upper())
+    if not cleaned:
+        raise ValueError("Empty TOTP secret.")
+    padded = cleaned + ("=" * ((8 - len(cleaned) % 8) % 8))
+    key = base64.b32decode(padded, casefold=True)
+    msg = struct.pack(">Q", int(step))
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return f"{code_int:0{digits}d}"
+
+
+def verify_totp_code(
+    secret_b32: str,
+    raw_code: str,
+    *,
+    last_step: int | None = None,
+    window: int = 1,
+    now: float | None = None,
+) -> int | None:
+    code = re.sub(r"\s+", "", raw_code or "")
+    if not re.fullmatch(r"\d{6}", code) or not secret_b32:
+        return None
+    cur_step = int((time.time() if now is None else now) // TOTP_STEP_SECONDS)
+    matched_step: int | None = None
+    for delta in range(-window, window + 1):
+        step = cur_step + delta
+        if step < 0:
+            continue
+        expected = totp_code_for_step(secret_b32, step)
+        if hmac.compare_digest(expected, code) and matched_step is None:
+            matched_step = step
+    if matched_step is None:
+        return None
+    if last_step is not None and matched_step <= int(last_step):
+        return None
+    return matched_step
+
+
+def build_totp_uri(secret_b32: str, account_email: str, issuer: str = TOTP_ISSUER) -> str:
+    label = urllib.parse.quote(f"{issuer}:{account_email}", safe=":@")
+    q_issuer = urllib.parse.quote(issuer, safe="")
+    return f"otpauth://totp/{label}?secret={secret_b32}&issuer={q_issuer}&algorithm=SHA1&digits=6&period={TOTP_STEP_SECONDS}"
+
+
+def build_totp_qr_data_url(otpauth_uri: str) -> str:
+    try:
+        png = make_qr_png_bytes(otpauth_uri, scale=6)
+        return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+    except Exception:
+        return ""
 
 
 def validate_password_policy(password: str) -> None:
@@ -157,10 +237,12 @@ class AuthRetentionService:
             self._file_key = _derive_subkey(self._master_secret_bytes, b"lfc-retained-file-enc-v1")
             self._hmac_key = _derive_subkey(self._master_secret_bytes, b"lfc-verification-hmac-v1")
             self._upload_auth_key = _derive_subkey(self._master_secret_bytes, b"lfc-upload-auth-v1")
+            self._pii_key = _derive_subkey(self._master_secret_bytes, b"lfc-2fa-pii-enc-v1")
         else:
             self._file_key = b""
             self._hmac_key = b""
             self._upload_auth_key = b""
+            self._pii_key = b""
 
     def _load_master_secret(self, explicit: str | None) -> bytes:
         raw = (explicit if explicit is not None else os.environ.get("LFC_AUTH_MASTER_KEY", "")).strip()
@@ -204,9 +286,108 @@ class AuthRetentionService:
         self._require_ready()
         return hmac.new(self._hmac_key, f"{user_id}:{code}".encode("utf-8"), hashlib.sha256).hexdigest()
 
+    def _hash_challenge_code(self, challenge_id: str, channel: str, code: str) -> str:
+        self._require_ready()
+        return hmac.new(
+            self._hmac_key,
+            f"2fa:{challenge_id}:{channel}:{code}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _encrypt_pii(self, value: str, aad: str) -> bytes:
+        self._require_ready()
+        nonce = os.urandom(12)
+        ct = AESGCM(self._pii_key).encrypt(nonce, value.encode("utf-8"), aad.encode("utf-8"))
+        return nonce + ct
+
+    def _decrypt_pii(self, blob: Any, aad: str) -> str:
+        if blob is None:
+            return ""
+        raw = self.db.from_blob(blob)
+        if not raw or len(raw) < 28:
+            return ""
+        self._require_ready()
+        nonce, ct = raw[:12], raw[12:]
+        try:
+            return AESGCM(self._pii_key).decrypt(nonce, ct, aad.encode("utf-8")).decode("utf-8")
+        except Exception:
+            return ""
+
     @staticmethod
     def _hash_token(token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    def _issue_trusted_device(self, user_id: str, label: str = "") -> str:
+        now = time.time()
+        raw_token = secrets.token_urlsafe(32)
+        dev_id = secrets.token_urlsafe(12)
+        clean_label = re.sub(r"[\x00-\x1f\x7f]+", " ", str(label or "")).strip()[:80]
+        self.db.execute(
+            """
+            INSERT INTO trusted_devices (id, user_id, token_hash, label, created_at, last_used_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (dev_id, user_id, self._hash_token(raw_token), clean_label, now, now, now + TRUSTED_DEVICE_TTL_SECONDS),
+        )
+        return raw_token
+
+    def is_trusted_device(self, user_id: str, raw_device_token: str) -> bool:
+        cleaned = (raw_device_token or "").strip()
+        if not cleaned or len(cleaned) < 20 or not self.is_ready():
+            return False
+        now = time.time()
+        row = self.db.fetchone(
+            """
+            SELECT id, last_used_at, expires_at
+            FROM trusted_devices
+            WHERE token_hash = ? AND user_id = ? AND expires_at > ?
+            LIMIT 1
+            """,
+            (self._hash_token(cleaned), user_id, now),
+        )
+        if not row:
+            return False
+        if (now - float(row["last_used_at"])) > 300.0:
+            self.db.execute("UPDATE trusted_devices SET last_used_at = ? WHERE id = ?", (now, row["id"]))
+        return True
+
+    def count_trusted_devices(self, user_id: str) -> int:
+        row = self.db.fetchone(
+            "SELECT COUNT(*) AS cnt FROM trusted_devices WHERE user_id = ? AND expires_at > ?",
+            (user_id, time.time()),
+        )
+        return int(row["cnt"]) if row else 0
+
+    def revoke_trusted_devices(self, user_id: str, keep_token: str = "") -> int:
+        cleaned = (keep_token or "").strip()
+        if cleaned:
+            keep_hash = self._hash_token(cleaned)
+            return self.db.execute(
+                "DELETE FROM trusted_devices WHERE user_id = ? AND token_hash <> ?",
+                (user_id, keep_hash),
+            )
+        return self.db.execute("DELETE FROM trusted_devices WHERE user_id = ?", (user_id,))
+
+    def _public_user_from_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        uid = str(row.get("id") or "")
+        enabled = bool(row.get("two_factor_enabled"))
+        pending = (not enabled) and (
+            bool(row.get("two_factor_setup_pending")) or bool(row.get("pending_recovery_email_enc"))
+        )
+        rec_hint = ""
+        if enabled and uid:
+            rec_email = self._decrypt_pii(row.get("recovery_email_enc"), f"2fa-email:{uid}")
+            rec_hint = mask_email(rec_email)
+        return {
+            "id": row["id"],
+            "email": row["email"],
+            "is_verified": bool(row["is_verified"]),
+            "created_at": float(row["created_at"]),
+            "two_factor_enabled": enabled,
+            "two_factor_setup_pending": pending,
+            "recovery_email_hint": rec_hint,
+            "authenticator_enabled": enabled and bool(row.get("totp_secret_enc")),
+        }
 
     def _create_and_send_verification(self, user_id: str, email: str, base_url: str) -> None:
         self._require_ready()
@@ -236,10 +417,28 @@ class AuthRetentionService:
             (now, user_id, ver_id),
         )
 
-    def register_user(self, raw_email: str, password: str, base_url: str) -> dict[str, Any]:
+    def register_user(
+        self,
+        raw_email: str,
+        password: str,
+        base_url: str,
+        *,
+        enable_2fa: bool = False,
+        raw_recovery_email: str = "",
+    ) -> dict[str, Any]:
         self._require_ready()
         email = normalize_email(raw_email)
         validate_password_policy(password)
+
+        pending_rec_email = ""
+        if enable_2fa:
+            pending_rec_email = normalize_email(raw_recovery_email)
+            if pending_rec_email == email:
+                raise AuthError(
+                    "Recovery email must be different from your primary account email.",
+                    status_code=400,
+                    code="invalid_recovery_email",
+                )
 
         existing = self.db.fetchone("SELECT id, email, is_verified FROM users WHERE email = ?", (email,))
         if existing and bool(existing["is_verified"]):
@@ -247,6 +446,7 @@ class AuthRetentionService:
                 "ok": True,
                 "email": email,
                 "verification_sent": True,
+                "two_factor_setup_pending": bool(enable_2fa),
                 "message": f"If {email} is not already registered, a verification code and link have been sent.",
             }
 
@@ -255,19 +455,55 @@ class AuthRetentionService:
 
         if existing:
             user_id = existing["id"]
+            pend_em_blob = (
+                self.db.to_blob(self._encrypt_pii(pending_rec_email, f"2fa-pending-email:{user_id}"))
+                if enable_2fa
+                else None
+            )
             self.db.execute(
-                "UPDATE users SET password_hash = ?, password_enc = ?, updated_at = ? WHERE id = ?",
-                (pw_hash, None if self.db.backend == "postgres" else self.db.to_blob(b""), now, user_id),
+                """
+                UPDATE users
+                SET password_hash = ?, password_enc = ?,
+                    two_factor_setup_pending = ?, pending_recovery_email_enc = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    pw_hash,
+                    None if self.db.backend == "postgres" else self.db.to_blob(b""),
+                    bool(enable_2fa),
+                    pend_em_blob,
+                    now,
+                    user_id,
+                ),
             )
             self._create_and_send_verification(user_id, email, base_url)
         else:
             user_id = secrets.token_urlsafe(18)
+            pend_em_blob = (
+                self.db.to_blob(self._encrypt_pii(pending_rec_email, f"2fa-pending-email:{user_id}"))
+                if enable_2fa
+                else None
+            )
             self.db.execute(
                 """
-                INSERT INTO users (id, email, password_hash, password_enc, is_verified, verified_at, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                INSERT INTO users (
+                    id, email, password_hash, password_enc, is_verified, verified_at,
+                    two_factor_setup_pending, pending_recovery_email_enc, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
                 """,
-                (user_id, email, pw_hash, None if self.db.backend == "postgres" else self.db.to_blob(b""), False, now, now),
+                (
+                    user_id,
+                    email,
+                    pw_hash,
+                    None if self.db.backend == "postgres" else self.db.to_blob(b""),
+                    False,
+                    bool(enable_2fa),
+                    pend_em_blob,
+                    now,
+                    now,
+                ),
             )
             try:
                 self._create_and_send_verification(user_id, email, base_url)
@@ -279,6 +515,7 @@ class AuthRetentionService:
             "ok": True,
             "email": email,
             "verification_sent": True,
+            "two_factor_setup_pending": bool(enable_2fa),
             "message": f"If {email} is not already registered, a verification code and link have been sent.",
         }
 
@@ -360,7 +597,15 @@ class AuthRetentionService:
             "UPDATE users SET is_verified = ?, verified_at = ?, updated_at = ? WHERE id = ?",
             (True, now, now, rec["user_id"]),
         )
-        user = self.db.fetchone("SELECT id, email, is_verified, created_at FROM users WHERE id = ?", (rec["user_id"],))
+        user = self.db.fetchone(
+            """
+            SELECT id, email, is_verified, created_at, two_factor_enabled,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
+            (rec["user_id"],),
+        )
         assert user is not None
         session_token = self._issue_auth_session(user["id"])
         if self.email_service.is_configured():
@@ -368,7 +613,7 @@ class AuthRetentionService:
                 self.email_service.send_signup_confirmation_email(user["email"], base_url or "/")
             except Exception:
                 pass
-        return self._public_user(user), session_token
+        return self._public_user_from_row(user), session_token
 
     def verify_email_token(self, token: str, base_url: str = "") -> tuple[dict[str, Any], str]:
         self._require_ready()
@@ -400,7 +645,15 @@ class AuthRetentionService:
             "UPDATE users SET is_verified = ?, verified_at = ?, updated_at = ? WHERE id = ?",
             (True, now, now, rec["user_id"]),
         )
-        user = self.db.fetchone("SELECT id, email, is_verified, created_at FROM users WHERE id = ?", (rec["user_id"],))
+        user = self.db.fetchone(
+            """
+            SELECT id, email, is_verified, created_at, two_factor_enabled,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
+            (rec["user_id"],),
+        )
         assert user is not None
         session_token = self._issue_auth_session(user["id"])
         if self.email_service.is_configured():
@@ -408,7 +661,7 @@ class AuthRetentionService:
                 self.email_service.send_signup_confirmation_email(user["email"], base_url or "/")
             except Exception:
                 pass
-        return self._public_user(user), session_token
+        return self._public_user_from_row(user), session_token
 
     def _invalidate_session_token_hash(self, token_hash: str) -> None:
         now_m = time.monotonic()
@@ -463,7 +716,12 @@ class AuthRetentionService:
 
         t_lookup = time.perf_counter()
         user = self.db.fetchone(
-            "SELECT id, email, password_hash, is_verified, created_at FROM users WHERE email = ?",
+            """
+            SELECT id, email, password_hash, is_verified, created_at, two_factor_enabled,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE email = ?
+            """,
             (email,),
         )
         lookup_ms = (time.perf_counter() - t_lookup) * 1000.0
@@ -497,7 +755,541 @@ class AuthRetentionService:
         if timings is not None:
             timings["session_insert_ms"] = (time.perf_counter() - t_sess) * 1000.0
             timings["total_ms"] = (time.perf_counter() - t_start) * 1000.0
-        return self._public_user(user), session_token
+        return self._public_user_from_row(user), session_token
+
+    def _ensure_2fa_email_ready(self) -> None:
+        if not self.email_service.is_configured():
+            raise EmailConfigError(
+                "Email delivery is not configured on the server; 2FA recovery email code cannot be sent."
+            )
+
+    def _create_and_send_2fa_challenge(
+        self,
+        *,
+        user_id: str,
+        account_email: str,
+        recovery_email: str,
+        purpose: str,
+        purpose_label: str,
+        enroll_totp_secret: str = "",
+    ) -> dict[str, Any]:
+        self._require_ready()
+        self._ensure_2fa_email_ready()
+        now = time.time()
+        challenge_id = secrets.token_urlsafe(18)
+        email_code = f"{secrets.randbelow(1_000_000):06d}"
+        em_hash = self._hash_challenge_code(challenge_id, "email", email_code)
+        em_blob = self.db.to_blob(self._encrypt_pii(recovery_email, f"2fa-chal-email:{challenge_id}:{user_id}"))
+        totp_blob = (
+            self.db.to_blob(self._encrypt_pii(enroll_totp_secret, f"2fa-chal-totp:{challenge_id}:{user_id}"))
+            if enroll_totp_secret
+            else None
+        )
+        expires_at = now + TWO_FACTOR_TTL_SECONDS
+        expires_minutes = TWO_FACTOR_TTL_SECONDS // 60
+
+        self.db.execute(
+            """
+            INSERT INTO two_factor_challenges (
+                id, user_id, purpose, email_target_enc, totp_secret_enc,
+                email_code_hash, attempts, verified_at,
+                grant_token_hash, expires_at, consumed_at, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, NULL, ?)
+            """,
+            (challenge_id, user_id, purpose, em_blob, totp_blob, em_hash, expires_at, now),
+        )
+        try:
+            self.email_service.send_2fa_code_email(
+                recovery_email,
+                email_code,
+                purpose_label,
+                account_email=account_email,
+                expires_minutes=expires_minutes,
+            )
+        except Exception:
+            self.db.execute("DELETE FROM two_factor_challenges WHERE id = ?", (challenge_id,))
+            raise
+
+        self.db.execute(
+            """
+            UPDATE two_factor_challenges
+            SET consumed_at = ?
+            WHERE user_id = ? AND purpose = ? AND id <> ? AND consumed_at IS NULL
+            """,
+            (now, user_id, purpose, challenge_id),
+        )
+        return {
+            "challenge_id": challenge_id,
+            "recovery_email_hint": mask_email(recovery_email),
+            "expires_minutes": expires_minutes,
+        }
+
+    def _verify_2fa_challenge_codes(
+        self,
+        *,
+        challenge_id: str,
+        purpose: str,
+        raw_email_code: str,
+        raw_totp_code: str,
+        expected_user_id: str = "",
+        consume: bool = True,
+        issue_grant: bool = False,
+    ) -> dict[str, Any]:
+        self._require_ready()
+        cid = (challenge_id or "").strip()
+        if not cid or len(cid) < 16:
+            raise AuthError("Invalid or missing verification session. Please request a new code.", status_code=400, code="invalid_challenge")
+        email_code = re.sub(r"\s+", "", raw_email_code or "")
+        totp_code = re.sub(r"\s+", "", raw_totp_code or "")
+        if not re.fullmatch(r"\d{6}", email_code) or not re.fullmatch(r"\d{6}", totp_code):
+            raise AuthError(
+                "Please enter both 6-digit codes (from your recovery email and your authenticator app).",
+                status_code=400,
+                code="invalid_code",
+            )
+
+        now = time.time()
+        if expected_user_id:
+            rec = self.db.fetchone(
+                """
+                SELECT id, user_id, purpose, email_target_enc, totp_secret_enc,
+                       email_code_hash, attempts, expires_at, consumed_at
+                FROM two_factor_challenges
+                WHERE id = ? AND purpose = ? AND user_id = ?
+                LIMIT 1
+                """,
+                (cid, purpose, expected_user_id),
+            )
+        else:
+            rec = self.db.fetchone(
+                """
+                SELECT id, user_id, purpose, email_target_enc, totp_secret_enc,
+                       email_code_hash, attempts, expires_at, consumed_at
+                FROM two_factor_challenges
+                WHERE id = ? AND purpose = ?
+                LIMIT 1
+                """,
+                (cid, purpose),
+            )
+        if not rec or rec["consumed_at"] is not None:
+            raise AuthError("This verification session has expired or was replaced. Please request a new code.", status_code=400, code="no_challenge")
+        if float(rec["expires_at"]) <= now:
+            raise AuthError("Verification code expired. Please request a new code.", status_code=400, code="expired_code")
+        if int(rec["attempts"]) >= MAX_TWO_FACTOR_ATTEMPTS:
+            raise AuthError("Too many incorrect attempts. Please request a new verification code.", status_code=429, code="too_many_attempts")
+
+        inc_rc = self.db.execute(
+            """
+            UPDATE two_factor_challenges
+            SET attempts = attempts + 1
+            WHERE id = ? AND consumed_at IS NULL AND attempts < ?
+            """,
+            (rec["id"], MAX_TWO_FACTOR_ATTEMPTS),
+        )
+        if inc_rc != 1:
+            raise AuthError("Too many incorrect attempts. Please request a new verification code.", status_code=429, code="too_many_attempts")
+
+        last_step: int | None = None
+        if purpose == "enroll":
+            totp_secret = self._decrypt_pii(rec.get("totp_secret_enc"), f"2fa-chal-totp:{rec['id']}:{rec['user_id']}")
+        else:
+            urow = self.db.fetchone(
+                "SELECT totp_secret_enc, last_totp_step FROM users WHERE id = ? LIMIT 1",
+                (rec["user_id"],),
+            )
+            totp_secret = self._decrypt_pii(urow.get("totp_secret_enc") if urow else None, f"2fa-totp:{rec['user_id']}")
+            if urow and urow.get("last_totp_step") is not None:
+                last_step = int(urow["last_totp_step"])
+
+        expected_em = self._hash_challenge_code(rec["id"], "email", email_code)
+        em_ok = hmac.compare_digest(expected_em, rec["email_code_hash"])
+        matched_step = verify_totp_code(totp_secret, totp_code, last_step=last_step, window=1, now=now)
+        totp_ok = matched_step is not None
+        if not (em_ok and totp_ok):
+            remaining = max(0, MAX_TWO_FACTOR_ATTEMPTS - int(rec["attempts"]) - 1)
+            raise AuthError(
+                f"Incorrect verification code(s). Both your recovery email code and a fresh authenticator app code must match ({remaining} attempt{'s' if remaining != 1 else ''} left).",
+                status_code=400,
+                code="wrong_code",
+            )
+
+        assert matched_step is not None
+        if purpose != "enroll":
+            step_rc = self.db.execute(
+                "UPDATE users SET last_totp_step = ? WHERE id = ? AND (last_totp_step IS NULL OR last_totp_step < ?)",
+                (matched_step, rec["user_id"], matched_step),
+            )
+            if step_rc != 1:
+                raise AuthError(
+                    "That authenticator code was already used. Wait for the next 6-digit code in your app.",
+                    status_code=400,
+                    code="replayed_totp",
+                )
+
+        grant_token = ""
+        if consume:
+            rc = self.db.execute(
+                "UPDATE two_factor_challenges SET consumed_at = ?, verified_at = ? WHERE id = ? AND consumed_at IS NULL",
+                (now, now, rec["id"]),
+            )
+            if rc != 1:
+                raise AuthError("This verification session has already been used.", status_code=400, code="invalid_challenge")
+        elif issue_grant:
+            grant_token = secrets.token_urlsafe(32)
+            rc = self.db.execute(
+                "UPDATE two_factor_challenges SET verified_at = ?, grant_token_hash = ? WHERE id = ? AND consumed_at IS NULL",
+                (now, self._hash_token(grant_token), rec["id"]),
+            )
+            if rc != 1:
+                raise AuthError("This verification session has already been used.", status_code=400, code="invalid_challenge")
+
+        rec_email = self._decrypt_pii(rec["email_target_enc"], f"2fa-chal-email:{rec['id']}:{rec['user_id']}")
+        return {
+            "challenge_id": rec["id"],
+            "user_id": rec["user_id"],
+            "recovery_email": rec_email,
+            "totp_secret": totp_secret,
+            "matched_step": matched_step,
+            "expires_at": float(rec["expires_at"]),
+            "grant_token": grant_token,
+        }
+
+    def login_step1(
+        self,
+        raw_email: str,
+        password: str,
+        *,
+        trusted_device_token: str = "",
+        active_session_token: str = "",
+        timings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        user, _unused = self.authenticate_login(raw_email, password, timings=timings, issue_session=False)
+        if user.get("two_factor_enabled"):
+            same_user_signed_in = False
+            if active_session_token:
+                active_user = self.get_user_by_session(active_session_token)
+                if active_user and active_user.get("id") == user["id"]:
+                    same_user_signed_in = True
+            device_trusted = self.is_trusted_device(user["id"], trusted_device_token)
+            if not same_user_signed_in and not device_trusted:
+                urow = self.db.fetchone(
+                    "SELECT id, email, recovery_email_enc, totp_secret_enc FROM users WHERE id = ?",
+                    (user["id"],),
+                )
+                assert urow is not None
+                rec_email = self._decrypt_pii(urow.get("recovery_email_enc"), f"2fa-email:{user['id']}")
+                totp_sec = self._decrypt_pii(urow.get("totp_secret_enc"), f"2fa-totp:{user['id']}")
+                if not rec_email or not totp_sec:
+                    raise AuthError(
+                        "2FA configuration is incomplete on this account. Please contact support.",
+                        status_code=503,
+                        code="two_factor_broken",
+                    )
+                chal = self._create_and_send_2fa_challenge(
+                    user_id=user["id"],
+                    account_email=urow["email"],
+                    recovery_email=rec_email,
+                    purpose="login",
+                    purpose_label="new device sign-in",
+                )
+                return {
+                    "authenticated": False,
+                    "requires_2fa": True,
+                    **chal,
+                    "message": "New device detected. Enter both the recovery email code and the 6-digit code from your authenticator app.",
+                }
+
+        session_token = self._issue_auth_session(user["id"])
+        return {
+            "authenticated": True,
+            "requires_2fa": False,
+            "user": user,
+            "session_token": session_token,
+        }
+
+    def resend_login_2fa(self, challenge_id: str) -> dict[str, Any]:
+        self._require_ready()
+        self._ensure_2fa_email_ready()
+        cid = (challenge_id or "").strip()
+        now = time.time()
+        rec = self.db.fetchone(
+            """
+            SELECT c.id, c.user_id, c.email_target_enc, c.expires_at, c.consumed_at, u.email
+            FROM two_factor_challenges c
+            JOIN users u ON u.id = c.user_id
+            WHERE c.id = ? AND c.purpose = 'login'
+            LIMIT 1
+            """,
+            (cid,),
+        )
+        if not rec or rec["consumed_at"] is not None or float(rec["expires_at"]) <= now:
+            raise AuthError("Your sign-in verification expired. Please enter your password again.", status_code=400, code="expired_challenge")
+        rec_email = self._decrypt_pii(rec["email_target_enc"], f"2fa-chal-email:{rec['id']}:{rec['user_id']}")
+        email_code = f"{secrets.randbelow(1_000_000):06d}"
+        em_hash = self._hash_challenge_code(rec["id"], "email", email_code)
+        expires_minutes = TWO_FACTOR_TTL_SECONDS // 60
+        self.email_service.send_2fa_code_email(
+            rec_email,
+            email_code,
+            "new device sign-in",
+            account_email=rec["email"],
+            expires_minutes=expires_minutes,
+        )
+        self.db.execute(
+            """
+            UPDATE two_factor_challenges
+            SET email_code_hash = ?, expires_at = ?
+            WHERE id = ? AND consumed_at IS NULL
+            """,
+            (em_hash, now + TWO_FACTOR_TTL_SECONDS, rec["id"]),
+        )
+        return {
+            "ok": True,
+            "challenge_id": rec["id"],
+            "recovery_email_hint": mask_email(rec_email),
+            "message": "A fresh code was sent to your recovery email. Enter it with the live code from your authenticator app.",
+        }
+
+    def complete_login_2fa(
+        self,
+        challenge_id: str,
+        raw_email_code: str,
+        raw_totp_code: str,
+        *,
+        trust_device: bool = True,
+        device_label: str = "",
+    ) -> tuple[dict[str, Any], str, str]:
+        verified = self._verify_2fa_challenge_codes(
+            challenge_id=challenge_id,
+            purpose="login",
+            raw_email_code=raw_email_code,
+            raw_totp_code=raw_totp_code,
+            consume=True,
+        )
+        user = self.db.fetchone(
+            """
+            SELECT id, email, is_verified, created_at, two_factor_enabled,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
+            (verified["user_id"],),
+        )
+        if not user or not bool(user["is_verified"]):
+            raise AuthError("Account not found.", status_code=404, code="not_found")
+        session_token = self._issue_auth_session(user["id"])
+        device_token = self._issue_trusted_device(user["id"], device_label) if trust_device else ""
+        return self._public_user_from_row(user), session_token, device_token
+
+    def get_2fa_status(self, user_id: str) -> dict[str, Any]:
+        self._require_ready()
+        row = self.db.fetchone(
+            """
+            SELECT id, email, is_verified, created_at, two_factor_enabled, two_factor_enabled_at,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
+            (user_id,),
+        )
+        if not row:
+            raise AuthError("Account not found.", status_code=404, code="not_found")
+        pub = self._public_user_from_row(row)
+        pending_email = ""
+        if pub["two_factor_setup_pending"]:
+            pending_email = self._decrypt_pii(row.get("pending_recovery_email_enc"), f"2fa-pending-email:{user_id}")
+        return {
+            "two_factor_enabled": pub["two_factor_enabled"],
+            "two_factor_enabled_at": float(row["two_factor_enabled_at"]) if row.get("two_factor_enabled_at") else None,
+            "recovery_email_hint": pub["recovery_email_hint"],
+            "authenticator_enabled": pub["authenticator_enabled"],
+            "two_factor_setup_pending": pub["two_factor_setup_pending"],
+            "pending_recovery_email": pending_email,
+            "trusted_devices_count": self.count_trusted_devices(user_id),
+            "email_ready": self.email_service.is_configured(),
+        }
+
+    def start_2fa_setup(
+        self,
+        user_id: str,
+        raw_recovery_email: str,
+        *,
+        current_password: str = "",
+    ) -> dict[str, Any]:
+        self._require_ready()
+        user = self.db.fetchone(
+            "SELECT id, email, password_hash, is_verified, two_factor_enabled FROM users WHERE id = ?",
+            (user_id,),
+        )
+        if not user or not bool(user["is_verified"]):
+            raise AuthError("Signed-in verified account not found.", status_code=401, code="unauthorized")
+        if bool(user.get("two_factor_enabled")):
+            if not current_password or not verify_password_hash(current_password, user["password_hash"]):
+                raise AuthError("Enter your current password to update 2FA settings.", status_code=401, code="invalid_credentials")
+        recovery_email = normalize_email(raw_recovery_email)
+        if recovery_email == str(user["email"]).lower():
+            raise AuthError(
+                "Recovery email must be different from your primary account email.",
+                status_code=400,
+                code="invalid_recovery_email",
+            )
+        totp_secret = generate_totp_secret()
+        otpauth_uri = build_totp_uri(totp_secret, user["email"])
+        qr_data_url = build_totp_qr_data_url(otpauth_uri)
+        chal = self._create_and_send_2fa_challenge(
+            user_id=user["id"],
+            account_email=user["email"],
+            recovery_email=recovery_email,
+            purpose="enroll",
+            purpose_label="2FA setup",
+            enroll_totp_secret=totp_secret,
+        )
+        return {
+            "ok": True,
+            **chal,
+            "totp_secret": totp_secret,
+            "totp_secret_formatted": format_totp_secret(totp_secret),
+            "otpauth_uri": otpauth_uri,
+            "qr_data_url": qr_data_url,
+            "message": "Scan the QR code in your authenticator app, then enter both the recovery email code and your app's 6-digit code.",
+        }
+
+    def confirm_2fa_setup(
+        self,
+        user_id: str,
+        challenge_id: str,
+        raw_email_code: str,
+        raw_totp_code: str,
+        *,
+        base_url: str = "",
+        device_label: str = "",
+    ) -> tuple[dict[str, Any], str]:
+        verified = self._verify_2fa_challenge_codes(
+            challenge_id=challenge_id,
+            purpose="enroll",
+            raw_email_code=raw_email_code,
+            raw_totp_code=raw_totp_code,
+            expected_user_id=user_id,
+            consume=True,
+        )
+        now = time.time()
+        em_blob = self.db.to_blob(self._encrypt_pii(verified["recovery_email"], f"2fa-email:{user_id}"))
+        totp_blob = self.db.to_blob(self._encrypt_pii(verified["totp_secret"], f"2fa-totp:{user_id}"))
+        self.db.execute(
+            """
+            UPDATE users
+            SET two_factor_enabled = ?, two_factor_enabled_at = ?,
+                two_factor_setup_pending = ?,
+                recovery_email_enc = ?, totp_secret_enc = ?, last_totp_step = ?,
+                pending_recovery_email_enc = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (True, now, False, em_blob, totp_blob, int(verified["matched_step"]), now, user_id),
+        )
+        self.revoke_trusted_devices(user_id)
+        device_token = self._issue_trusted_device(user_id, device_label)
+        self._invalidate_user_sessions(user_id)
+
+        user = self.db.fetchone(
+            """
+            SELECT id, email, is_verified, created_at, two_factor_enabled,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
+            (user_id,),
+        )
+        assert user is not None
+        if self.email_service.is_configured():
+            body_text = (
+                "Two-factor authentication (recovery email + authenticator app) is now active on your Local File Studio account.\n"
+                "Both codes are now required to recover your account and to sign in from a new device."
+            )
+            for addr in {user["email"], verified["recovery_email"]}:
+                try:
+                    self.email_service.send_security_alert_email(
+                        addr,
+                        "Two-factor authentication enabled",
+                        "2FA is Now Active",
+                        body_text,
+                        base_url or "/",
+                    )
+                except Exception:
+                    pass
+        return self._public_user_from_row(user), device_token
+
+    def dismiss_pending_2fa_setup(self, user_id: str) -> None:
+        self.db.execute(
+            "UPDATE users SET two_factor_setup_pending = ?, pending_recovery_email_enc = NULL, updated_at = ? WHERE id = ?",
+            (False, time.time(), user_id),
+        )
+        self._invalidate_user_sessions(user_id)
+
+    def disable_2fa(self, user_id: str, current_password: str, *, base_url: str = "") -> dict[str, Any]:
+        self._require_ready()
+        if not current_password:
+            raise AuthError("Please enter your current password to disable 2FA.", status_code=400, code="missing_password")
+        row = self.db.fetchone(
+            """
+            SELECT id, email, password_hash, is_verified, created_at, two_factor_enabled,
+                   recovery_email_enc
+            FROM users WHERE id = ?
+            """,
+            (user_id,),
+        )
+        if not row or not bool(row["is_verified"]):
+            raise AuthError("Signed-in verified account not found.", status_code=401, code="unauthorized")
+        if not verify_password_hash(current_password, row["password_hash"]):
+            raise AuthError("Current password is incorrect.", status_code=401, code="invalid_credentials")
+        old_rec = self._decrypt_pii(row.get("recovery_email_enc"), f"2fa-email:{user_id}")
+        now = time.time()
+        self.db.execute(
+            """
+            UPDATE users
+            SET two_factor_enabled = ?, two_factor_enabled_at = NULL,
+                two_factor_setup_pending = ?,
+                recovery_email_enc = NULL, totp_secret_enc = NULL, last_totp_step = NULL,
+                pending_recovery_email_enc = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (False, False, now, user_id),
+        )
+        self.db.execute("DELETE FROM trusted_devices WHERE user_id = ?", (user_id,))
+        self.db.execute(
+            "UPDATE two_factor_challenges SET consumed_at = ? WHERE user_id = ? AND consumed_at IS NULL",
+            (now, user_id),
+        )
+        self._invalidate_user_sessions(user_id)
+
+        if self.email_service.is_configured():
+            recipients = {row["email"]}
+            if old_rec:
+                recipients.add(old_rec)
+            for addr in recipients:
+                try:
+                    self.email_service.send_security_alert_email(
+                        addr,
+                        "Two-factor authentication disabled",
+                        "2FA Was Turned Off",
+                        "Two-factor authentication was disabled for your Local File Studio account. If this was not you, reset your password immediately.",
+                        base_url or "/",
+                    )
+                except Exception:
+                    pass
+        updated = self.db.fetchone(
+            """
+            SELECT id, email, is_verified, created_at, two_factor_enabled,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
+            (user_id,),
+        )
+        assert updated is not None
+        return self._public_user_from_row(updated)
 
     def get_user_by_session(
         self,
@@ -527,7 +1319,11 @@ class AuthRetentionService:
         query_started_mono = time.monotonic()
         row = self.db.fetchone(
             """
-            SELECT s.id AS session_id, s.last_seen_at, s.expires_at, u.id, u.email, u.is_verified, u.created_at
+            SELECT s.id AS session_id, s.last_seen_at, s.expires_at,
+                   u.id, u.email, u.is_verified, u.created_at,
+                   u.two_factor_enabled, u.two_factor_setup_pending,
+                   u.recovery_email_enc, u.totp_secret_enc,
+                   u.pending_recovery_email_enc
             FROM auth_sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_verified = ?
@@ -554,12 +1350,7 @@ class AuthRetentionService:
             if timings is not None:
                 timings["db_touch_ms"] = (time.perf_counter() - t_touch) * 1000.0
 
-        user_obj = {
-            "id": row["id"],
-            "email": row["email"],
-            "is_verified": bool(row["is_verified"]),
-            "created_at": float(row["created_at"]),
-        }
+        user_obj = self._public_user_from_row(row)
         if SESSION_CACHE_TTL_SECONDS > 0:
             sess_exp = float(row["expires_at"])
             with self._session_cache_lock:
@@ -818,7 +1609,10 @@ class AuthRetentionService:
         self._require_ready()
         email = normalize_email(raw_email)
         user = self.db.fetchone(
-            "SELECT id, email, is_verified FROM users WHERE email = ?",
+            """
+            SELECT id, email, is_verified, two_factor_enabled, recovery_email_enc, totp_secret_enc
+            FROM users WHERE email = ?
+            """,
             (email,),
         )
         generic_msg = f"If {email} is a verified registered account, a password reset code and link have been sent."
@@ -826,6 +1620,44 @@ class AuthRetentionService:
             return {"ok": True, "message": generic_msg}
 
         now = time.time()
+        if bool(user.get("two_factor_enabled")):
+            rec_email = self._decrypt_pii(user.get("recovery_email_enc"), f"2fa-email:{user['id']}")
+            totp_sec = self._decrypt_pii(user.get("totp_secret_enc"), f"2fa-totp:{user['id']}")
+            if not rec_email or not totp_sec:
+                raise AuthError(
+                    "2FA configuration is incomplete on this account. Please contact support.",
+                    status_code=503,
+                    code="two_factor_broken",
+                )
+            chal = self._create_and_send_2fa_challenge(
+                user_id=user["id"],
+                account_email=user["email"],
+                recovery_email=rec_email,
+                purpose="reset",
+                purpose_label="account recovery",
+            )
+            self.db.execute(
+                "UPDATE password_resets SET consumed_at = ? WHERE user_id = ? AND consumed_at IS NULL",
+                (now, user["id"]),
+            )
+            if self.email_service.is_configured():
+                try:
+                    self.email_service.send_security_alert_email(
+                        user["email"],
+                        "Password reset requested (2FA required)",
+                        "Password Reset Requested",
+                        "A password reset was requested for your Local File Studio account. Because 2FA is active, a code was sent to your recovery email and must be paired with your authenticator app code. If this was not you, your password has not changed.",
+                        base_url or "/",
+                    )
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "requires_2fa": True,
+                **chal,
+                "message": "Two-factor protection is active. Enter both your recovery email code and a 6-digit code from your authenticator app to unlock the new password fields.",
+            }
+
         code = f"{secrets.randbelow(1_000_000):06d}"
         token = secrets.token_urlsafe(32)
         reset_id = secrets.token_urlsafe(18)
@@ -835,8 +1667,8 @@ class AuthRetentionService:
 
         self.db.execute(
             """
-            INSERT INTO password_resets (id, user_id, email, code_hash, token_hash, attempts, expires_at, consumed_at, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?, NULL, ?)
+            INSERT INTO password_resets (id, user_id, email, code_hash, token_hash, attempts, verified_at, grant_token_hash, expires_at, consumed_at, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, ?, NULL, ?)
             """,
             (reset_id, user["id"], user["email"], code_hash, token_hash, expires_at, now),
         )
@@ -852,37 +1684,239 @@ class AuthRetentionService:
         )
         return {"ok": True, "message": generic_msg}
 
-    def _revoke_all_user_tokens(self, user_id: str) -> None:
-        self.db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
-        self.db.execute("UPDATE mcp_tokens SET revoked = ? WHERE user_id = ? AND revoked = ?", (True, user_id, False))
-        self.db.execute("UPDATE oauth_refresh_tokens SET revoked = ? WHERE user_id = ? AND revoked = ?", (True, user_id, False))
-        self._invalidate_user_sessions(user_id)
-
-    def reset_password(
+    def verify_reset_code(
         self,
         *,
-        new_password: str,
         raw_email: str = "",
         raw_code: str = "",
         token: str = "",
-        base_url: str = "",
-    ) -> tuple[dict[str, Any], str, bool]:
+        challenge_id: str = "",
+        raw_email_code: str = "",
+        raw_totp_code: str = "",
+    ) -> dict[str, Any]:
         self._require_ready()
-        validate_password_policy(new_password)
+        if (challenge_id or "").strip():
+            verified = self._verify_2fa_challenge_codes(
+                challenge_id=challenge_id,
+                purpose="reset",
+                raw_email_code=raw_email_code,
+                raw_totp_code=raw_totp_code,
+                consume=False,
+                issue_grant=True,
+            )
+            return {
+                "ok": True,
+                "verified": True,
+                "requires_2fa": True,
+                "reset_grant": verified["grant_token"],
+                "expires_at": verified["expires_at"],
+            }
+
         now = time.time()
         cleaned_tok = (token or "").strip()
-
         if cleaned_tok:
             if len(cleaned_tok) < 20:
                 raise AuthError("Invalid password reset link.", status_code=400, code="invalid_reset_token")
             rec = self.db.fetchone(
-                "SELECT id, user_id, expires_at, consumed_at FROM password_resets WHERE token_hash = ? LIMIT 1",
+                """
+                SELECT r.id, r.user_id, r.expires_at, r.consumed_at, u.two_factor_enabled
+                FROM password_resets r
+                JOIN users u ON u.id = r.user_id
+                WHERE r.token_hash = ?
+                LIMIT 1
+                """,
                 (self._hash_token(cleaned_tok),),
             )
             if not rec or rec["consumed_at"] is not None:
                 raise AuthError("This password reset link has already been used or replaced.", status_code=400, code="invalid_reset_token")
             if float(rec["expires_at"]) <= now:
                 raise AuthError("This password reset link has expired. Please request a new one.", status_code=400, code="expired_reset_token")
+            if bool(rec.get("two_factor_enabled")):
+                raise AuthError(
+                    "Two-factor authentication is enabled on this account. Both your recovery email code and authenticator app code are required to reset your password.",
+                    status_code=403,
+                    code="two_factor_required",
+                )
+            grant_token = secrets.token_urlsafe(32)
+            rc = self.db.execute(
+                "UPDATE password_resets SET verified_at = ?, grant_token_hash = ? WHERE id = ? AND consumed_at IS NULL",
+                (now, self._hash_token(grant_token), rec["id"]),
+            )
+            if rc != 1:
+                raise AuthError("This password reset link has already been used.", status_code=400, code="invalid_reset_token")
+            return {
+                "ok": True,
+                "verified": True,
+                "requires_2fa": False,
+                "reset_grant": grant_token,
+                "expires_at": float(rec["expires_at"]),
+            }
+
+        email = normalize_email(raw_email)
+        u_check = self.db.fetchone("SELECT id, two_factor_enabled FROM users WHERE email = ?", (email,))
+        if u_check and bool(u_check.get("two_factor_enabled")):
+            raise AuthError(
+                "Two-factor authentication is enabled on this account. Enter both your recovery email code and authenticator app code.",
+                status_code=403,
+                code="two_factor_required",
+            )
+        code = re.sub(r"\s+", "", raw_code or "")
+        if not re.fullmatch(r"\d{6}", code):
+            raise AuthError("Please enter the 6-digit password reset code.", status_code=400, code="invalid_code")
+        rec = self.db.fetchone(
+            """
+            SELECT id, user_id, code_hash, attempts, expires_at
+            FROM password_resets
+            WHERE email = ? AND consumed_at IS NULL
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (email,),
+        )
+        if not rec:
+            raise AuthError("No active password reset request found. Please request a new email.", status_code=400, code="no_reset")
+        if float(rec["expires_at"]) <= now:
+            raise AuthError("Password reset code expired. Please request a new one.", status_code=400, code="expired_code")
+        if int(rec["attempts"]) >= MAX_PASSWORD_RESET_ATTEMPTS:
+            raise AuthError("Too many incorrect attempts. Please request a new password reset email.", status_code=429, code="too_many_attempts")
+        inc_rc = self.db.execute(
+            "UPDATE password_resets SET attempts = attempts + 1 WHERE id = ? AND consumed_at IS NULL AND attempts < ?",
+            (rec["id"], MAX_PASSWORD_RESET_ATTEMPTS),
+        )
+        if inc_rc != 1:
+            raise AuthError("Too many incorrect attempts. Please request a new password reset email.", status_code=429, code="too_many_attempts")
+        expected_hash = self._hash_code(rec["user_id"], code)
+        if not hmac.compare_digest(expected_hash, rec["code_hash"]):
+            remaining = max(0, MAX_PASSWORD_RESET_ATTEMPTS - int(rec["attempts"]) - 1)
+            raise AuthError(
+                f"Incorrect reset code ({remaining} attempt{'s' if remaining != 1 else 's'} left).",
+                status_code=400,
+                code="wrong_code",
+            )
+        grant_token = secrets.token_urlsafe(32)
+        rc = self.db.execute(
+            "UPDATE password_resets SET verified_at = ?, grant_token_hash = ? WHERE id = ? AND consumed_at IS NULL",
+            (now, self._hash_token(grant_token), rec["id"]),
+        )
+        if rc != 1:
+            raise AuthError("This reset code has already been used.", status_code=400, code="invalid_code")
+        return {
+            "ok": True,
+            "verified": True,
+            "requires_2fa": False,
+            "reset_grant": grant_token,
+            "expires_at": float(rec["expires_at"]),
+        }
+
+    def _revoke_all_user_tokens(self, user_id: str) -> None:
+        self.db.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+        self.db.execute("DELETE FROM trusted_devices WHERE user_id = ?", (user_id,))
+        self.db.execute("UPDATE mcp_tokens SET revoked = ? WHERE user_id = ? AND revoked = ?", (True, user_id, False))
+        self.db.execute("UPDATE oauth_refresh_tokens SET revoked = ? WHERE user_id = ? AND revoked = ?", (True, user_id, False))
+        self._invalidate_user_sessions(user_id)
+
+    def reset_password_with_device(
+        self,
+        *,
+        new_password: str,
+        raw_email: str = "",
+        raw_code: str = "",
+        token: str = "",
+        reset_grant: str = "",
+        challenge_id: str = "",
+        raw_email_code: str = "",
+        raw_totp_code: str = "",
+        base_url: str = "",
+        device_label: str = "",
+    ) -> tuple[dict[str, Any], str, str, bool]:
+        self._require_ready()
+        validate_password_policy(new_password)
+        now = time.time()
+        cleaned_grant = (reset_grant or "").strip()
+        cleaned_chal = (challenge_id or "").strip()
+        cleaned_tok = (token or "").strip()
+
+        grant_source: tuple[str, str, str] | None = None  # (table, id, hash)
+        target_user_id = ""
+        used_2fa_proof = False
+
+        if cleaned_grant:
+            if len(cleaned_grant) < 20:
+                raise AuthError("Invalid password reset verification. Please verify your code again.", status_code=400, code="invalid_grant")
+            gh = self._hash_token(cleaned_grant)
+            chal_rec = self.db.fetchone(
+                """
+                SELECT id, user_id, expires_at, verified_at, consumed_at
+                FROM two_factor_challenges
+                WHERE grant_token_hash = ? AND purpose = 'reset'
+                LIMIT 1
+                """,
+                (gh,),
+            )
+            if chal_rec:
+                if chal_rec["consumed_at"] is not None or chal_rec["verified_at"] is None:
+                    raise AuthError("This verification session has already been used.", status_code=400, code="invalid_grant")
+                if float(chal_rec["expires_at"]) <= now:
+                    raise AuthError("Reset verification expired. Please request new codes.", status_code=400, code="expired_grant")
+                target_user_id = chal_rec["user_id"]
+                used_2fa_proof = True
+                grant_source = ("two_factor_challenges", chal_rec["id"], gh)
+            else:
+                pr_rec = self.db.fetchone(
+                    """
+                    SELECT r.id, r.user_id, r.expires_at, r.verified_at, r.consumed_at, u.two_factor_enabled
+                    FROM password_resets r
+                    JOIN users u ON u.id = r.user_id
+                    WHERE r.grant_token_hash = ?
+                    LIMIT 1
+                    """,
+                    (gh,),
+                )
+                if not pr_rec or pr_rec["consumed_at"] is not None or pr_rec["verified_at"] is None:
+                    raise AuthError("Invalid or already used reset verification. Please verify your code again.", status_code=400, code="invalid_grant")
+                if float(pr_rec["expires_at"]) <= now:
+                    raise AuthError("Reset verification expired. Please request a new reset code.", status_code=400, code="expired_grant")
+                if bool(pr_rec.get("two_factor_enabled")):
+                    raise AuthError(
+                        "Two-factor authentication is enabled on this account. Both your recovery email code and authenticator app code are required.",
+                        status_code=403,
+                        code="two_factor_required",
+                    )
+                target_user_id = pr_rec["user_id"]
+                grant_source = ("password_resets", pr_rec["id"], gh)
+        elif cleaned_chal:
+            verified = self._verify_2fa_challenge_codes(
+                challenge_id=cleaned_chal,
+                purpose="reset",
+                raw_email_code=raw_email_code,
+                raw_totp_code=raw_totp_code,
+                consume=True,
+            )
+            target_user_id = verified["user_id"]
+            used_2fa_proof = True
+        elif cleaned_tok:
+            if len(cleaned_tok) < 20:
+                raise AuthError("Invalid password reset link.", status_code=400, code="invalid_reset_token")
+            rec = self.db.fetchone(
+                """
+                SELECT r.id, r.user_id, r.expires_at, r.consumed_at, u.two_factor_enabled
+                FROM password_resets r
+                JOIN users u ON u.id = r.user_id
+                WHERE r.token_hash = ?
+                LIMIT 1
+                """,
+                (self._hash_token(cleaned_tok),),
+            )
+            if not rec or rec["consumed_at"] is not None:
+                raise AuthError("This password reset link has already been used or replaced.", status_code=400, code="invalid_reset_token")
+            if float(rec["expires_at"]) <= now:
+                raise AuthError("This password reset link has expired. Please request a new one.", status_code=400, code="expired_reset_token")
+            if bool(rec.get("two_factor_enabled")):
+                raise AuthError(
+                    "Two-factor authentication is enabled on this account. Both your recovery email code and authenticator app code are required to reset your password.",
+                    status_code=403,
+                    code="two_factor_required",
+                )
             rc = self.db.execute(
                 "UPDATE password_resets SET consumed_at = ? WHERE id = ? AND consumed_at IS NULL",
                 (now, rec["id"]),
@@ -892,6 +1926,13 @@ class AuthRetentionService:
             target_user_id = rec["user_id"]
         else:
             email = normalize_email(raw_email)
+            u_check = self.db.fetchone("SELECT id, two_factor_enabled FROM users WHERE email = ?", (email,))
+            if u_check and bool(u_check.get("two_factor_enabled")):
+                raise AuthError(
+                    "Two-factor authentication is enabled on this account. Both your recovery email code and authenticator app code are required to reset your password.",
+                    status_code=403,
+                    code="two_factor_required",
+                )
             code = re.sub(r"\s+", "", raw_code or "")
             if not re.fullmatch(r"\d{6}", code):
                 raise AuthError("Please enter the 6-digit password reset code.", status_code=400, code="invalid_code")
@@ -934,19 +1975,50 @@ class AuthRetentionService:
             target_user_id = rec["user_id"]
 
         user = self.db.fetchone(
-            "SELECT id, email, is_verified, created_at FROM users WHERE id = ?",
+            """
+            SELECT id, email, is_verified, created_at, two_factor_enabled,
+                   two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
             (target_user_id,),
         )
         if not user or not bool(user["is_verified"]):
             raise AuthError("Verified account not found.", status_code=404, code="not_found")
+        if bool(user.get("two_factor_enabled")) and not used_2fa_proof:
+            raise AuthError(
+                "Two-factor authentication is enabled on this account. Both your recovery email code and authenticator app code are required.",
+                status_code=403,
+                code="two_factor_required",
+            )
 
         new_hash = hash_password(new_password)
         pw_enc_val = None if self.db.backend == "postgres" else self.db.to_blob(b"")
         new_session_token = secrets.token_urlsafe(32)
         new_sess_id = secrets.token_urlsafe(18)
         new_sess_hash = self._hash_token(new_session_token)
+        new_device_token = ""
+        new_dev_id = ""
+        new_dev_hash = ""
+        if bool(user.get("two_factor_enabled")):
+            new_device_token = secrets.token_urlsafe(32)
+            new_dev_id = secrets.token_urlsafe(12)
+            new_dev_hash = self._hash_token(new_device_token)
+        clean_dev_label = re.sub(r"[\x00-\x1f\x7f]+", " ", str(device_label or "")).strip()[:80]
+
         with self.db.connection() as conn:
             cur = conn.cursor()
+            if grant_source is not None:
+                tbl, gid, ghash = grant_source
+                cur.execute(
+                    self.db._adapt_sql(
+                        f"UPDATE {tbl} SET consumed_at = ? WHERE id = ? AND grant_token_hash = ? AND consumed_at IS NULL"
+                    ),
+                    (now, gid, ghash),
+                )
+                if cur.rowcount != 1:
+                    cur.close()
+                    raise AuthError("This reset verification has already been used.", status_code=400, code="invalid_grant")
             cur.execute(
                 self.db._adapt_sql("UPDATE users SET password_hash = ?, password_enc = ?, updated_at = ? WHERE id = ?"),
                 (new_hash, pw_enc_val, now, user["id"]),
@@ -955,7 +2027,14 @@ class AuthRetentionService:
                 self.db._adapt_sql("UPDATE password_resets SET consumed_at = ? WHERE user_id = ? AND consumed_at IS NULL"),
                 (now, user["id"]),
             )
+            cur.execute(
+                self.db._adapt_sql(
+                    "UPDATE two_factor_challenges SET consumed_at = ? WHERE user_id = ? AND purpose IN ('reset', 'login') AND consumed_at IS NULL"
+                ),
+                (now, user["id"]),
+            )
             cur.execute(self.db._adapt_sql("DELETE FROM auth_sessions WHERE user_id = ?"), (user["id"],))
+            cur.execute(self.db._adapt_sql("DELETE FROM trusted_devices WHERE user_id = ?"), (user["id"],))
             cur.execute(
                 self.db._adapt_sql("UPDATE mcp_tokens SET revoked = ? WHERE user_id = ? AND revoked = ?"),
                 (True, user["id"], False),
@@ -970,17 +2049,57 @@ class AuthRetentionService:
                 ),
                 (new_sess_id, user["id"], new_sess_hash, now, now, now + AUTH_SESSION_TTL_SECONDS),
             )
+            if new_device_token:
+                cur.execute(
+                    self.db._adapt_sql(
+                        "INSERT INTO trusted_devices (id, user_id, token_hash, label, created_at, last_used_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    (new_dev_id, user["id"], new_dev_hash, clean_dev_label, now, now, now + TRUSTED_DEVICE_TTL_SECONDS),
+                )
             cur.close()
         self._invalidate_user_sessions(user["id"])
 
         email_notified = False
         if self.email_service.is_configured():
-            try:
-                self.email_service.send_password_changed_email(user["email"], base_url or "/")
-                email_notified = True
-            except Exception:
-                email_notified = False
-        return self._public_user(user), new_session_token, email_notified
+            recipients = [user["email"]]
+            if bool(user.get("two_factor_enabled")):
+                rec_email = self._decrypt_pii(user.get("recovery_email_enc"), f"2fa-email:{user['id']}")
+                if rec_email and rec_email != user["email"]:
+                    recipients.append(rec_email)
+            for addr in recipients:
+                try:
+                    self.email_service.send_password_changed_email(addr, base_url or "/")
+                    if addr == user["email"]:
+                        email_notified = True
+                except Exception:
+                    pass
+        return self._public_user_from_row(user), new_session_token, new_device_token, email_notified
+
+    def reset_password(
+        self,
+        *,
+        new_password: str,
+        raw_email: str = "",
+        raw_code: str = "",
+        token: str = "",
+        reset_grant: str = "",
+        challenge_id: str = "",
+        raw_email_code: str = "",
+        raw_totp_code: str = "",
+        base_url: str = "",
+    ) -> tuple[dict[str, Any], str, bool]:
+        user, sess_tok, _dev_tok, email_notified = self.reset_password_with_device(
+            new_password=new_password,
+            raw_email=raw_email,
+            raw_code=raw_code,
+            token=token,
+            reset_grant=reset_grant,
+            challenge_id=challenge_id,
+            raw_email_code=raw_email_code,
+            raw_totp_code=raw_totp_code,
+            base_url=base_url,
+        )
+        return user, sess_tok, email_notified
 
     def change_password(
         self,
@@ -993,7 +2112,12 @@ class AuthRetentionService:
         if not current_password:
             raise AuthError("Please enter your current password.", status_code=400, code="missing_password")
         user = self.db.fetchone(
-            "SELECT id, email, password_hash, is_verified, created_at FROM users WHERE id = ?",
+            """
+            SELECT id, email, password_hash, is_verified, created_at,
+                   two_factor_enabled, two_factor_setup_pending, recovery_email_enc, totp_secret_enc,
+                   pending_recovery_email_enc
+            FROM users WHERE id = ?
+            """,
             (user_id,),
         )
         if not user or not bool(user["is_verified"]):
@@ -1041,7 +2165,7 @@ class AuthRetentionService:
                 email_notified = True
             except Exception:
                 email_notified = False
-        return self._public_user(user), new_session_token, email_notified
+        return self._public_user_from_row(user), new_session_token, email_notified
 
     def purge_expired(self) -> dict[str, int]:
         if not self.is_ready():
@@ -1069,6 +2193,16 @@ class AuthRetentionService:
                     "DELETE FROM password_resets WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)"
                 ),
                 (now, now - 86400),
+            )
+            cur.execute(
+                self.db._adapt_sql(
+                    "DELETE FROM two_factor_challenges WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)"
+                ),
+                (now, now - 86400),
+            )
+            cur.execute(
+                self.db._adapt_sql("DELETE FROM trusted_devices WHERE expires_at <= ?"),
+                (now,),
             )
             cur.execute(
                 self.db._adapt_sql("DELETE FROM vault_share_links WHERE expires_at <= ? OR revoked = ?"),

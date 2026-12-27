@@ -14,16 +14,23 @@ from auth_service import (
     HISTORY_RETENTION_SECONDS,
     normalize_email,
 )
-from lfc_core.config import AUTH_COOKIE_NAME, _XML_CTRL_RE, runtime
+from lfc_core.config import (
+    AUTH_COOKIE_NAME,
+    TRUSTED_DEVICE_COOKIE_NAME,
+    _XML_CTRL_RE,
+    runtime,
+)
 from lfc_core.naming import sanitize_filename
 from lfc_core.security import (
     check_rate_limit,
     clear_auth_cookie,
+    clear_trusted_device_cookie,
     format_server_timing,
     get_authenticated_user,
     get_base_url,
     get_client_ip,
     set_auth_cookie,
+    set_trusted_device_cookie,
 )
 from mailer import EmailConfigError, EmailDeliveryError
 from vault_service import VaultError
@@ -83,10 +90,20 @@ async def api_auth_register(request):
         body = await request.json()
         email = str(body.get("email", ""))
         password = str(body.get("password", ""))
+        enable_2fa = bool(body.get("enable_2fa", False))
+        recovery_email = str(body.get("recovery_email", ""))
         norm = normalize_email(email)
         if not check_rate_limit(norm, "auth_register_email", 5, 900.0):
             return JSONResponse({"error": "Too many verification emails requested for this address. Please wait."}, status_code=429)
-        res = await run_in_threadpool(runtime.auth_service.register_user, email, password, get_base_url(request))
+        res = await run_in_threadpool(
+            lambda: runtime.auth_service.register_user(
+                email,
+                password,
+                get_base_url(request),
+                enable_2fa=enable_2fa,
+                raw_recovery_email=recovery_email,
+            )
+        )
         return JSONResponse(res)
     except AuthError as exc:
         return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
@@ -172,17 +189,86 @@ async def api_auth_login(request):
         norm = normalize_email(email)
         if not check_rate_limit(norm, "auth_login_email", 10, 300.0):
             return JSONResponse({"error": "Too many sign-in attempts for this account. Please wait."}, status_code=429)
-        user, raw_session = await run_in_threadpool(runtime.auth_service.authenticate_login, email, password, timings)
-        resp = JSONResponse({"authenticated": True, "user": user})
-        set_auth_cookie(resp, raw_session, request)
+        trusted_dev_tok = request.cookies.get(TRUSTED_DEVICE_COOKIE_NAME, "").strip()
+        active_sess_tok = request.cookies.get(AUTH_COOKIE_NAME, "").strip()
+        step1 = await run_in_threadpool(
+            lambda: runtime.auth_service.login_step1(
+                email,
+                password,
+                trusted_device_token=trusted_dev_tok,
+                active_session_token=active_sess_tok,
+                timings=timings,
+            )
+        )
+        if step1.get("requires_2fa"):
+            payload = {k: v for k, v in step1.items() if k != "session_token"}
+            return _attach_timing(JSONResponse(payload, status_code=200), 200)
+        resp = JSONResponse({"authenticated": True, "requires_2fa": False, "user": step1["user"]})
+        set_auth_cookie(resp, step1["session_token"], request)
         return _attach_timing(resp, 200)
     except AuthError as exc:
         payload: dict[str, Any] = {"error": exc.message, "code": exc.code}
         if exc.code == "needs_verification":
             payload["needs_verification"] = True
         return _attach_timing(JSONResponse(payload, status_code=exc.status_code), exc.status_code)
+    except (EmailConfigError, EmailDeliveryError) as exc:
+        return _attach_timing(JSONResponse({"error": str(exc)}, status_code=503), 503)
     except Exception as exc:
         return _attach_timing(JSONResponse({"error": f"Sign in failed: {exc}"}, status_code=400), 400)
+
+
+async def api_auth_login_verify_2fa(request):
+    client_ip = get_client_ip(request)
+    if not check_rate_limit(client_ip, "auth_login_2fa", 20, 300.0):
+        return JSONResponse({"error": "Too many 2FA attempts. Please wait a few minutes."}, status_code=429)
+    try:
+        body = await request.json()
+        challenge_id = str(body.get("challenge_id", "")).strip()
+        recovery_code = str(body.get("recovery_code", "")).strip()
+        totp_code = str(body.get("totp_code") or body.get("authenticator_code") or "").strip()
+        trust_device = bool(body.get("trust_device", True))
+        if challenge_id and not check_rate_limit(challenge_id, "auth_login_2fa_chal", 10, 300.0):
+            return JSONResponse({"error": "Too many attempts for this verification session."}, status_code=429)
+        ua_label = request.headers.get("user-agent", "")[:80]
+        user, raw_session, raw_device = await run_in_threadpool(
+            lambda: runtime.auth_service.complete_login_2fa(
+                challenge_id,
+                recovery_code,
+                totp_code,
+                trust_device=trust_device,
+                device_label=ua_label,
+            )
+        )
+        resp = JSONResponse({"authenticated": True, "user": user, "device_trusted": bool(raw_device)})
+        set_auth_cookie(resp, raw_session, request)
+        if raw_device:
+            set_trusted_device_cookie(resp, raw_device, request)
+        return resp
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "2FA verification failed."}, status_code=400)
+
+
+async def api_auth_login_resend_2fa(request):
+    client_ip = get_client_ip(request)
+    if not check_rate_limit(client_ip, "auth_login_2fa_resend", 10, 600.0):
+        return JSONResponse({"error": "Too many resend requests. Please wait."}, status_code=429)
+    try:
+        body = await request.json()
+        challenge_id = str(body.get("challenge_id", "")).strip()
+        if not challenge_id:
+            return JSONResponse({"error": "Missing verification challenge."}, status_code=400)
+        if not check_rate_limit(challenge_id, "auth_login_2fa_resend_chal", 3, 900.0):
+            return JSONResponse({"error": "Please wait before requesting another pair of 2FA codes."}, status_code=429)
+        res = await run_in_threadpool(runtime.auth_service.resend_login_2fa, challenge_id)
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except (EmailConfigError, EmailDeliveryError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    except Exception:
+        return JSONResponse({"error": "Could not resend recovery email code."}, status_code=400)
 
 
 async def api_auth_forgot_password(request):
@@ -205,6 +291,41 @@ async def api_auth_forgot_password(request):
         return JSONResponse({"error": "Password reset request failed."}, status_code=400)
 
 
+async def api_auth_verify_reset_code(request):
+    client_ip = get_client_ip(request)
+    if not check_rate_limit(client_ip, "auth_verify_reset", 20, 300.0):
+        return JSONResponse({"error": "Too many code verification attempts. Please wait a few minutes."}, status_code=429)
+    try:
+        body = await request.json()
+        token = str(body.get("token", "")).strip()
+        email = str(body.get("email", "")).strip()
+        code = str(body.get("code", "")).strip()
+        challenge_id = str(body.get("challenge_id", "")).strip()
+        recovery_code = str(body.get("recovery_code", "")).strip()
+        totp_code = str(body.get("totp_code") or body.get("authenticator_code") or "").strip()
+        if not token and not challenge_id and email:
+            norm = normalize_email(email)
+            if not check_rate_limit(norm, "auth_verify_reset_email", 10, 300.0):
+                return JSONResponse({"error": "Too many verification attempts for this email. Please wait."}, status_code=429)
+        if challenge_id and not check_rate_limit(challenge_id, "auth_verify_reset_chal", 10, 300.0):
+            return JSONResponse({"error": "Too many verification attempts for this session. Please wait."}, status_code=429)
+        res = await run_in_threadpool(
+            lambda: runtime.auth_service.verify_reset_code(
+                raw_email=email,
+                raw_code=code,
+                token=token,
+                challenge_id=challenge_id,
+                raw_email_code=recovery_code,
+                raw_totp_code=totp_code,
+            )
+        )
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "Could not verify reset code."}, status_code=400)
+
+
 async def api_auth_reset_password(request):
     client_ip = get_client_ip(request)
     if not check_rate_limit(client_ip, "auth_reset_pw", 15, 300.0):
@@ -213,19 +334,29 @@ async def api_auth_reset_password(request):
         body = await request.json()
         token = str(body.get("token", "")).strip()
         email = str(body.get("email", "")).strip()
-        if not token and email:
+        reset_grant = str(body.get("reset_grant", "")).strip()
+        challenge_id = str(body.get("challenge_id", "")).strip()
+        recovery_code = str(body.get("recovery_code", "")).strip()
+        totp_code = str(body.get("totp_code") or body.get("authenticator_code") or "").strip()
+        if not token and not reset_grant and not challenge_id and email:
             norm = normalize_email(email)
             if not check_rate_limit(norm, "auth_reset_email", 10, 300.0):
                 return JSONResponse({"error": "Too many password reset attempts for this email. Please wait."}, status_code=429)
         code = str(body.get("code", "")).strip()
         new_password = str(body.get("new_password", ""))
-        user, raw_session, email_notified = await run_in_threadpool(
-            lambda: runtime.auth_service.reset_password(
+        ua_label = request.headers.get("user-agent", "")[:80]
+        user, raw_session, raw_device, email_notified = await run_in_threadpool(
+            lambda: runtime.auth_service.reset_password_with_device(
                 new_password=new_password,
                 raw_email=email,
                 raw_code=code,
                 token=token,
+                reset_grant=reset_grant,
+                challenge_id=challenge_id,
+                raw_email_code=recovery_code,
+                raw_totp_code=totp_code,
                 base_url=get_base_url(request),
+                device_label=ua_label,
             )
         )
         msg = "Password has been reset and you are now signed in."
@@ -233,11 +364,141 @@ async def api_auth_reset_password(request):
             msg += f" A confirmation email was sent to {user['email']}."
         resp = JSONResponse({"authenticated": True, "user": user, "email_notified": email_notified, "message": msg})
         set_auth_cookie(resp, raw_session, request)
+        if raw_device:
+            set_trusted_device_cookie(resp, raw_device, request)
         return resp
     except AuthError as exc:
         return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
     except Exception:
         return JSONResponse({"error": "Password reset failed."}, status_code=400)
+
+
+async def api_auth_2fa_status(request):
+    user = await run_in_threadpool(get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        info = await run_in_threadpool(runtime.auth_service.get_2fa_status, user["id"])
+        return JSONResponse(info)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+
+
+async def api_auth_2fa_setup_start(request):
+    user = await run_in_threadpool(get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    client_ip = get_client_ip(request)
+    if not check_rate_limit(client_ip, "auth_2fa_setup", 10, 900.0) or not check_rate_limit(
+        user["id"], "auth_2fa_setup_user", 5, 900.0
+    ):
+        return JSONResponse({"error": "Too many 2FA setup attempts. Please wait a few minutes."}, status_code=429)
+    try:
+        body = await request.json()
+        recovery_email = str(body.get("recovery_email", ""))
+        current_password = str(body.get("current_password", ""))
+        res = await run_in_threadpool(
+            lambda: runtime.auth_service.start_2fa_setup(
+                user["id"],
+                recovery_email,
+                current_password=current_password,
+            )
+        )
+        return JSONResponse(res)
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except (EmailConfigError, EmailDeliveryError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    except Exception:
+        return JSONResponse({"error": "Could not start 2FA setup."}, status_code=400)
+
+
+async def api_auth_2fa_setup_confirm(request):
+    user = await run_in_threadpool(get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    client_ip = get_client_ip(request)
+    if not check_rate_limit(client_ip, "auth_2fa_confirm", 20, 300.0):
+        return JSONResponse({"error": "Too many verification attempts. Please wait."}, status_code=429)
+    try:
+        body = await request.json()
+        challenge_id = str(body.get("challenge_id", "")).strip()
+        recovery_code = str(body.get("recovery_code", "")).strip()
+        totp_code = str(body.get("totp_code") or body.get("authenticator_code") or "").strip()
+        ua_label = request.headers.get("user-agent", "")[:80]
+        updated_user, raw_device = await run_in_threadpool(
+            lambda: runtime.auth_service.confirm_2fa_setup(
+                user["id"],
+                challenge_id,
+                recovery_code,
+                totp_code,
+                base_url=get_base_url(request),
+                device_label=ua_label,
+            )
+        )
+        resp = JSONResponse({
+            "ok": True,
+            "user": updated_user,
+            "message": "Two-factor authentication is now enabled. Both your recovery email code and authenticator app code are required for account recovery and new device sign-ins.",
+        })
+        if raw_device:
+            set_trusted_device_cookie(resp, raw_device, request)
+        return resp
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "Could not verify 2FA setup codes."}, status_code=400)
+
+
+async def api_auth_2fa_dismiss_pending(request):
+    user = await run_in_threadpool(get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    await run_in_threadpool(runtime.auth_service.dismiss_pending_2fa_setup, user["id"])
+    return JSONResponse({"ok": True})
+
+
+async def api_auth_2fa_disable(request):
+    user = await run_in_threadpool(get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    client_ip = get_client_ip(request)
+    if not check_rate_limit(client_ip, "auth_2fa_disable", 10, 600.0):
+        return JSONResponse({"error": "Too many attempts. Please wait."}, status_code=429)
+    try:
+        body = await request.json()
+        current_password = str(body.get("current_password", ""))
+        updated_user = await run_in_threadpool(
+            lambda: runtime.auth_service.disable_2fa(user["id"], current_password, base_url=get_base_url(request))
+        )
+        resp = JSONResponse({"ok": True, "user": updated_user, "message": "Two-factor authentication has been turned off."})
+        clear_trusted_device_cookie(resp, request)
+        return resp
+    except AuthError as exc:
+        return JSONResponse({"error": exc.message, "code": exc.code}, status_code=exc.status_code)
+    except Exception:
+        return JSONResponse({"error": "Could not disable 2FA."}, status_code=400)
+
+
+async def api_auth_2fa_revoke_devices(request):
+    user = await run_in_threadpool(get_authenticated_user, request)
+    if not user:
+        return JSONResponse({"error": "Sign in required."}, status_code=401)
+    try:
+        body = await request.json()
+        keep_current = bool(body.get("keep_current", False))
+        cur_dev = request.cookies.get(TRUSTED_DEVICE_COOKIE_NAME, "").strip() if keep_current else ""
+        removed = await run_in_threadpool(runtime.auth_service.revoke_trusted_devices, user["id"], cur_dev)
+        resp = JSONResponse({
+            "ok": True,
+            "removed": removed,
+            "message": "Other trusted devices removed." if keep_current else "All trusted devices removed.",
+        })
+        if not keep_current:
+            clear_trusted_device_cookie(resp, request)
+        return resp
+    except Exception:
+        return JSONResponse({"error": "Could not revoke trusted devices."}, status_code=400)
 
 
 async def api_auth_change_password(request):

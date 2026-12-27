@@ -239,6 +239,81 @@ class EmailService:
         )
         self.send_email(to_email, subject, text_body, html_body)
 
+    def send_2fa_code_email(
+        self,
+        to_email: str,
+        code: str,
+        purpose_label: str,
+        account_email: str = "",
+        expires_minutes: int = 15,
+    ) -> None:
+        clean_purpose = re.sub(r"[\x00-\x1f\x7f]+", " ", str(purpose_label or "verification")).strip()[:80]
+        clean_acct = re.sub(r"[\x00-\x1f\x7f]+", " ", str(account_email or "")).strip()[:254]
+        subject = f"[No-Reply] Local File Studio 2FA code ({clean_purpose})"
+        acct_text = f" for {clean_acct}" if clean_acct else ""
+        acct_html = f" for <strong>{html.escape(clean_acct)}</strong>" if clean_acct else ""
+        text_body = (
+            f"Hello,\n\n"
+            f"Your 6-digit two-factor verification code for {clean_purpose}{acct_text} is: {code}\n"
+            f"This code expires in {expires_minutes} minutes.\n\n"
+            "Enter BOTH this recovery email code and the 6-digit code from your authenticator app to continue.\n\n"
+            "If you did not request this, change your password immediately."
+            + self._no_reply_footer_text()
+        )
+        safe_purpose = html.escape(clean_purpose)
+        safe_code = html.escape(code)
+        html_body = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+            f"<h2 style=\"margin:0 0 12px;\">Two-Factor Verification Code</h2>"
+            f"<p style=\"margin:0 0 14px;color:#334155;\">Use the code below for <strong>{safe_purpose}</strong>{acct_html}.</p>"
+            "<div style=\"background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;padding:16px;"
+            "text-align:center;margin:16px 0;\">"
+            "<div style=\"font-size:12px;color:#1e40af;text-transform:uppercase;letter-spacing:0.06em;\">"
+            "Recovery Email Code</div>"
+            f"<div style=\"font-size:30px;font-weight:700;letter-spacing:6px;color:#1d4ed8;margin-top:4px;\">{safe_code}</div>"
+            "</div>"
+            "<p style=\"margin:0 0 10px;color:#334155;font-size:13px;\">"
+            "Enter <strong>both</strong> this recovery email code and the 6-digit code from your authenticator app.</p>"
+            f"<p style=\"margin:0;font-size:12px;color:#64748b;\">Expires in {expires_minutes} minutes. "
+            "If you did not request this, secure your account right away.</p>"
+            + self._no_reply_footer_html()
+            + "</div>"
+        )
+        self.send_email(to_email, subject, text_body, html_body)
+
+    def send_security_alert_email(
+        self,
+        to_email: str,
+        subject_line: str,
+        heading: str,
+        body_text: str,
+        app_url: str = "/",
+    ) -> None:
+        clean_subj = re.sub(r"[\x00-\x1f\x7f]+", " ", str(subject_line or "Security notification")).strip()[:140]
+        subject = f"[No-Reply] {clean_subj}"
+        text_body = (
+            f"Hello {to_email},\n\n"
+            f"{body_text}\n\n"
+            f"Open Local File Studio: {app_url}"
+            + self._no_reply_footer_text()
+        )
+        safe_heading = html.escape(heading)
+        safe_body = html.escape(body_text).replace("\n", "<br/>")
+        safe_url = html.escape(app_url, quote=True)
+        html_body = (
+            "<div style=\"font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;"
+            "border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;\">"
+            f"<h2 style=\"margin:0 0 12px;\">{safe_heading}</h2>"
+            f"<p style=\"margin:0 0 16px;color:#334155;line-height:1.5;\">{safe_body}</p>"
+            "<p style=\"margin:0 0 16px;\">"
+            f"<a href=\"{safe_url}\" style=\"display:inline-block;background:#2e6f5e;color:#ffffff;"
+            "text-decoration:none;padding:10px 18px;border-radius:8px;font-weight:600;\">Open Local File Studio</a></p>"
+            + self._no_reply_footer_html()
+            + "</div>"
+        )
+        self.send_email(to_email, subject, text_body, html_body)
+
     def send_file_share_email(
         self,
         to_email: str,

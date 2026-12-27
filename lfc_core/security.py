@@ -27,6 +27,8 @@ from lfc_core.config import (
     MAX_UPLOAD_TOTAL_BYTES,
     MAX_ZIP_UNCOMPRESSED_BYTES,
     SUPPORTED_INPUT_EXTS,
+    TRUSTED_DEVICE_COOKIE_NAME,
+    TRUSTED_DEVICE_TTL_SECONDS,
     runtime,
 )
 from lfc_core.naming import sanitize_filename
@@ -233,6 +235,27 @@ def set_auth_cookie(response: Response, raw_token: str, request) -> None:
 def clear_auth_cookie(response: Response, request) -> None:
     response.delete_cookie(
         key=AUTH_COOKIE_NAME,
+        path="/",
+        samesite="lax",
+        secure=is_https_request(request),
+    )
+
+
+def set_trusted_device_cookie(response: Response, raw_token: str, request) -> None:
+    response.set_cookie(
+        key=TRUSTED_DEVICE_COOKIE_NAME,
+        value=raw_token,
+        max_age=TRUSTED_DEVICE_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        path="/",
+    )
+
+
+def clear_trusted_device_cookie(response: Response, request) -> None:
+    response.delete_cookie(
+        key=TRUSTED_DEVICE_COOKIE_NAME,
         path="/",
         samesite="lax",
         secure=is_https_request(request),

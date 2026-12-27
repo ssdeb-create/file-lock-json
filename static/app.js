@@ -42,6 +42,7 @@
   const openAuthBtn = document.getElementById("openAuthBtn");
   const jumpHistoryBtn = document.getElementById("jumpHistoryBtn");
   const openChangePwBtn = document.getElementById("openChangePwBtn");
+  const open2faBtn = document.getElementById("open2faBtn");
   const openMcpBtn = document.getElementById("openMcpBtn");
   const logoutBtn = document.getElementById("logoutBtn");
   const vaultSidebarGroup = document.getElementById("vaultSidebarGroup");
@@ -67,25 +68,78 @@
   const loginPasswordInput = document.getElementById("loginPasswordInput");
   const loginPwToggle = document.getElementById("loginPwToggle");
   const loginSubmitBtn = document.getElementById("loginSubmitBtn");
+  const login2faBox = document.getElementById("login2faBox");
+  const login2faCancelBtn = document.getElementById("login2faCancelBtn");
+  const login2faHint = document.getElementById("login2faHint");
+  const login2faEmailCodeInput = document.getElementById("login2faEmailCodeInput");
+  const login2faTotpCodeInput = document.getElementById("login2faTotpCodeInput");
+  const login2faTrustDevice = document.getElementById("login2faTrustDevice");
+  const login2faVerifyBtn = document.getElementById("login2faVerifyBtn");
+  const login2faResendBtn = document.getElementById("login2faResendBtn");
   const forgotPwToggleBtn = document.getElementById("forgotPwToggleBtn");
   const forgotPwBox = document.getElementById("forgotPwBox");
   const forgotPwCancelBtn = document.getElementById("forgotPwCancelBtn");
   const forgotEmailInput = document.getElementById("forgotEmailInput");
   const forgotSubmitBtn = document.getElementById("forgotSubmitBtn");
+  const resetStepHint = document.getElementById("resetStepHint");
+  const resetSingleCodeWrap = document.getElementById("resetSingleCodeWrap");
   const resetCodeInput = document.getElementById("resetCodeInput");
+  const verifyResetCodeBtn = document.getElementById("verifyResetCodeBtn");
+  const reset2faCodeWrap = document.getElementById("reset2faCodeWrap");
+  const reset2faHint = document.getElementById("reset2faHint");
+  const resetRecoveryCodeInput = document.getElementById("resetRecoveryCodeInput");
+  const resetTotpCodeInput = document.getElementById("resetTotpCodeInput");
+  const verifyReset2faBtn = document.getElementById("verifyReset2faBtn");
+  const resetPwFieldsBox = document.getElementById("resetPwFieldsBox");
   const resetNewPwInput = document.getElementById("resetNewPwInput");
   const resetPwToggle = document.getElementById("resetPwToggle");
   const resetConfirmPwInput = document.getElementById("resetConfirmPwInput");
   const resetSubmitBtn = document.getElementById("resetSubmitBtn");
   let pendingResetToken = "";
+  let pendingResetGrant = "";
+  let pendingReset2faChallengeId = "";
+  let pendingLogin2faChallengeId = "";
+  let pendingTfaSetupChallengeId = "";
 
   const registerForm = document.getElementById("registerForm");
   const regEmailInput = document.getElementById("regEmailInput");
   const regPasswordInput = document.getElementById("regPasswordInput");
   const regPwToggle = document.getElementById("regPwToggle");
   const regConfirmInput = document.getElementById("regConfirmInput");
+  const regEnable2faToggle = document.getElementById("regEnable2faToggle");
+  const reg2faFields = document.getElementById("reg2faFields");
+  const regRecoveryEmailInput = document.getElementById("regRecoveryEmailInput");
   const regSubmitBtn = document.getElementById("regSubmitBtn");
   const showVerifyBtn = document.getElementById("showVerifyBtn");
+
+  const twoFactorDialog = document.getElementById("twoFactorDialog");
+  const close2faBtn = document.getElementById("close2faBtn");
+  const tfaStatusTitle = document.getElementById("tfaStatusTitle");
+  const tfaStatusMeta = document.getElementById("tfaStatusMeta");
+  const tfaNoticeBox = document.getElementById("tfaNoticeBox");
+  const tfaErrorBox = document.getElementById("tfaErrorBox");
+  const tfaSetupTitle = document.getElementById("tfaSetupTitle");
+  const tfaSkipPendingBtn = document.getElementById("tfaSkipPendingBtn");
+  const tfaCurPwWrap = document.getElementById("tfaCurPwWrap");
+  const tfaCurPwInput = document.getElementById("tfaCurPwInput");
+  const tfaRecoveryEmailInput = document.getElementById("tfaRecoveryEmailInput");
+  const tfaSendCodesBtn = document.getElementById("tfaSendCodesBtn");
+  const tfaQrSetupBox = document.getElementById("tfaQrSetupBox");
+  const tfaQrImg = document.getElementById("tfaQrImg");
+  const tfaManualKey = document.getElementById("tfaManualKey");
+  const tfaCopyKeyBtn = document.getElementById("tfaCopyKeyBtn");
+  const tfaVerifyFieldsBox = document.getElementById("tfaVerifyFieldsBox");
+  const tfaVerifyHint = document.getElementById("tfaVerifyHint");
+  const tfaEmailCodeInput = document.getElementById("tfaEmailCodeInput");
+  const tfaTotpCodeInput = document.getElementById("tfaTotpCodeInput");
+  const tfaConfirmBtn = document.getElementById("tfaConfirmBtn");
+  const tfaManageSection = document.getElementById("tfaManageSection");
+  const tfaDeviceCount = document.getElementById("tfaDeviceCount");
+  const tfaRevokeOthersBtn = document.getElementById("tfaRevokeOthersBtn");
+  const tfaRevokeAllBtn = document.getElementById("tfaRevokeAllBtn");
+  const tfaDisableForm = document.getElementById("tfaDisableForm");
+  const tfaDisablePwInput = document.getElementById("tfaDisablePwInput");
+  const tfaDisableBtn = document.getElementById("tfaDisableBtn");
   const regRules = {
     len: document.getElementById("ruleLen"),
     upper: document.getElementById("ruleUpper"),
@@ -446,6 +500,12 @@
       openAuthBtn.classList.add("hidden");
       jumpHistoryBtn.classList.remove("hidden");
       openChangePwBtn.classList.remove("hidden");
+      if (open2faBtn) {
+        open2faBtn.classList.remove("hidden");
+        const tfaOn = Boolean(currentUser.two_factor_enabled);
+        open2faBtn.textContent = tfaOn ? "2FA On" : "2FA";
+        open2faBtn.classList.toggle("tfa-active", tfaOn);
+      }
       if (openMcpBtn) openMcpBtn.classList.remove("hidden");
       logoutBtn.classList.remove("hidden");
       if (vaultSidebarGroup) vaultSidebarGroup.classList.remove("hidden");
@@ -462,6 +522,11 @@
       openAuthBtn.classList.toggle("hidden", !isGuestActive);
       jumpHistoryBtn.classList.add("hidden");
       openChangePwBtn.classList.add("hidden");
+      if (open2faBtn) {
+        open2faBtn.classList.add("hidden");
+        open2faBtn.classList.remove("tfa-active");
+        open2faBtn.textContent = "2FA";
+      }
       if (openMcpBtn) openMcpBtn.classList.add("hidden");
       logoutBtn.classList.add("hidden");
       if (vaultSidebarGroup) vaultSidebarGroup.classList.add("hidden");
@@ -531,12 +596,37 @@
       } catch {}
       sessionStorage.removeItem("lfc_guest");
       authGateCard.classList.remove("hidden");
-      switchAuthMode("login");
+      switchAuthMode("login", false);
       pendingResetToken = resetTok;
+      pendingResetGrant = "";
+      pendingReset2faChallengeId = "";
+      setResetPwUnlocked(false);
       if (forgotPwBox) forgotPwBox.classList.remove("hidden");
-      if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.add("hidden");
-      showAuthNotice("Enter a new 16+ character password below to complete your reset.");
-      setTimeout(() => resetNewPwInput?.focus(), 0);
+      if (resetSingleCodeWrap) resetSingleCodeWrap.classList.add("hidden");
+      if (reset2faCodeWrap) reset2faCodeWrap.classList.add("hidden");
+      showAuthNotice("Verifying your password reset link...");
+      try {
+        const { res, data } = await apiJson("/api/auth/verify-reset-code", {
+          method: "POST",
+          body: JSON.stringify({ token: resetTok }),
+        });
+        if (!res.ok || !data.reset_grant) {
+          pendingResetToken = "";
+          if (resetSingleCodeWrap) resetSingleCodeWrap.classList.remove("hidden");
+          setResetPwUnlocked(false);
+          showAuthError(data.error || "Reset link expired or invalid. Request a new reset email below.");
+          return true;
+        }
+        pendingResetGrant = data.reset_grant;
+        setResetPwUnlocked(true, "Reset link verified — enter a new 16+ character password below.");
+        showAuthNotice("Reset link verified. Choose your new 16+ character password below.");
+        setTimeout(() => resetNewPwInput?.focus(), 0);
+      } catch {
+        pendingResetToken = "";
+        if (resetSingleCodeWrap) resetSingleCodeWrap.classList.remove("hidden");
+        setResetPwUnlocked(false);
+        showAuthError("Could not verify password reset link. Please try again.");
+      }
       return true;
     }
     const token = params.get("verify_token");
@@ -546,7 +636,7 @@
     } catch {}
     sessionStorage.removeItem("lfc_guest");
     authGateCard.classList.remove("hidden");
-    switchAuthMode("register");
+    switchAuthMode("register", false);
     showAuthNotice("Verifying your email address...");
     try {
       const { res, data } = await apiJson("/api/auth/verify", {
@@ -560,6 +650,9 @@
       }
       applyAuthUI(data.user);
       clearAuthAlerts();
+      if (data.user && data.user.two_factor_setup_pending) {
+        openTwoFactorDialog().catch(() => {});
+      }
       return true;
     } catch {
       openVerifyBox();
@@ -3432,10 +3525,353 @@
     });
   }
 
+  function setResetPwUnlocked(unlocked, hintText = "") {
+    if (resetPwFieldsBox) {
+      resetPwFieldsBox.classList.toggle("pw-fields-locked", !unlocked);
+      resetPwFieldsBox.setAttribute("aria-disabled", String(!unlocked));
+    }
+    [resetNewPwInput, resetPwToggle, resetConfirmPwInput, resetSubmitBtn].forEach((el) => {
+      if (el) el.disabled = !unlocked;
+    });
+    if (resetNewPwInput) {
+      resetNewPwInput.placeholder = unlocked ? "16+ characters" : "Verify code first to unlock";
+      if (!unlocked) resetNewPwInput.value = "";
+    }
+    if (resetConfirmPwInput && !unlocked) resetConfirmPwInput.value = "";
+    if (resetStepHint && hintText) resetStepHint.textContent = hintText;
+  }
+
+  function resetForgotPasswordUI(keepOpen = false) {
+    pendingResetToken = "";
+    pendingResetGrant = "";
+    pendingReset2faChallengeId = "";
+    if (resetCodeInput) resetCodeInput.value = "";
+    if (verifyResetCodeBtn) verifyResetCodeBtn.disabled = true;
+    if (resetRecoveryCodeInput) resetRecoveryCodeInput.value = "";
+    if (resetTotpCodeInput) resetTotpCodeInput.value = "";
+    if (verifyReset2faBtn) verifyReset2faBtn.disabled = true;
+    if (resetSingleCodeWrap) resetSingleCodeWrap.classList.remove("hidden");
+    if (reset2faCodeWrap) reset2faCodeWrap.classList.add("hidden");
+    setResetPwUnlocked(
+      false,
+      "Enter your verified email to receive a one-time 6-digit reset code. New password fields stay locked until the code is verified."
+    );
+    if (!keepOpen && forgotPwBox) forgotPwBox.classList.add("hidden");
+  }
+
+  function hideLogin2faBox() {
+    pendingLogin2faChallengeId = "";
+    if (login2faEmailCodeInput) login2faEmailCodeInput.value = "";
+    if (login2faTotpCodeInput) login2faTotpCodeInput.value = "";
+    if (login2faBox) login2faBox.classList.add("hidden");
+    if (loginForm) loginForm.classList.remove("hidden");
+  }
+
+  function setTfaVerifyUnlocked(unlocked, hintText = "") {
+    if (tfaVerifyFieldsBox) {
+      tfaVerifyFieldsBox.classList.toggle("pw-fields-locked", !unlocked);
+      tfaVerifyFieldsBox.setAttribute("aria-disabled", String(!unlocked));
+    }
+    [tfaEmailCodeInput, tfaTotpCodeInput, tfaConfirmBtn].forEach((el) => {
+      if (el) el.disabled = !unlocked;
+    });
+    if (!unlocked) {
+      if (tfaEmailCodeInput) tfaEmailCodeInput.value = "";
+      if (tfaTotpCodeInput) tfaTotpCodeInput.value = "";
+    }
+    if (tfaVerifyHint && hintText) tfaVerifyHint.textContent = hintText;
+  }
+
+  function showTfaMsg(el, msg) {
+    if (tfaNoticeBox) tfaNoticeBox.classList.add("hidden");
+    if (tfaErrorBox) tfaErrorBox.classList.add("hidden");
+    if (el) {
+      el.textContent = msg;
+      el.classList.remove("hidden");
+    }
+  }
+
+  function render2faDialogState(info) {
+    const enabled = Boolean(info.two_factor_enabled);
+    const pending = Boolean(info.two_factor_setup_pending);
+    if (tfaStatusTitle) {
+      tfaStatusTitle.textContent = enabled ? "2FA Enabled" : pending ? "2FA Setup Pending Verification" : "2FA Not Enabled";
+    }
+    if (tfaStatusMeta) {
+      if (enabled) {
+        tfaStatusMeta.textContent = `Recovery: ${info.recovery_email_hint || "—"} · Authenticator app: Connected`;
+      } else if (pending) {
+        tfaStatusMeta.textContent = "Generate your QR code and confirm both codes below to activate 2FA on your new account.";
+      } else {
+        tfaStatusMeta.textContent = "Optional extra protection using a recovery email and an authenticator app.";
+      }
+    }
+    if (tfaSetupTitle) tfaSetupTitle.textContent = enabled ? "Update recovery email & authenticator" : "Set up 2FA";
+    if (tfaCurPwWrap) tfaCurPwWrap.classList.toggle("hidden", !enabled);
+    if (tfaSkipPendingBtn) tfaSkipPendingBtn.classList.toggle("hidden", !pending || enabled);
+    if (tfaManageSection) tfaManageSection.classList.toggle("hidden", !enabled);
+    if (tfaDeviceCount) {
+      const cnt = Number(info.trusted_devices_count || 0);
+      tfaDeviceCount.textContent = `${cnt} trusted device${cnt === 1 ? "" : "s"}`;
+    }
+    if (!enabled && pending) {
+      if (tfaRecoveryEmailInput && !tfaRecoveryEmailInput.value) tfaRecoveryEmailInput.value = info.pending_recovery_email || "";
+    }
+  }
+
+  async function openTwoFactorDialog() {
+    if (!twoFactorDialog) return;
+    pendingTfaSetupChallengeId = "";
+    if (tfaNoticeBox) tfaNoticeBox.classList.add("hidden");
+    if (tfaErrorBox) tfaErrorBox.classList.add("hidden");
+    if (tfaCurPwInput) tfaCurPwInput.value = "";
+    if (tfaDisablePwInput) tfaDisablePwInput.value = "";
+    if (tfaRecoveryEmailInput) tfaRecoveryEmailInput.value = "";
+    if (tfaQrSetupBox) tfaQrSetupBox.classList.add("hidden");
+    if (tfaQrImg) tfaQrImg.removeAttribute("src");
+    if (tfaManualKey) tfaManualKey.textContent = "";
+    setTfaVerifyUnlocked(false, "Generate your QR code and send the email code first to unlock these fields.");
+    if (!twoFactorDialog.open) twoFactorDialog.showModal();
+    const { res, data } = await apiJson("/api/auth/2fa/status", { method: "GET" });
+    if (!res.ok) {
+      showTfaMsg(tfaErrorBox, data.error || "Could not load 2FA status.");
+      return;
+    }
+    render2faDialogState(data);
+  }
+
+  if (open2faBtn && twoFactorDialog) {
+    open2faBtn.addEventListener("click", () => {
+      openTwoFactorDialog().catch(() => showTfaMsg(tfaErrorBox, "Could not load 2FA status."));
+    });
+  }
+  if (close2faBtn && twoFactorDialog) {
+    close2faBtn.addEventListener("click", () => twoFactorDialog.close());
+  }
+  if (tfaCopyKeyBtn && tfaManualKey) {
+    tfaCopyKeyBtn.addEventListener("click", () => {
+      copyTextHelper((tfaManualKey.dataset.rawKey || tfaManualKey.textContent || "").replace(/\s+/g, ""), tfaCopyKeyBtn);
+    });
+  }
+  if (tfaSkipPendingBtn) {
+    tfaSkipPendingBtn.addEventListener("click", async () => {
+      tfaSkipPendingBtn.disabled = true;
+      try {
+        await apiJson("/api/auth/2fa/setup/dismiss-pending", { method: "POST", body: "{}" });
+        if (currentUser) {
+          currentUser.two_factor_setup_pending = false;
+        }
+        twoFactorDialog.close();
+      } finally {
+        tfaSkipPendingBtn.disabled = false;
+      }
+    });
+  }
+  if (tfaSendCodesBtn) {
+    tfaSendCodesBtn.addEventListener("click", async () => {
+      const recovery_email = (tfaRecoveryEmailInput?.value || "").trim();
+      const current_password = tfaCurPwInput?.value || "";
+      if (!recovery_email) {
+        showTfaMsg(tfaErrorBox, "Enter a recovery email address different from your sign-in email.");
+        return;
+      }
+      tfaSendCodesBtn.disabled = true;
+      tfaSendCodesBtn.textContent = "Generating...";
+      try {
+        const { res, data } = await apiJson("/api/auth/2fa/setup/start", {
+          method: "POST",
+          body: JSON.stringify({ recovery_email, current_password }),
+        });
+        if (!res.ok) {
+          if (tfaQrSetupBox) tfaQrSetupBox.classList.add("hidden");
+          setTfaVerifyUnlocked(false, "Generate your QR code and send the email code first to unlock these fields.");
+          showTfaMsg(tfaErrorBox, data.error || "Could not start 2FA setup.");
+          return;
+        }
+        pendingTfaSetupChallengeId = data.challenge_id || "";
+        if (tfaQrImg && data.qr_data_url) tfaQrImg.src = data.qr_data_url;
+        if (tfaManualKey) {
+          tfaManualKey.textContent = data.totp_secret_formatted || data.totp_secret || "";
+          tfaManualKey.dataset.rawKey = data.totp_secret || "";
+        }
+        if (tfaQrSetupBox) tfaQrSetupBox.classList.remove("hidden");
+        setTfaVerifyUnlocked(
+          true,
+          `Scan the QR code above and enter both the code sent to ${data.recovery_email_hint || "your recovery email"} and the 6-digit code in your app.`
+        );
+        showTfaMsg(tfaNoticeBox, data.message || "QR code ready and recovery email code sent.");
+        tfaEmailCodeInput?.focus();
+      } catch {
+        showTfaMsg(tfaErrorBox, "Network error while starting 2FA setup.");
+      } finally {
+        tfaSendCodesBtn.disabled = false;
+        tfaSendCodesBtn.textContent = "Generate QR & send email code";
+      }
+    });
+  }
+  if (tfaConfirmBtn) {
+    tfaConfirmBtn.addEventListener("click", async () => {
+      const recovery_code = (tfaEmailCodeInput?.value || "").replace(/\D/g, "").trim();
+      const totp_code = (tfaTotpCodeInput?.value || "").replace(/\D/g, "").trim();
+      if (!pendingTfaSetupChallengeId || recovery_code.length !== 6 || totp_code.length !== 6) {
+        showTfaMsg(tfaErrorBox, "Enter both 6-digit codes (recovery email and authenticator app).");
+        return;
+      }
+      tfaConfirmBtn.disabled = true;
+      tfaConfirmBtn.textContent = "Verifying...";
+      try {
+        const { res, data } = await apiJson("/api/auth/2fa/setup/confirm", {
+          method: "POST",
+          body: JSON.stringify({
+            challenge_id: pendingTfaSetupChallengeId,
+            recovery_code,
+            totp_code,
+          }),
+        });
+        if (!res.ok) {
+          showTfaMsg(tfaErrorBox, data.error || "Could not verify 2FA codes.");
+          return;
+        }
+        pendingTfaSetupChallengeId = "";
+        if (tfaQrSetupBox) tfaQrSetupBox.classList.add("hidden");
+        if (tfaQrImg) tfaQrImg.removeAttribute("src");
+        if (tfaManualKey) {
+          tfaManualKey.textContent = "";
+          delete tfaManualKey.dataset.rawKey;
+        }
+        setTfaVerifyUnlocked(false, "2FA is active. Generate a new QR code only if updating your recovery email or authenticator.");
+        if (tfaCurPwInput) tfaCurPwInput.value = "";
+        applyAuthUI(data.user);
+        const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
+        if (st.res.ok) render2faDialogState(st.data);
+        showTfaMsg(tfaNoticeBox, data.message || "Two-factor authentication is now enabled.");
+      } catch {
+        showTfaMsg(tfaErrorBox, "Network error while enabling 2FA.");
+      } finally {
+        tfaConfirmBtn.disabled = !pendingTfaSetupChallengeId;
+        tfaConfirmBtn.textContent = "Verify & enable 2FA";
+      }
+    });
+  }
+  if (tfaRevokeOthersBtn) {
+    tfaRevokeOthersBtn.addEventListener("click", async () => {
+      const { res, data } = await apiJson("/api/auth/2fa/devices/revoke", {
+        method: "POST",
+        body: JSON.stringify({ keep_current: true }),
+      });
+      if (!res.ok) {
+        showTfaMsg(tfaErrorBox, data.error || "Could not revoke devices.");
+        return;
+      }
+      showTfaMsg(tfaNoticeBox, data.message || "Other trusted devices removed.");
+      const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
+      if (st.res.ok) render2faDialogState(st.data);
+    });
+  }
+  if (tfaRevokeAllBtn) {
+    tfaRevokeAllBtn.addEventListener("click", async () => {
+      const { res, data } = await apiJson("/api/auth/2fa/devices/revoke", {
+        method: "POST",
+        body: JSON.stringify({ keep_current: false }),
+      });
+      if (!res.ok) {
+        showTfaMsg(tfaErrorBox, data.error || "Could not revoke devices.");
+        return;
+      }
+      showTfaMsg(tfaNoticeBox, data.message || "All trusted devices removed.");
+      const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
+      if (st.res.ok) render2faDialogState(st.data);
+    });
+  }
+  if (tfaDisableForm) {
+    tfaDisableForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const current_password = tfaDisablePwInput?.value || "";
+      if (!current_password) {
+        showTfaMsg(tfaErrorBox, "Enter your current password to disable 2FA.");
+        return;
+      }
+      tfaDisableBtn.disabled = true;
+      try {
+        const { res, data } = await apiJson("/api/auth/2fa/disable", {
+          method: "POST",
+          body: JSON.stringify({ current_password }),
+        });
+        if (!res.ok) {
+          showTfaMsg(tfaErrorBox, data.error || "Could not disable 2FA.");
+          return;
+        }
+        if (tfaDisablePwInput) tfaDisablePwInput.value = "";
+        applyAuthUI(data.user);
+        const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
+        if (st.res.ok) render2faDialogState(st.data);
+        showTfaMsg(tfaNoticeBox, data.message || "Two-factor authentication turned off.");
+      } finally {
+        tfaDisableBtn.disabled = false;
+      }
+    });
+  }
+
+  if (regEnable2faToggle && reg2faFields) {
+    regEnable2faToggle.addEventListener("change", () => {
+      reg2faFields.classList.toggle("hidden", !regEnable2faToggle.checked);
+    });
+  }
+
+  // Keep reset password fields strictly locked until server confirms the code/link
+  setResetPwUnlocked(false);
+
+  const syncResetCodeBtn = () => {
+    if (!verifyResetCodeBtn || !resetCodeInput) return;
+    resetCodeInput.value = resetCodeInput.value.replace(/\D/g, "").slice(0, 6);
+    verifyResetCodeBtn.disabled = resetCodeInput.value.length !== 6;
+    if (pendingResetGrant) {
+      pendingResetGrant = "";
+      setResetPwUnlocked(false, "Code changed — click Verify code to unlock the new password fields.");
+    }
+  };
+  if (resetCodeInput) resetCodeInput.addEventListener("input", syncResetCodeBtn);
+
+  const syncReset2faBtn = () => {
+    if (resetRecoveryCodeInput) resetRecoveryCodeInput.value = resetRecoveryCodeInput.value.replace(/\D/g, "").slice(0, 6);
+    if (resetTotpCodeInput) resetTotpCodeInput.value = resetTotpCodeInput.value.replace(/\D/g, "").slice(0, 6);
+    if (verifyReset2faBtn) {
+      const ok =
+        (resetRecoveryCodeInput?.value.length === 6) &&
+        (resetTotpCodeInput?.value.length === 6) &&
+        Boolean(pendingReset2faChallengeId);
+      verifyReset2faBtn.disabled = !ok;
+    }
+    if (pendingResetGrant) {
+      pendingResetGrant = "";
+      setResetPwUnlocked(false, "Code changed — click Verify both codes to unlock the new password fields.");
+    }
+  };
+  if (resetRecoveryCodeInput) resetRecoveryCodeInput.addEventListener("input", syncReset2faBtn);
+  if (resetTotpCodeInput) resetTotpCodeInput.addEventListener("input", syncReset2faBtn);
+
+  if (forgotEmailInput) {
+    forgotEmailInput.addEventListener("input", () => {
+      if (pendingResetGrant || pendingReset2faChallengeId || pendingResetToken) {
+        pendingResetToken = "";
+        pendingResetGrant = "";
+        pendingReset2faChallengeId = "";
+        if (resetSingleCodeWrap) resetSingleCodeWrap.classList.remove("hidden");
+        if (reset2faCodeWrap) reset2faCodeWrap.classList.add("hidden");
+        if (resetCodeInput) resetCodeInput.value = "";
+        if (verifyResetCodeBtn) verifyResetCodeBtn.disabled = true;
+        if (resetRecoveryCodeInput) resetRecoveryCodeInput.value = "";
+        if (resetTotpCodeInput) resetTotpCodeInput.value = "";
+        if (verifyReset2faBtn) verifyReset2faBtn.disabled = true;
+        setResetPwUnlocked(false, "Email changed — send and verify a reset code to unlock the new password fields.");
+      }
+    });
+  }
+
   forgotPwToggleBtn.addEventListener("click", () => {
     clearAuthAlerts();
-    pendingResetToken = "";
-    if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
+    hideLogin2faBox();
+    resetForgotPasswordUI(true);
     if (!forgotEmailInput.value && loginEmailInput.value) {
       forgotEmailInput.value = loginEmailInput.value.trim();
     }
@@ -3444,11 +3880,80 @@
 
   forgotPwCancelBtn.addEventListener("click", () => {
     clearAuthAlerts();
-    pendingResetToken = "";
-    if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
-    forgotPwBox.classList.add("hidden");
+    resetForgotPasswordUI(false);
   });
   if (resetPwToggle && resetNewPwInput) bindPwToggle(resetPwToggle, resetNewPwInput);
+
+  if (login2faCancelBtn) {
+    login2faCancelBtn.addEventListener("click", () => {
+      clearAuthAlerts();
+      hideLogin2faBox();
+    });
+  }
+
+  if (login2faVerifyBtn) {
+    login2faVerifyBtn.addEventListener("click", async () => {
+      clearAuthAlerts();
+      const recovery_code = (login2faEmailCodeInput?.value || "").replace(/\D/g, "").trim();
+      const totp_code = (login2faTotpCodeInput?.value || "").replace(/\D/g, "").trim();
+      if (!pendingLogin2faChallengeId || recovery_code.length !== 6 || totp_code.length !== 6) {
+        showAuthError("Enter both 6-digit codes (recovery email and authenticator app).");
+        return;
+      }
+      login2faVerifyBtn.disabled = true;
+      login2faVerifyBtn.textContent = "Verifying...";
+      try {
+        const { res, data } = await apiJson("/api/auth/login/verify-2fa", {
+          method: "POST",
+          body: JSON.stringify({
+            challenge_id: pendingLogin2faChallengeId,
+            recovery_code,
+            totp_code,
+            trust_device: Boolean(login2faTrustDevice ? login2faTrustDevice.checked : true),
+          }),
+        });
+        if (!res.ok) {
+          showAuthError(data.error || "2FA verification failed.");
+          return;
+        }
+        hideLogin2faBox();
+        loginPasswordInput.value = "";
+        forgotPwBox.classList.add("hidden");
+        verifyEmailBox.classList.add("hidden");
+        applyAuthUI(data.user);
+      } catch {
+        showAuthError("Network error while verifying 2FA codes.");
+      } finally {
+        login2faVerifyBtn.disabled = false;
+        login2faVerifyBtn.textContent = "Verify & sign in";
+      }
+    });
+  }
+
+  if (login2faResendBtn) {
+    login2faResendBtn.addEventListener("click", async () => {
+      clearAuthAlerts();
+      if (!pendingLogin2faChallengeId) return;
+      login2faResendBtn.disabled = true;
+      login2faResendBtn.textContent = "Sending...";
+      try {
+        const { res, data } = await apiJson("/api/auth/login/resend-2fa", {
+          method: "POST",
+          body: JSON.stringify({ challenge_id: pendingLogin2faChallengeId }),
+        });
+        if (!res.ok) {
+          showAuthError(data.error || "Could not resend email code.");
+          return;
+        }
+        showAuthNotice(data.message || "Fresh code sent to your recovery email.");
+      } catch {
+        showAuthError("Network error while resending email code.");
+      } finally {
+        login2faResendBtn.disabled = false;
+        login2faResendBtn.textContent = "Resend email code";
+      }
+    });
+  }
 
   showVerifyBtn.addEventListener("click", () => {
     clearAuthAlerts();
@@ -3488,6 +3993,8 @@
       await apiJson("/api/auth/logout", { method: "POST", body: "{}" });
     } catch {}
     sessionStorage.removeItem("lfc_guest");
+    hideLogin2faBox();
+    resetForgotPasswordUI(false);
     applyAuthUI(null);
     authGateCard.classList.remove("hidden");
     switchAuthMode("login");
@@ -3517,6 +4024,19 @@
         showAuthError(data.error || "Sign in failed.");
         return;
       }
+      if (data.requires_2fa && data.challenge_id) {
+        pendingLogin2faChallengeId = data.challenge_id;
+        loginPasswordInput.value = "";
+        if (login2faHint) {
+          login2faHint.textContent = `New device detected. Enter both the code sent to ${data.recovery_email_hint || "your recovery email"} and the 6-digit code from your authenticator app.`;
+        }
+        if (loginForm) loginForm.classList.add("hidden");
+        if (login2faBox) login2faBox.classList.remove("hidden");
+        showAuthNotice(data.message || "Two-factor verification codes sent.");
+        setTimeout(() => login2faEmailCodeInput?.focus(), 0);
+        return;
+      }
+      hideLogin2faBox();
       loginPasswordInput.value = "";
       forgotPwBox.classList.add("hidden");
       verifyEmailBox.classList.add("hidden");
@@ -3548,7 +4068,31 @@
         return;
       }
       pendingResetToken = "";
-      if (resetCodeInput) resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
+      pendingResetGrant = "";
+      setResetPwUnlocked(false);
+      if (data.requires_2fa && data.challenge_id) {
+        pendingReset2faChallengeId = data.challenge_id;
+        if (resetSingleCodeWrap) resetSingleCodeWrap.classList.add("hidden");
+        if (reset2faCodeWrap) reset2faCodeWrap.classList.remove("hidden");
+        if (reset2faHint) {
+          reset2faHint.textContent = `Enter both the code sent to ${data.recovery_email_hint || "your recovery email"} and the 6-digit code from your authenticator app.`;
+        }
+        if (resetStepHint) {
+          resetStepHint.textContent = "Verify both 2FA codes below to unlock the new password fields.";
+        }
+        if (resetRecoveryCodeInput) resetRecoveryCodeInput.value = "";
+        if (resetTotpCodeInput) resetTotpCodeInput.value = "";
+        if (verifyReset2faBtn) verifyReset2faBtn.disabled = true;
+        setTimeout(() => resetRecoveryCodeInput?.focus(), 0);
+      } else {
+        pendingReset2faChallengeId = "";
+        if (resetSingleCodeWrap) resetSingleCodeWrap.classList.remove("hidden");
+        if (reset2faCodeWrap) reset2faCodeWrap.classList.add("hidden");
+        if (resetStepHint) {
+          resetStepHint.textContent = "Enter the 6-digit code from your email and click Verify code to unlock the new password fields.";
+        }
+        setTimeout(() => resetCodeInput?.focus(), 0);
+      }
       showAuthNotice(data.message || "Password reset email sent.");
     } catch {
       showAuthError("Network error while sending password reset email.");
@@ -3558,15 +4102,93 @@
     }
   });
 
+  if (verifyResetCodeBtn) {
+    verifyResetCodeBtn.addEventListener("click", async () => {
+      clearAuthAlerts();
+      const email = forgotEmailInput.value.trim();
+      const code = (resetCodeInput?.value || "").replace(/\D/g, "").trim();
+      if (!email || code.length !== 6) {
+        showAuthError("Enter your email and the 6-digit reset code from your inbox.");
+        return;
+      }
+      verifyResetCodeBtn.disabled = true;
+      verifyResetCodeBtn.textContent = "Checking...";
+      try {
+        const { res, data } = await apiJson("/api/auth/verify-reset-code", {
+          method: "POST",
+          body: JSON.stringify({ email, code }),
+        });
+        if (!res.ok || !data.reset_grant) {
+          pendingResetGrant = "";
+          setResetPwUnlocked(false);
+          showAuthError(data.error || "Incorrect or expired reset code.");
+          return;
+        }
+        pendingResetGrant = data.reset_grant;
+        setResetPwUnlocked(true, "Code verified — enter your new 16+ character password below.");
+        showAuthNotice("Code verified! You can now set your new password.");
+        setTimeout(() => resetNewPwInput?.focus(), 0);
+      } catch {
+        setResetPwUnlocked(false);
+        showAuthError("Network error while verifying reset code.");
+      } finally {
+        verifyResetCodeBtn.disabled = (resetCodeInput?.value || "").replace(/\D/g, "").length !== 6;
+        verifyResetCodeBtn.textContent = "Verify code";
+      }
+    });
+  }
+
+  if (verifyReset2faBtn) {
+    verifyReset2faBtn.addEventListener("click", async () => {
+      clearAuthAlerts();
+      const recovery_code = (resetRecoveryCodeInput?.value || "").replace(/\D/g, "").trim();
+      const totp_code = (resetTotpCodeInput?.value || "").replace(/\D/g, "").trim();
+      if (!pendingReset2faChallengeId || recovery_code.length !== 6 || totp_code.length !== 6) {
+        showAuthError("Enter both 6-digit codes (recovery email and authenticator app).");
+        return;
+      }
+      verifyReset2faBtn.disabled = true;
+      verifyReset2faBtn.textContent = "Checking...";
+      try {
+        const { res, data } = await apiJson("/api/auth/verify-reset-code", {
+          method: "POST",
+          body: JSON.stringify({
+            challenge_id: pendingReset2faChallengeId,
+            recovery_code,
+            totp_code,
+          }),
+        });
+        if (!res.ok || !data.reset_grant) {
+          pendingResetGrant = "";
+          setResetPwUnlocked(false);
+          showAuthError(data.error || "Incorrect or expired verification codes.");
+          return;
+        }
+        pendingResetGrant = data.reset_grant;
+        setResetPwUnlocked(true, "Both 2FA codes verified — enter your new 16+ character password below.");
+        showAuthNotice("Both 2FA codes verified! You can now set your new password.");
+        setTimeout(() => resetNewPwInput?.focus(), 0);
+      } catch {
+        setResetPwUnlocked(false);
+        showAuthError("Network error while verifying 2FA codes.");
+      } finally {
+        verifyReset2faBtn.disabled =
+          !pendingReset2faChallengeId ||
+          (resetRecoveryCodeInput?.value || "").length !== 6 ||
+          (resetTotpCodeInput?.value || "").length !== 6;
+        verifyReset2faBtn.textContent = "Verify both codes";
+      }
+    });
+  }
+
   if (resetSubmitBtn) {
     resetSubmitBtn.addEventListener("click", async () => {
       clearAuthAlerts();
-      const email = forgotEmailInput.value.trim();
-      const code = resetCodeInput ? resetCodeInput.value.trim() : "";
       const newPw = resetNewPwInput ? resetNewPwInput.value : "";
       const confPw = resetConfirmPwInput ? resetConfirmPwInput.value : "";
-      if (!pendingResetToken && (!email || !code)) {
-        showAuthError("Enter your email and the 6-digit reset code from your inbox.");
+      if (!pendingResetGrant) {
+        setResetPwUnlocked(false);
+        showAuthError("Verify your reset code first before setting a new password.");
         return;
       }
       const pwValid =
@@ -3588,29 +4210,21 @@
       try {
         const { res, data } = await apiJson("/api/auth/reset-password", {
           method: "POST",
-          body: JSON.stringify(
-            pendingResetToken
-              ? { token: pendingResetToken, new_password: newPw }
-              : { email, code, new_password: newPw }
-          ),
+          body: JSON.stringify({
+            reset_grant: pendingResetGrant,
+            new_password: newPw,
+          }),
         });
         if (!res.ok) {
           showAuthError(data.error || "Could not reset password.");
           return;
         }
-        pendingResetToken = "";
-        if (resetCodeInput) {
-          resetCodeInput.value = "";
-          resetCodeInput.closest(".opt-field")?.classList.remove("hidden");
-        }
-        if (resetNewPwInput) resetNewPwInput.value = "";
-        if (resetConfirmPwInput) resetConfirmPwInput.value = "";
-        forgotPwBox.classList.add("hidden");
+        resetForgotPasswordUI(false);
         applyAuthUI(data.user);
       } catch {
         showAuthError("Network error while resetting password.");
       } finally {
-        resetSubmitBtn.disabled = false;
+        resetSubmitBtn.disabled = !pendingResetGrant;
         resetSubmitBtn.textContent = "Reset password & sign in";
       }
     });
@@ -3622,6 +4236,8 @@
     const email = regEmailInput.value.trim();
     const password = regPasswordInput.value;
     const confirm = regConfirmInput.value;
+    const enable2fa = Boolean(regEnable2faToggle && regEnable2faToggle.checked);
+    const recoveryEmail = (regRecoveryEmailInput?.value || "").trim();
     if (!email) {
       showAuthError("Please enter a valid Email ID.");
       return;
@@ -3634,12 +4250,27 @@
       showAuthError("Password and Confirm Password do not match.");
       return;
     }
+    if (enable2fa) {
+      if (!recoveryEmail) {
+        showAuthError("Please enter a recovery email address for 2-Factor Authentication.");
+        return;
+      }
+      if (recoveryEmail.toLowerCase() === email.toLowerCase()) {
+        showAuthError("Recovery email must be different from your primary account email.");
+        return;
+      }
+    }
     regSubmitBtn.disabled = true;
     regSubmitBtn.textContent = "Sending Verification Mail...";
     try {
+      const payload = { email, password };
+      if (enable2fa) {
+        payload.enable_2fa = true;
+        payload.recovery_email = recoveryEmail;
+      }
       const { res, data } = await apiJson("/api/auth/register", {
         method: "POST",
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         showAuthError(data.error || "Registration failed.");
@@ -3647,6 +4278,9 @@
       }
       regPasswordInput.value = "";
       regConfirmInput.value = "";
+      if (regRecoveryEmailInput) regRecoveryEmailInput.value = "";
+      if (regEnable2faToggle) regEnable2faToggle.checked = false;
+      if (reg2faFields) reg2faFields.classList.add("hidden");
       checkPasswordChecklist("", regRules);
       openVerifyBox(data.email || email);
       showAuthNotice(data.message || "Verification email sent. Check your inbox for the 6-digit code or link.");
@@ -3680,6 +4314,9 @@
       verifyCodeInput.value = "";
       verifyEmailBox.classList.add("hidden");
       applyAuthUI(data.user);
+      if (data.user && data.user.two_factor_setup_pending) {
+        openTwoFactorDialog().catch(() => {});
+      }
     } catch {
       showAuthError("Network error during email verification.");
     } finally {

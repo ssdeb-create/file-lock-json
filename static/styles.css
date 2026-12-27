@@ -594,6 +594,80 @@ body.auth-active .container {
   font-variant-numeric: tabular-nums;
 }
 
+.pw-fields-locked {
+  opacity: 0.56;
+  transition: opacity 0.16s ease;
+}
+
+.optional-2fa-box {
+  padding: 12px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.checkbox-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.83rem;
+  font-weight: 550;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.checkbox-inline input[type="checkbox"] {
+  accent-color: var(--primary);
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+}
+
+.ghost-btn.tfa-active {
+  color: var(--primary);
+  border-color: #c5ddd5;
+  background: var(--success-soft);
+}
+
+.tfa-qr-box {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+.tfa-qr-img {
+  width: 168px;
+  height: 168px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #fff;
+  image-rendering: pixelated;
+  flex-shrink: 0;
+}
+
+.tfa-qr-meta {
+  flex: 1;
+  min-width: 180px;
+}
+
+.tfa-secret-code {
+  display: inline-block;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  word-break: break-all;
+}
+
 /* Dashboard shell */
 .dashboard-shell {
   display: grid;
@@ -1246,7 +1320,20 @@ input[type="checkbox"] {
   cursor: pointer;
 }
 
-.pw-toggle-btn:hover {
+.text-input:disabled,
+.text-input[disabled] {
+  background: #edf0ec;
+  color: #84908a;
+  border-color: #dfe4df;
+  cursor: not-allowed;
+}
+
+.pw-toggle-btn:disabled {
+  color: #96a19c;
+  cursor: not-allowed;
+}
+
+.pw-toggle-btn:hover:not(:disabled) {
   background: var(--primary-soft);
 }
 
@@ -1394,10 +1481,17 @@ input[type="checkbox"] {
 }
 
 .wipe-btn:hover,
-.ghost-dark-btn:hover {
+.ghost-dark-btn:hover:not(:disabled) {
   border-color: var(--border-strong);
   background: var(--surface-alt);
   color: var(--text);
+}
+
+.ghost-dark-btn:disabled {
+  background: #edf0ec;
+  border-color: #dfe4df;
+  color: #96a19c;
+  cursor: not-allowed;
 }
 
 .bundle-btn {

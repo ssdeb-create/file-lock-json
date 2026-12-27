@@ -52,6 +52,8 @@ MAX_RATE_BUCKET_KEYS = 8192
 
 AUTH_COOKIE_NAME = "lfc_auth"
 AUTH_SESSION_TTL_SECONDS = 7 * 86400
+TRUSTED_DEVICE_COOKIE_NAME = "lfc_device"
+TRUSTED_DEVICE_TTL_SECONDS = 30 * 86400
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
