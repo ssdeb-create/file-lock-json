@@ -52,6 +52,15 @@
   const workspaceSection = document.getElementById("workspaceSection");
   const authNoticeBox = document.getElementById("authNoticeBox");
   const authErrorBox = document.getElementById("authErrorBox");
+  const authHeroTitle = document.getElementById("authHeroTitle");
+  const authPanelHeading = document.getElementById("authPanelHeading");
+  const authPanelSub = document.getElementById("authPanelSub");
+  const authTabLogin = document.getElementById("authTabLogin");
+  const authTabRegister = document.getElementById("authTabRegister");
+  const authLoginView = document.getElementById("authLoginView");
+  const authRegisterView = document.getElementById("authRegisterView");
+  const switchToRegisterLink = document.getElementById("switchToRegisterLink");
+  const switchToLoginLink = document.getElementById("switchToLoginLink");
 
   const loginForm = document.getElementById("loginForm");
   const loginEmailInput = document.getElementById("loginEmailInput");
@@ -375,11 +384,37 @@
     authNoticeBox.classList.add("hidden");
   }
 
-  function switchAuthMode(target) {
-    if (target === "register" && regEmailInput) {
-      regEmailInput.focus();
-    } else if (target === "login" && loginEmailInput) {
-      loginEmailInput.focus();
+  function switchAuthMode(target, shouldFocus = true) {
+    const isReg = target === "register";
+    if (authTabLogin && authTabRegister) {
+      authTabLogin.classList.toggle("active", !isReg);
+      authTabLogin.setAttribute("aria-selected", String(!isReg));
+      authTabRegister.classList.toggle("active", isReg);
+      authTabRegister.setAttribute("aria-selected", String(isReg));
+    }
+    if (authLoginView && authRegisterView) {
+      authLoginView.classList.toggle("hidden", isReg);
+      authRegisterView.classList.toggle("hidden", !isReg);
+    }
+    if (authHeroTitle) {
+      authHeroTitle.textContent = isReg
+        ? "Your calm, private document workspace"
+        : "Welcome back to your quiet workspace";
+    }
+    if (authPanelHeading) {
+      authPanelHeading.textContent = isReg ? "Create account" : "Sign in";
+    }
+    if (authPanelSub) {
+      authPanelSub.textContent = isReg
+        ? "Keep a 7-day log and re-download finished files for 24 hours."
+        : "Pick up your 7-day activity log and finished files.";
+    }
+    if (shouldFocus) {
+      if (isReg && regEmailInput) {
+        regEmailInput.focus();
+      } else if (!isReg && loginEmailInput) {
+        loginEmailInput.focus();
+      }
     }
   }
 
@@ -418,6 +453,7 @@
     currentUser = user || null;
     if (currentUser) {
       sessionStorage.removeItem("lfc_guest");
+      document.body.classList.remove("auth-active");
       authGateCard.classList.add("hidden");
       workspaceSection.classList.remove("hidden");
       accountBadge.textContent = currentUser.email;
@@ -452,6 +488,7 @@
       wipeNowBtn.textContent = "Clear session";
       authGateCard.classList.toggle("hidden", isGuestActive);
       workspaceSection.classList.toggle("hidden", !isGuestActive);
+      document.body.classList.toggle("auth-active", !isGuestActive);
       setOfflineBadge(false, ticketBadgeText(tabSessionId));
       if (window.LFCVault && typeof window.LFCVault.onAuthChange === "function") {
         window.LFCVault.onAuthChange(null);
@@ -3393,6 +3430,31 @@
     }
   });
 
+  if (authTabLogin) {
+    authTabLogin.addEventListener("click", () => {
+      clearAuthAlerts();
+      switchAuthMode("login", true);
+    });
+  }
+  if (authTabRegister) {
+    authTabRegister.addEventListener("click", () => {
+      clearAuthAlerts();
+      switchAuthMode("register", true);
+    });
+  }
+  if (switchToRegisterLink) {
+    switchToRegisterLink.addEventListener("click", () => {
+      clearAuthAlerts();
+      switchAuthMode("register", true);
+    });
+  }
+  if (switchToLoginLink) {
+    switchToLoginLink.addEventListener("click", () => {
+      clearAuthAlerts();
+      switchAuthMode("login", true);
+    });
+  }
+
   forgotPwToggleBtn.addEventListener("click", () => {
     clearAuthAlerts();
     pendingResetToken = "";
@@ -3615,7 +3677,7 @@
       showAuthError("Network error while creating account.");
     } finally {
       regSubmitBtn.disabled = false;
-      regSubmitBtn.textContent = "Sign Up & Send Verification Mail";
+      regSubmitBtn.textContent = "Create account";
     }
   });
 

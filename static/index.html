@@ -7,9 +7,9 @@
   <meta name="robots" content="index, follow" />
   <meta name="google-site-verification" content="jg06Hg_OvFpsKgLYJGaTPA6M-1VwNvl0fAZ1rL8_4gI" />
   <title>File Studio — Convert, Optimize &amp; Organize Documents</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261227-p3" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227-split-ui" />
 </head>
-<body>
+<body class="auth-active">
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
@@ -47,31 +47,33 @@
     <!-- SIGN IN / SIGN UP / GUEST WELCOME -->
     <section id="authGateCard" class="auth-shell">
       <div class="auth-intro">
-        <span class="eyebrow">Calm &amp; Private</span>
-        <h2>Sign In / Sign Up</h2>
-        <p class="auth-lead">
-          Manage your PDFs, Word documents, and images in one quiet workspace. Original uploads are always removed right after processing.
-        </p>
-        <ul class="trust-list">
-          <li>
-            <span class="trust-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            </span>
-            <span><strong>Originals never kept</strong> — deleted immediately once your output is ready.</span>
-          </li>
-          <li>
-            <span class="trust-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
-            </span>
-            <span><strong>With an account</strong> — keep a 7-day activity log and re-download finished files for 24 hours.</span>
-          </li>
-          <li>
-            <span class="trust-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg>
-            </span>
-            <span><strong>As a guest</strong> — everything clears automatically the moment you close the tab.</span>
-          </li>
-        </ul>
+        <div class="auth-intro-body">
+          <span class="eyebrow">Calm &amp; Private</span>
+          <h2 id="authHeroTitle">Welcome back to your quiet workspace</h2>
+          <p class="auth-lead">
+            Manage your PDFs, Word documents, and images in one quiet workspace. Original uploads are always removed right after processing.
+          </p>
+          <ul class="trust-list">
+            <li>
+              <span class="trust-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              </span>
+              <span><strong>Originals never kept</strong> — deleted immediately once your output is ready.</span>
+            </li>
+            <li>
+              <span class="trust-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+              </span>
+              <span><strong>With an account</strong> — keep a 7-day activity log and re-download finished files for 24 hours.</span>
+            </li>
+            <li>
+              <span class="trust-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/></svg>
+              </span>
+              <span><strong>As a guest</strong> — everything clears automatically the moment you close the tab.</span>
+            </li>
+          </ul>
+        </div>
 
         <div class="guest-row">
           <button id="continueGuestBtn" type="button" class="guest-btn">
@@ -83,121 +85,130 @@
       </div>
 
       <div class="auth-forms-wrap">
-        <div id="authNoticeBox" class="alert-success hidden" role="status"></div>
-        <div id="authErrorBox" class="alert-error hidden" role="alert"></div>
+        <div class="auth-panel-inner">
+          <div class="auth-panel-head">
+            <h3 id="authPanelHeading">Sign in</h3>
+            <p id="authPanelSub" class="auth-panel-sub">Pick up your 7-day activity log and finished files.</p>
+          </div>
 
-        <div class="auth-dual-grid">
-          <div id="authLoginView" class="auth-col-card">
-            <div class="auth-col-head">
-              <h3>Sign in</h3>
-              <span class="auth-col-badge">Returning</span>
-            </div>
-            <form id="loginForm" class="auth-form" novalidate>
-              <div class="opt-field">
-                <label for="loginEmailInput">Email address</label>
-                <input id="loginEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
-              </div>
-              <div class="opt-field">
-                <label for="loginPasswordInput">Password</label>
-                <div class="pw-input-wrap">
-                  <input id="loginPasswordInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter your password" required />
-                  <button id="loginPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
-                </div>
-              </div>
-              <div class="auth-actions-row">
-                <button id="loginSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign in</button>
-                <button id="forgotPwToggleBtn" type="button" class="text-btn">Forgot password?</button>
-              </div>
-            </form>
+          <div id="authNoticeBox" class="alert-success hidden" role="status"></div>
+          <div id="authErrorBox" class="alert-error hidden" role="alert"></div>
 
-            <div id="forgotPwBox" class="sub-auth-box hidden">
-              <div class="sub-auth-head">
-                <strong>Reset password</strong>
-                <button id="forgotPwCancelBtn" type="button" class="text-btn">Close</button>
-              </div>
-              <p class="helper-note mt-0">Enter your verified email to receive a one-time 6-digit reset code and link.</p>
-              <div class="inline-action-row">
-                <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
-                <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send reset email</button>
-              </div>
-              <div id="resetPwFieldsBox" class="auth-form mt-12">
+          <div class="auth-tabs" role="tablist" aria-label="Account access">
+            <button id="authTabLogin" class="auth-tab active" type="button" role="tab" aria-selected="true" aria-controls="authLoginView">Sign in</button>
+            <button id="authTabRegister" class="auth-tab" type="button" role="tab" aria-selected="false" aria-controls="authRegisterView">Create account</button>
+          </div>
+
+          <div class="auth-dual-grid">
+            <div id="authLoginView" class="auth-col-card" role="tabpanel" aria-labelledby="authTabLogin">
+              <form id="loginForm" class="auth-form" novalidate>
                 <div class="opt-field">
-                  <label for="resetCodeInput">Reset code (from email)</label>
-                  <input id="resetCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+                  <label for="loginEmailInput">Email address</label>
+                  <input id="loginEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
                 </div>
                 <div class="opt-field">
-                  <label for="resetNewPwInput">New password</label>
+                  <label for="loginPasswordInput">Password</label>
                   <div class="pw-input-wrap">
-                    <input id="resetNewPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="16+ characters" />
-                    <button id="resetPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+                    <input id="loginPasswordInput" class="text-input" type="password" autocomplete="current-password" placeholder="Enter your password" required />
+                    <button id="loginPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+                  </div>
+                </div>
+                <div class="auth-inline-end">
+                  <button id="forgotPwToggleBtn" type="button" class="text-btn">Forgot password?</button>
+                </div>
+                <button id="loginSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Sign In</button>
+                <div class="auth-switch-foot">
+                  <span>New to File Studio?</span>
+                  <button id="switchToRegisterLink" type="button" class="text-btn">Create account</button>
+                </div>
+              </form>
+
+              <div id="forgotPwBox" class="sub-auth-box hidden">
+                <div class="sub-auth-head">
+                  <strong>Reset password</strong>
+                  <button id="forgotPwCancelBtn" type="button" class="text-btn">Close</button>
+                </div>
+                <p class="helper-note mt-0">Enter your verified email to receive a one-time 6-digit reset code and link.</p>
+                <div class="inline-action-row">
+                  <input id="forgotEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" />
+                  <button id="forgotSubmitBtn" type="button" class="primary-btn compact-btn">Send reset email</button>
+                </div>
+                <div id="resetPwFieldsBox" class="auth-form mt-12">
+                  <div class="opt-field">
+                    <label for="resetCodeInput">Reset code (from email)</label>
+                    <input id="resetCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+                  </div>
+                  <div class="opt-field">
+                    <label for="resetNewPwInput">New password</label>
+                    <div class="pw-input-wrap">
+                      <input id="resetNewPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="16+ characters" />
+                      <button id="resetPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
+                    </div>
+                  </div>
+                  <div class="opt-field">
+                    <label for="resetConfirmPwInput">Confirm new password</label>
+                    <input id="resetConfirmPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter new password" />
+                  </div>
+                  <button id="resetSubmitBtn" type="button" class="primary-btn compact-btn">Reset password &amp; sign in</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="authRegisterView" class="auth-col-card hidden" role="tabpanel" aria-labelledby="authTabRegister">
+              <form id="registerForm" class="auth-form" novalidate>
+                <div class="opt-field">
+                  <label for="regEmailInput">Email address</label>
+                  <input id="regEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
+                </div>
+                <div class="opt-field">
+                  <label for="regPasswordInput">Password</label>
+                  <div class="pw-input-wrap">
+                    <input id="regPasswordInput" class="text-input" type="password" autocomplete="new-password" placeholder="16+ characters" required />
+                    <button id="regPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
                   </div>
                 </div>
                 <div class="opt-field">
-                  <label for="resetConfirmPwInput">Confirm new password</label>
-                  <input id="resetConfirmPwInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter new password" />
+                  <label for="regConfirmInput">Confirm password</label>
+                  <input id="regConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
                 </div>
-                <button id="resetSubmitBtn" type="button" class="primary-btn compact-btn">Reset password &amp; sign in</button>
-              </div>
-            </div>
-          </div>
 
-          <div id="authRegisterView" class="auth-col-card">
-            <div class="auth-col-head">
-              <h3>Create account</h3>
-              <span class="auth-col-badge new-user">New</span>
-            </div>
-            <form id="registerForm" class="auth-form" novalidate>
-              <div class="opt-field">
-                <label for="regEmailInput">Email address</label>
-                <input id="regEmailInput" class="text-input" type="email" autocomplete="email" placeholder="you@example.com" required />
-              </div>
-              <div class="opt-field">
-                <label for="regPasswordInput">Password</label>
-                <div class="pw-input-wrap">
-                  <input id="regPasswordInput" class="text-input" type="password" autocomplete="new-password" placeholder="16+ characters" required />
-                  <button id="regPwToggle" type="button" class="pw-toggle-btn" aria-label="Show password">Show</button>
-                </div>
-              </div>
-              <div class="opt-field">
-                <label for="regConfirmInput">Confirm password</label>
-                <input id="regConfirmInput" class="text-input" type="password" autocomplete="new-password" placeholder="Re-enter password" required />
-              </div>
+                <ul id="pwRulesList" class="pw-rules">
+                  <li id="ruleLen">16+ characters</li>
+                  <li id="ruleUpper">Uppercase</li>
+                  <li id="ruleLower">Lowercase</li>
+                  <li id="ruleDigit">Number</li>
+                  <li id="ruleSpecial">Symbol</li>
+                </ul>
 
-              <ul id="pwRulesList" class="pw-rules">
-                <li id="ruleLen">16+ characters</li>
-                <li id="ruleUpper">Uppercase</li>
-                <li id="ruleLower">Lowercase</li>
-                <li id="ruleDigit">Number</li>
-                <li id="ruleSpecial">Symbol</li>
-              </ul>
-
-              <div class="auth-actions-row">
                 <button id="regSubmitBtn" type="submit" class="primary-btn auth-submit-btn">Create account</button>
-                <button id="showVerifyBtn" type="button" class="text-btn">Have a code?</button>
-              </div>
-            </form>
+                <div class="auth-switch-foot">
+                  <button id="showVerifyBtn" type="button" class="text-btn">Have a code?</button>
+                  <button id="switchToLoginLink" type="button" class="text-btn">Already have an account?</button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
 
-        <div id="verifyEmailBox" class="sub-auth-box hidden">
-          <div class="sub-auth-head">
-            <strong>Verify your email</strong>
-            <button id="hideVerifyBtn" type="button" class="text-btn">Close</button>
-          </div>
-          <p class="helper-note mt-0">Enter the 6-digit code sent to your inbox, or open the link in that email.</p>
-          <div class="auth-fields-grid mt-12">
-            <div class="opt-field">
-              <label for="verifyEmailInput">Email address</label>
-              <input id="verifyEmailInput" class="text-input" type="email" placeholder="you@example.com" />
+          <div id="verifyEmailBox" class="sub-auth-box hidden">
+            <div class="sub-auth-head">
+              <strong>Verify your email</strong>
+              <button id="hideVerifyBtn" type="button" class="text-btn">Close</button>
             </div>
-            <div class="opt-field">
-              <label for="verifyCodeInput">Verification code</label>
-              <input id="verifyCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+            <p class="helper-note mt-0">Enter the 6-digit code sent to your inbox, or open the link in that email.</p>
+            <div class="auth-fields-grid mt-12">
+              <div class="opt-field">
+                <label for="verifyEmailInput">Email address</label>
+                <input id="verifyEmailInput" class="text-input" type="email" placeholder="you@example.com" />
+              </div>
+              <div class="opt-field">
+                <label for="verifyCodeInput">Verification code</label>
+                <input id="verifyCodeInput" class="text-input code-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" />
+              </div>
             </div>
-          </div>
-          <div class="auth-actions-row mt-12">
-            <button id="verifyCodeBtn" type="button" class="primary-btn compact-btn">Verify &amp; sign in</button>
-            <button id="resendVerifyBtn" type="button" class="ghost-dark-btn">Resend code</button>
+            <div class="auth-actions-row mt-12">
+              <button id="verifyCodeBtn" type="button" class="primary-btn compact-btn">Verify &amp; sign in</button>
+              <button id="resendVerifyBtn" type="button" class="ghost-dark-btn">Resend code</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1583,7 +1594,7 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=20261227-p3"></script>
+  <script src="/static/app.js?v=20261227-split-ui"></script>
   <script src="/static/scanner.js?v=20261227-p3"></script>
   <script src="/static/vault.js?v=20261227-p3"></script>
 </body>
