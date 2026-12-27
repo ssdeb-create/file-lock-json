@@ -321,10 +321,13 @@ class Phase1PerfTests(unittest.TestCase):
         cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
         headers = cfg["headers"]
         by_source = {entry["source"]: {h["key"]: h["value"] for h in entry["headers"]} for entry in headers}
+        dynamic_src = r"/((?!static/|robots\.txt$|sitemap\.xml$|lock-file$|compress-pdf$|convert-pdf$).*)"
+        seo_src = r"/(robots\.txt|sitemap\.xml|lock-file|compress-pdf|convert-pdf)"
         self.assertNotIn("Cache-Control", by_source["/(.*)"])
         self.assertNotIn("Pragma", by_source["/(.*)"])
-        self.assertIn("no-store", by_source["/((?!static/).*)"]["Cache-Control"])
-        self.assertEqual(by_source["/((?!static/).*)"]["Pragma"], "no-cache")
+        self.assertIn("no-store", by_source[dynamic_src]["Cache-Control"])
+        self.assertEqual(by_source[dynamic_src]["Pragma"], "no-cache")
+        self.assertIn("public, max-age=3600", by_source[seo_src]["Cache-Control"])
         self.assertIn("public, max-age=86400", by_source["/static/(.*)"]["Cache-Control"])
 
     def test_pg_connection_health_probe_and_s3_tls(self) -> None:
