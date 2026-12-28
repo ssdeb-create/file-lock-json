@@ -5,6 +5,7 @@ import json
 import mimetypes
 import re
 import secrets
+import sqlite3
 import time
 import zipfile
 from pathlib import Path
@@ -14,7 +15,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import ai_sorter
 from db import Database
-from file_lock import FileLockError, lock_file_bytes, safe_rename_preserving_ext, unlock_file_bytes
+from file_lock import FileLockError, lock_file_bytes, safe_rename_preserving_ext, split_filename_parts, unlock_file_bytes
 from vault_storage import VaultStorageAdapter
 
 DUPLICATES_FOLDER = "Duplicates"
@@ -348,10 +349,15 @@ class VaultService:
             if clash:
                 raise VaultError(f"A folder named '{new_name}' already exists.", status_code=409)
         now = time.time()
-        self.db.execute(
-            "UPDATE vault_folders SET name = ?, description = ?, color = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-            (new_name, new_desc, new_color, now, folder_id, user_id),
-        )
+        try:
+            self.db.execute(
+                "UPDATE vault_folders SET name = ?, description = ?, color = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (new_name, new_desc, new_color, now, folder_id, user_id),
+            )
+        except Exception as exc:
+            if (isinstance(exc, sqlite3.IntegrityError) and "unique" in str(exc).lower()) or getattr(exc, "sqlstate", None) == "23505":
+                raise VaultError(f"A folder named '{new_name}' already exists.", status_code=409) from exc
+            raise
         updated = self.db.fetchone(
             "SELECT id, name, description, color, created_by_ai, parent_id, created_at, updated_at "
             "FROM vault_folders WHERE id = ? AND user_id = ?",
@@ -362,11 +368,18 @@ class VaultService:
 
     def delete_folder(self, user_id: str, folder_id: str) -> bool:
         # Files stay intact in Vault (folder_id set to NULL) rather than being destroyed.
-        self.db.execute(
-            "UPDATE vault_files SET folder_id = NULL, updated_at = ? WHERE user_id = ? AND folder_id = ?",
-            (time.time(), user_id, folder_id),
-        )
-        rc = self.db.execute("DELETE FROM vault_folders WHERE id = ? AND user_id = ?", (folder_id, user_id))
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql("UPDATE vault_files SET folder_id = NULL, updated_at = ? WHERE user_id = ? AND folder_id = ?"),
+                (time.time(), user_id, folder_id),
+            )
+            cur.execute(
+                self.db._adapt_sql("DELETE FROM vault_folders WHERE id = ? AND user_id = ?"),
+                (folder_id, user_id),
+            )
+            rc = cur.rowcount
+            cur.close()
         return rc > 0
 
     def _record_sort_event(
@@ -863,6 +876,8 @@ class VaultService:
             params.append(bool(trashed))
             sets.append("trashed_at = ?")
             params.append(time.time() if trashed else None)
+            if trashed:
+                sets.append("duplicate_of = NULL")
 
         if not sets:
             return self._serialize_file(row)
@@ -870,7 +885,20 @@ class VaultService:
         sets.append("updated_at = ?")
         params.append(time.time())
         params.extend([file_id, user_id])
-        self.db.execute(f"UPDATE vault_files SET {', '.join(sets)} WHERE id = ? AND user_id = ?", tuple(params))
+        if trashed:
+            with self.db.connection() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    self.db._adapt_sql("UPDATE vault_files SET duplicate_of = NULL WHERE user_id = ? AND duplicate_of = ?"),
+                    (user_id, file_id),
+                )
+                cur.execute(
+                    self.db._adapt_sql(f"UPDATE vault_files SET {', '.join(sets)} WHERE id = ? AND user_id = ?"),
+                    tuple(params),
+                )
+                cur.close()
+        else:
+            self.db.execute(f"UPDATE vault_files SET {', '.join(sets)} WHERE id = ? AND user_id = ?", tuple(params))
         return self._serialize_file(self.get_file_row(user_id, file_id))
 
     def delete_file_forever(self, user_id: str, file_id: str) -> bool:
@@ -1185,15 +1213,21 @@ class VaultService:
             exists = self.db.fetchone("SELECT id FROM vault_folders WHERE id = ? AND user_id = ?", (prev_fid, user_id))
             if not exists:
                 prev_fid = None
-        if file_id:
-            self.db.execute(
-                "UPDATE vault_files SET folder_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                (prev_fid, time.time(), file_id, user_id),
+        with self.db.connection() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql("UPDATE vault_sort_events SET undone = ? WHERE id = ? AND user_id = ? AND undone = ?"),
+                (True, event_id, user_id, False),
             )
-        self.db.execute(
-            "UPDATE vault_sort_events SET undone = ? WHERE id = ? AND user_id = ?",
-            (True, event_id, user_id),
-        )
+            if cur.rowcount != 1:
+                cur.close()
+                return {"undone": True, "already": True}
+            if file_id:
+                cur.execute(
+                    self.db._adapt_sql("UPDATE vault_files SET folder_id = ?, updated_at = ? WHERE id = ? AND user_id = ?"),
+                    (prev_fid, time.time(), file_id, user_id),
+                )
+            cur.close()
         return {"undone": True, "file_id": file_id, "previous_folder_id": prev_fid}
 
     def summarize_vault_file(self, user_id: str, file_id: str) -> dict[str, Any]:
@@ -1310,6 +1344,8 @@ class VaultService:
         max_bytes: int | None = None,
     ) -> str:
         if file_ids:
+            if max_files is not None and len(file_ids) > max_files:
+                raise VaultError(f"ZIP export exceeds the {max_files}-file limit. Narrow by folder_id or file_ids.", status_code=413)
             targets = [self.get_file_row(user_id, fid, include_trashed=False) for fid in file_ids[:100]]
         elif folder_id:
             targets = self.db.fetchall(
@@ -1338,11 +1374,11 @@ class VaultService:
                         status_code=413,
                     )
                 arc = _safe_filename(meta["name"])
+                stem, suffix = split_filename_parts(arc)
                 candidate = arc
                 idx = 2
                 while candidate.lower() in used:
-                    p = Path(arc)
-                    candidate = f"{p.stem}_{idx}{p.suffix}"
+                    candidate = f"{stem}_{idx}{suffix}"
                     idx += 1
                 used.add(candidate.lower())
                 zf.writestr(candidate, pt)
@@ -1380,11 +1416,11 @@ class VaultService:
                 for item in targets:
                     meta, pt = self.read_file_bytes(user_id, item["id"])
                     arc = _safe_filename(meta["name"])
+                    stem, suffix = split_filename_parts(arc)
                     candidate = arc
                     idx = 2
                     while candidate.lower() in used:
-                        p = Path(arc)
-                        candidate = f"{p.stem}_{idx}{p.suffix}"
+                        candidate = f"{stem}_{idx}{suffix}"
                         idx += 1
                     used.add(candidate.lower())
                     zf.writestr(candidate, pt)
@@ -1417,6 +1453,8 @@ class VaultService:
         except FileLockError as exc:
             raise VaultError(exc.message, status_code=exc.status_code, code=exc.code) from exc
 
+        if len(out_bytes) > MAX_VAULT_FILE_BYTES:
+            raise VaultError("Protected PDF exceeds the 50 MB Vault per-file limit.", status_code=413)
         if save_to_vault:
             ingested = self.ingest_file(
                 user_id,
@@ -1583,7 +1621,7 @@ class VaultService:
         ct = AESGCM(key).encrypt(iv, pt, None)
         def b64u(b: bytes) -> str:
             return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
-        return json.dumps(
+        payload = json.dumps(
             {
                 "v": 1,
                 "name": meta["name"],
@@ -1594,3 +1632,10 @@ class VaultService:
             },
             separators=(",", ":"),
         )
+        if len(payload.encode("utf-8")) > 2953:
+            raise VaultError(
+                "Encrypted QR payload exceeds QR capacity (2,953 bytes). Switch to Share Link QR instead.",
+                status_code=413,
+                code="qr_too_large",
+            )
+        return payload

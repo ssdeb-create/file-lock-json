@@ -86,6 +86,7 @@ class Database:
         self._pg_pool_cond = threading.Condition()
         self._pg_idle: list[tuple[Any, float]] = []
         self._pg_total = 0
+        self._closing = False
         self._pg_stats = threading.local()
         self._init_lock = threading.Lock()
         self._initialized = False
@@ -123,12 +124,16 @@ class Database:
         assert self.sqlite_path is not None
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.sqlite_path), timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        if not self._sqlite_wal_set:
-            conn.execute("PRAGMA journal_mode = WAL")
-            self._sqlite_wal_set = True
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            if not self._sqlite_wal_set:
+                conn.execute("PRAGMA journal_mode = WAL")
+                self._sqlite_wal_set = True
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     @staticmethod
@@ -157,6 +162,7 @@ class Database:
 
     def close_pool(self) -> None:
         with self._pg_pool_cond:
+            self._closing = True
             idle = list(self._pg_idle)
             self._pg_idle.clear()
             self._pg_total = max(0, self._pg_total - len(idle))
@@ -221,7 +227,7 @@ class Database:
         raise last_exc
 
     def _checkin_pg_conn(self, conn: Any, discard: bool = False) -> None:
-        if discard or self._is_pg_conn_broken(conn):
+        if discard or self._closing or self._is_pg_conn_broken(conn):
             try:
                 conn.close()
             except Exception:
@@ -231,8 +237,17 @@ class Database:
                 self._pg_pool_cond.notify()
             return
         with self._pg_pool_cond:
-            self._pg_idle.append((conn, time.monotonic()))
-            self._pg_pool_cond.notify()
+            if self._closing:
+                self._pg_total = max(0, self._pg_total - 1)
+                self._pg_pool_cond.notify()
+            else:
+                self._pg_idle.append((conn, time.monotonic()))
+                self._pg_pool_cond.notify()
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     def _run_pg_with_retry(self, fn, allow_retry_after_commit: bool = False):
         max_attempts = max(2, self._pg_pool_max + 1)

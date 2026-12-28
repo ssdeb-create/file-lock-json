@@ -350,6 +350,118 @@ class TestMCPOAuthFlow(unittest.TestCase):
         finally:
             anon.close()
 
+    def test_oauth_authorize_enforces_totp_2fa(self) -> None:
+        from auth_service import TOTP_STEP_SECONDS, totp_code_for_step
+
+        import time as _time
+
+        rec_email = "recovery-oauth@example.com"
+        self.sent_emails.clear()
+        rs = self.client.post(
+            "/api/auth/2fa/setup/start",
+            headers=self.hdr,
+            json={"recovery_email": rec_email},
+        )
+        self.assertEqual(rs.status_code, 200, rs.text)
+        chal_id = rs.json()["challenge_id"]
+        totp_secret = rs.json()["totp_secret"]
+        em_code = re.search(r"\b(\d{6})\b", self.sent_emails[-1]["text"]).group(1)
+        base_step = int(_time.time() // TOTP_STEP_SECONDS)
+        rc = self.client.post(
+            "/api/auth/2fa/setup/confirm",
+            headers=self.hdr,
+            json={
+                "challenge_id": chal_id,
+                "recovery_code": em_code,
+                "totp_code": totp_code_for_step(totp_secret, base_step - 1),
+            },
+        )
+        self.assertEqual(rc.status_code, 200, rc.text)
+        self.assertTrue(rc.json()["user"]["two_factor_enabled"])
+
+        anon = TestClient(app_mod.app, base_url="http://127.0.0.1:8765", follow_redirects=False)
+        try:
+            redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect"
+            reg = anon.post(
+                "/oauth/register",
+                json={"client_name": "ChatGPT2FA", "redirect_uris": [redirect_uri], "token_endpoint_auth_method": "none"},
+            )
+            self.assertEqual(reg.status_code, 201, reg.text)
+            client_id = reg.json()["client_id"]
+            verifier, challenge = _make_pkce_pair()
+            auth_get = anon.get(
+                "/oauth/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": redirect_uri,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "s2fa",
+                    "resource": "http://127.0.0.1:8765/mcp",
+                },
+            )
+            self.assertEqual(auth_get.status_code, 200, auth_get.text)
+            csrf = re.search(r'name="csrf" value="([^"]+)"', auth_get.text).group(1)
+
+            # Password alone must NOT redirect; must present 2FA challenge HTML form
+            self.sent_emails.clear()
+            step1 = anon.post(
+                "/oauth/authorize",
+                data={"csrf": csrf, "action": "approve", "email": self.email, "password": self.password},
+            )
+            self.assertEqual(step1.status_code, 200, step1.text)
+            self.assertIn("challenge_id", step1.text)
+            login_chal = re.search(r'name="challenge_id" value="([^"]+)"', step1.text).group(1)
+            login_em_code = re.search(r"\b(\d{6})\b", self.sent_emails[-1]["text"]).group(1)
+
+            # Wrong TOTP re-renders 2FA step with alert
+            bad_2fa = anon.post(
+                "/oauth/authorize",
+                data={
+                    "csrf": csrf,
+                    "action": "approve",
+                    "challenge_id": login_chal,
+                    "recovery_hint": "r***@example.com",
+                    "recovery_code": login_em_code,
+                    "totp_code": "000000",
+                },
+            )
+            self.assertEqual(bad_2fa.status_code, 200)
+            self.assertIn('role="alert"', bad_2fa.text)
+
+            # Correct recovery email code + fresh TOTP code redirects with OAuth authorization code
+            good_2fa = anon.post(
+                "/oauth/authorize",
+                data={
+                    "csrf": csrf,
+                    "action": "approve",
+                    "challenge_id": login_chal,
+                    "recovery_hint": "r***@example.com",
+                    "recovery_code": login_em_code,
+                    "totp_code": totp_code_for_step(totp_secret, base_step),
+                },
+            )
+            self.assertEqual(good_2fa.status_code, 302, good_2fa.text)
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(good_2fa.headers["location"]).query)
+            self.assertEqual(q["state"][0], "s2fa")
+            auth_code = q["code"][0]
+
+            tok_r = anon.post(
+                "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "redirect_uri": redirect_uri,
+                    "client_id": client_id,
+                    "code_verifier": verifier,
+                },
+            )
+            self.assertEqual(tok_r.status_code, 200, tok_r.text)
+            self.assertTrue(tok_r.json()["access_token"].startswith("lfc_mcp_"))
+        finally:
+            anon.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,7 @@ from file_lock import (
     is_pdf_encrypted,
     safe_rename_preserving_ext,
     sanitize_filename,
+    split_filename_parts,
 )
 from lfc_core.config import runtime
 from lfc_core.digilocker import DIGILOCKER_ALLOWED_EXTS, DIGILOCKER_MAX_BYTES, evaluate_digilocker_bytes
@@ -78,6 +79,8 @@ MAX_MCP_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 MAX_MCP_BATCH_SIZE = 10
 _EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,32}$")
 _EXPORT_META: dict[str, tuple[float, int, str]] = {}
+_EXPORT_REFS: dict[str, int] = {}
+_EXPORT_DEFERRED_DELETE: dict[str, str] = {}
 _EXPORT_LOCK = threading.Lock()
 _USED_UPLOAD_JTIS: dict[str, float] = {}
 _INFLIGHT_UPLOAD_JTIS: set[str] = set()
@@ -971,17 +974,23 @@ def _verify_export_token(token: str) -> dict[str, Any] | None:
 
 
 def _prune_exports_locked(now: float) -> None:
+    def _delete_or_defer(eid: str, path_str: str) -> None:
+        if _EXPORT_REFS.get(eid, 0) > 0:
+            _EXPORT_DEFERRED_DELETE[eid] = path_str
+        else:
+            secure_delete_file(Path(path_str))
+
     expired = [k for k, (exp, _sz, _p) in _EXPORT_META.items() if exp <= now]
     for k in expired:
         _, _, path_str = _EXPORT_META.pop(k)
-        secure_delete_file(Path(path_str))
+        _delete_or_defer(k, path_str)
     total_sz = sum(sz for _exp, sz, _p in _EXPORT_META.values())
     # Protect unexpired exports up to the hard cap during active bursts; only force-evict oldest above hard cap.
     if total_sz > MAX_MCP_EXPORT_HARD_BYTES:
         for k, (_exp, sz, path_str) in sorted(_EXPORT_META.items(), key=lambda kv: kv[1][0]):
             _EXPORT_META.pop(k, None)
             total_sz -= sz
-            secure_delete_file(Path(path_str))
+            _delete_or_defer(k, path_str)
             if total_sz <= MAX_MCP_EXPORT_TOTAL_BYTES:
                 break
 
@@ -1199,9 +1208,13 @@ def _fetch_safe_https_bytes(
     label: str = "source_url",
 ) -> tuple[bytes, str, str]:
     cur_url = source_url
+    deadline = time.monotonic() + 30.0
     for _ in range(5):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(f"Timed out downloading {label}.")
         safe_url, pinned_ip, host, port, req_path = _assert_safe_https_url(cur_url, label=label)
-        conn = _PinnedHTTPSConnection(host, port, pinned_ip, timeout=20.0)
+        conn = _PinnedHTTPSConnection(host, port, pinned_ip, timeout=min(20.0, max(1.0, remaining)))
         try:
             conn.request("GET", req_path, headers={"Host": host, "User-Agent": "filelock-mcp/1.0"})
             resp = conn.getresponse()
@@ -1221,6 +1234,8 @@ def _fetch_safe_https_bytes(
             chunks: list[bytes] = []
             total = 0
             while True:
+                if time.monotonic() >= deadline:
+                    raise ValueError(f"Timed out downloading {label}.")
                 chunk = resp.read(65536)
                 if not chunk:
                     break
@@ -1439,7 +1454,6 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
             stateless_entries.extend(args["files"])
         if any(args.get(k) not in (None, "") for k in ("file", "content_base64", "source_url")):
             md_entry = dict(args)
-            md_entry.pop("name", None)
             stateless_entries.append(md_entry)
 
         if stateless_entries:
@@ -1506,19 +1520,22 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
 
         deep_check_skipped = False
         if pdf_probe_indices and (len(pdf_probe_indices) <= 3 or (wanted_ids and len(pdf_probe_indices) <= 6)):
-            def _probe_enc(fid: str) -> bool:
+            def _probe_enc(fid: str) -> bool | None:
                 try:
                     _, pt = vault.read_file_bytes(uid, fid)
                     return is_pdf_encrypted(pt)
                 except Exception:
-                    return False
+                    return None
 
             with ThreadPoolExecutor(max_workers=min(4, len(pdf_probe_indices))) as pool:
                 results = list(pool.map(lambda p: _probe_enc(p[1]), pdf_probe_indices))
             for (ridx, _fid), is_enc in zip(pdf_probe_indices, results, strict=True):
-                if is_enc:
+                if is_enc is True:
                     report[ridx]["status"] = "pdf_locked"
                     report[ridx]["reason"] = "Valid PDF format/size, but password-locked — unlock for DigiLocker preview."
+                elif is_enc is None:
+                    report[ridx]["status"] = "check_failed"
+                    report[ridx]["reason"] = "Could not inspect PDF encryption status right now."
         elif pdf_probe_indices:
             deep_check_skipped = True
 
@@ -1589,6 +1606,10 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                 match_mode = str(args.get("match", "exact"))
                 exp_scale = float(args["scale"]) if args.get("scale") is not None else None
                 exp_q = int(args["quality"]) if args.get("quality") is not None else None
+                if emode == "preset" and (exp_scale is not None or exp_q is not None) and "preset" not in args:
+                    preset = "custom"
+                elif emode == "preset" and (exp_scale is not None or exp_q is not None) and preset != "custom":
+                    preset = "custom"
                 rast_dpi = max(0, min(400, int(args.get("pdf_raster_dpi", 0))))
                 if rast_dpi > 0:
                     rast_dpi = max(150, rast_dpi)
@@ -1643,13 +1664,13 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                     if idx == 0:
                         first_folder = meta.get("folder_id")
                     cand = sanitize_filename(meta["name"])
-                    if cand in seen:
-                        p = Path(cand)
+                    if cand.lower() in seen:
+                        stem_c, ext_c = split_filename_parts(cand)
                         n = 2
-                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                        while f"{stem_c}_{n}{ext_c}".lower() in seen:
                             n += 1
-                        cand = f"{p.stem}_{n}{p.suffix}"
-                    seen.add(cand)
+                        cand = f"{stem_c}_{n}{ext_c}"
+                    seen.add(cand.lower())
                     dst = in_dir / cand
                     dst.write_bytes(pt)
                     saved.append(dst)
@@ -1657,13 +1678,13 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                 for _idx, entry in enumerate(raw_files):
                     fname, _mime, pt = _resolve_upload_entry(entry)
                     cand = sanitize_filename(fname)
-                    if cand in seen:
-                        p = Path(cand)
+                    if cand.lower() in seen:
+                        stem_c, ext_c = split_filename_parts(cand)
                         n = 2
-                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                        while f"{stem_c}_{n}{ext_c}".lower() in seen:
                             n += 1
-                        cand = f"{p.stem}_{n}{p.suffix}"
-                    seen.add(cand)
+                        cand = f"{stem_c}_{n}{ext_c}"
+                    seen.add(cand.lower())
                     dst = in_dir / cand
                     dst.write_bytes(pt)
                     saved.append(dst)
@@ -1749,13 +1770,13 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                     if idx == 0:
                         first_folder = meta.get("folder_id")
                     cand = sanitize_filename(meta["name"])
-                    if cand in seen:
-                        p = Path(cand)
+                    if cand.lower() in seen:
+                        stem_c, ext_c = split_filename_parts(cand)
                         n = 2
-                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                        while f"{stem_c}_{n}{ext_c}".lower() in seen:
                             n += 1
-                        cand = f"{p.stem}_{n}{p.suffix}"
-                    seen.add(cand)
+                        cand = f"{stem_c}_{n}{ext_c}"
+                    seen.add(cand.lower())
                     dst = in_dir / cand
                     dst.write_bytes(pt)
                     saved_paths.append(dst)
@@ -1763,13 +1784,13 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                 for _idx, entry in enumerate(stateless_entries):
                     fname, _mime, pt = _resolve_upload_entry(entry)
                     cand = sanitize_filename(fname)
-                    if cand in seen:
-                        p = Path(cand)
+                    if cand.lower() in seen:
+                        stem_c, ext_c = split_filename_parts(cand)
                         n = 2
-                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                        while f"{stem_c}_{n}{ext_c}".lower() in seen:
                             n += 1
-                        cand = f"{p.stem}_{n}{p.suffix}"
-                    seen.add(cand)
+                        cand = f"{stem_c}_{n}{ext_c}"
+                    seen.add(cand.lower())
                     dst = in_dir / cand
                     dst.write_bytes(pt)
                     saved_paths.append(dst)
@@ -1864,6 +1885,14 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
 
     if name == "create_vault_upload_url":
         fname = sanitize_filename(str(args["name"]))
+        req_folder_id = str(args.get("folder_id") or "").strip() or None
+        if req_folder_id:
+            f_row = runtime.db.fetchone(
+                "SELECT id FROM vault_folders WHERE id = ? AND user_id = ?",
+                (req_folder_id, uid),
+            )
+            if not f_row:
+                raise ValueError("Target folder_id not found in your Vault.")
         ttl_min = max(1, min(60, int(args.get("ttl_minutes", 15))))
         exp = time.time() + ttl_min * 60
         ticket = _sign_upload_ticket(
@@ -1871,7 +1900,7 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                 "jti": secrets.token_urlsafe(12),
                 "uid": uid,
                 "name": fname,
-                "folder_id": args.get("folder_id") or None,
+                "folder_id": req_folder_id,
                 "new_folder_name": args.get("new_folder_name") or None,
                 "exp": exp,
             },
@@ -2035,6 +2064,8 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                         match_mode = str(args.get("expand_match", "exact"))
                         exp_scale = float(args["expand_scale"]) if args.get("expand_scale") is not None else None
                         exp_q = int(args["quality"]) if args.get("quality") is not None else None
+                        if emode == "preset" and (exp_scale is not None or exp_q is not None):
+                            preset = "custom"
                         rast_dpi = max(0, min(400, int(args.get("pdf_raster_dpi", 0))))
                         if rast_dpi > 0:
                             rast_dpi = max(150, rast_dpi)
@@ -2106,8 +2137,17 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
             if not pipeline and existing_meta is not None:
                 if args.get("name"):
                     existing_meta = vault.update_file(uid, existing_id, name=str(args["name"]))
+                if args.get("folder_id") or args.get("new_folder_name"):
+                    existing_meta = vault.update_file(
+                        uid,
+                        existing_id,
+                        folder_id=target_folder_id if target_folder_id else "__UNCHANGED__",
+                        new_folder_name=new_folder_name,
+                    )
                 final_file_obj = existing_meta
             elif not pipeline and source_file_obj is not None:
+                if args.get("name"):
+                    source_file_obj = vault.update_file(uid, str(source_file_obj["id"]), name=str(args["name"]))
                 final_file_obj = source_file_obj
             else:
                 ing_final = vault.ingest_file(
@@ -2123,10 +2163,22 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                     skip_extract=True,
                 )
                 final_file_obj = ing_final["file"]
-            info = vault.create_share_link(uid, str(final_file_obj["id"]), ttl_hours, verify_file=True)
-            share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
-            share_id = info["share_id"]
-            expires_at = float(info["expires_at"])
+            want_share = bool(args.get("create_share_link", True))
+            if want_share:
+                info = vault.create_share_link(uid, str(final_file_obj["id"]), ttl_hours, verify_file=True)
+                share_url = f"{base_url.rstrip('/')}/api/share/v/{urllib.parse.quote(info['token'], safe='')}"
+                share_id = info["share_id"]
+                expires_at = float(info["expires_at"])
+            else:
+                export_info = _store_ephemeral_export(
+                    mcp_base_url,
+                    final_name,
+                    final_mime,
+                    out_bytes,
+                    ttl_seconds=ttl_hours * 3600,
+                )
+                share_url = export_info["download_url"]
+                expires_at = float(export_info["expires_at"])
         else:
             export_info = _store_ephemeral_export(
                 mcp_base_url,
@@ -2302,13 +2354,13 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                     if idx == 0:
                         first_folder = meta.get("folder_id")
                     cand = sanitize_filename(meta["name"])
-                    if cand in seen:
-                        p = Path(cand)
+                    if cand.lower() in seen:
+                        stem_c, ext_c = split_filename_parts(cand)
                         n = 2
-                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                        while f"{stem_c}_{n}{ext_c}".lower() in seen:
                             n += 1
-                        cand = f"{p.stem}_{n}{p.suffix}"
-                    seen.add(cand)
+                        cand = f"{stem_c}_{n}{ext_c}"
+                    seen.add(cand.lower())
                     dst = in_dir / cand
                     dst.write_bytes(pt)
                     saved_paths.append(dst)
@@ -2316,13 +2368,13 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
                 for _idx, entry in enumerate(raw_files):
                     fname, _mime, pt = _resolve_upload_entry(entry, scan_mode=True)
                     cand = sanitize_filename(fname)
-                    if cand in seen:
-                        p = Path(cand)
+                    if cand.lower() in seen:
+                        stem_c, ext_c = split_filename_parts(cand)
                         n = 2
-                        while f"{p.stem}_{n}{p.suffix}" in seen:
+                        while f"{stem_c}_{n}{ext_c}".lower() in seen:
                             n += 1
-                        cand = f"{p.stem}_{n}{p.suffix}"
-                    seen.add(cand)
+                        cand = f"{stem_c}_{n}{ext_c}"
+                    seen.add(cand.lower())
                     dst = in_dir / cand
                     dst.write_bytes(pt)
                     saved_paths.append(dst)
@@ -2492,7 +2544,17 @@ def _execute_tool(user: dict[str, Any], base_url: str, mcp_base_url: str, name: 
             share_url = f"{base_url.rstrip('/')}/api/share/d/{urllib.parse.quote(info['token'], safe='')}"
             share_filename = info["filename"]
             share_hours = info["expires_hours"]
-        runtime.email_service.send_file_share_email(recipient, user["email"], share_filename, share_url, share_hours, note)
+        try:
+            runtime.email_service.send_file_share_email(recipient, user["email"], share_filename, share_url, share_hours, note)
+        except Exception:
+            try:
+                if is_vault_file:
+                    vault.revoke_share_link(uid, info["share_id"])
+                else:
+                    auth.revoke_share_link(uid, info["share_id"])
+            except Exception:
+                pass
+            raise
         return {
             "sent": True,
             "recipient": recipient,
@@ -2672,6 +2734,14 @@ async def handle_mcp_request(req_or_app: Any, request: Any = None) -> Response:
             headers=headers,
         )
 
+    client_ip = get_client_ip(req)
+    if not check_rate_limit(client_ip, "mcp", 120, 60.0):
+        return JSONResponse(
+            _jsonrpc_error(None, -32029, "Rate limit exceeded. Please wait a moment."),
+            status_code=429,
+            headers=MCP_CORS_HEADERS,
+        )
+
     t_req = time.perf_counter()
     auth_timings: dict[str, Any] = {}
     user = await run_in_threadpool(runtime.auth_service.get_user_by_mcp_token, token, auth_timings)
@@ -2685,14 +2755,6 @@ async def handle_mcp_request(req_or_app: Any, request: Any = None) -> Response:
             _jsonrpc_error(None, -32001, "Invalid or revoked MCP token."),
             status_code=401,
             headers=headers,
-        )
-
-    client_ip = get_client_ip(req)
-    if not check_rate_limit(client_ip, "mcp", 120, 60.0):
-        return JSONResponse(
-            _jsonrpc_error(None, -32029, "Rate limit exceeded. Please wait a moment."),
-            status_code=429,
-            headers=MCP_CORS_HEADERS,
         )
 
     try:
@@ -2895,20 +2957,30 @@ async def handle_mcp_ticket_upload(req_or_app: Any, request: Any = None) -> Resp
 
         mime = mime_hint if mime_hint and mime_hint != "application/octet-stream" else (mimetypes.guess_type(fname)[0] or "application/octet-stream")
         t_up = time.perf_counter()
-        ingested = await run_in_threadpool(
-            lambda: runtime.vault_service.ingest_file(
-                str(ctx["uid"]),
-                fname,
-                data,
-                mime_type=mime,
-                source="mcp-upload",
-                target_folder_id=ctx.get("folder_id") or None,
-                new_folder_name=ctx.get("new_folder_name") or None,
-                auto_sort=False,
-                check_duplicates=False,
-                skip_extract=True,
+        try:
+            ingested = await run_in_threadpool(
+                lambda: runtime.vault_service.ingest_file(
+                    str(ctx["uid"]),
+                    fname,
+                    data,
+                    mime_type=mime,
+                    source="mcp-upload",
+                    target_folder_id=ctx.get("folder_id") or None,
+                    new_folder_name=ctx.get("new_folder_name") or None,
+                    auto_sort=False,
+                    check_duplicates=False,
+                    skip_extract=True,
+                )
             )
-        )
+        except Exception:
+            committed = False
+            try:
+                await run_in_threadpool(lambda: runtime.db.execute("DELETE FROM mcp_upload_jtis WHERE jti = ?", (jti,)))
+            except Exception:
+                pass
+            with _USED_UPLOAD_LOCK:
+                _USED_UPLOAD_JTIS.pop(jti, None)
+            raise
         print(f"[MCP_UPLOAD] status=201 bytes={len(data)} total_ms={(time.perf_counter() - t_up) * 1000.0:.1f}", flush=True)
         return JSONResponse(
             {"uploaded": True, "file": ingested["file"], "bytes_uploaded": len(data)},
@@ -2952,17 +3024,33 @@ async def handle_mcp_export_download(req_or_app: Any, request: Any = None) -> Re
 
     eid = str(ctx["id"])
     exp_path = _export_dir() / f"{eid}.bin"
-    if not exp_path.is_file():
-        return JSONResponse({"error": "Download link expired or file no longer available."}, status_code=404, headers=dl_cors)
+    with _EXPORT_LOCK:
+        meta_entry = _EXPORT_META.get(eid)
+        if meta_entry is None or meta_entry[0] <= time.time():
+            return JSONResponse({"error": "Download link expired or file no longer available."}, status_code=404, headers=dl_cors)
+        _EXPORT_REFS[eid] = _EXPORT_REFS.get(eid, 0) + 1
 
     raw_name = sanitize_filename(str(ctx.get("name") or "download.bin"))
     ascii_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", raw_name).strip() or "download.bin"
     utf8_name = urllib.parse.quote(raw_name, safe="")
     mime = str(ctx.get("mime") or mimetypes.guess_type(raw_name)[0] or "application/octet-stream")
+    def _release_ref() -> None:
+        deferred_path: str | None = None
+        with _EXPORT_LOCK:
+            rem = _EXPORT_REFS.get(eid, 1) - 1
+            if rem <= 0:
+                _EXPORT_REFS.pop(eid, None)
+                deferred_path = _EXPORT_DEFERRED_DELETE.pop(eid, None)
+            else:
+                _EXPORT_REFS[eid] = rem
+        if deferred_path:
+            secure_delete_file(Path(deferred_path))
+
     try:
         size = exp_path.stat().st_size
         f_handle = open(exp_path, "rb")
     except FileNotFoundError:
+        _release_ref()
         return JSONResponse({"error": "Download link expired or file no longer available."}, status_code=404, headers=dl_cors)
     headers = {
         **dl_cors,
@@ -2973,15 +3061,19 @@ async def handle_mcp_export_download(req_or_app: Any, request: Any = None) -> Re
     }
     if method == "HEAD":
         f_handle.close()
+        _release_ref()
         return Response(status_code=200, headers=headers)
 
     def _iter_export():
-        with f_handle as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                yield chunk
+        try:
+            with f_handle as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            _release_ref()
 
     print(f"[MCP_DOWNLOAD] status=200 bytes={size}", flush=True)
     return StreamingResponse(_iter_export(), status_code=200, headers=headers)

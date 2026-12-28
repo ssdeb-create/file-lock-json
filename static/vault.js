@@ -575,11 +575,19 @@
       starBtn.title = f.starred ? "Unstar" : "Star";
       starBtn.textContent = f.starred ? "★" : "☆";
       starBtn.addEventListener("click", async () => {
-        const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ starred: !f.starred }),
-        });
-        if (res.ok) refresh();
+        starBtn.disabled = true;
+        try {
+          const { res, data } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ starred: !f.starred }),
+          });
+          if (res.ok) refresh();
+          else setError(data?.error || "Could not update star.");
+        } catch {
+          setError("Network error while updating star.");
+        } finally {
+          starBtn.disabled = false;
+        }
       });
 
       top.appendChild(check);
@@ -636,13 +644,22 @@
         resBtn.className = "ghost-dark-btn";
         resBtn.textContent = "Restore";
         resBtn.addEventListener("click", async () => {
-          const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({ trashed: false }),
-          });
-          if (res.ok) {
-            setNotice(`Restored "${f.name}".`);
-            refresh();
+          resBtn.disabled = true;
+          try {
+            const { res, data } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ trashed: false }),
+            });
+            if (res.ok) {
+              setNotice(`Restored "${f.name}".`);
+              refresh();
+            } else {
+              setError(data?.error || "Could not restore file.");
+            }
+          } catch {
+            setError("Network error while restoring file.");
+          } finally {
+            resBtn.disabled = false;
           }
         });
         const delBtn = document.createElement("button");
@@ -700,14 +717,23 @@
         trBtn.className = "text-btn";
         trBtn.textContent = "Trash";
         trBtn.addEventListener("click", async () => {
-          const { res } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({ trashed: true }),
-          });
-          if (res.ok) {
-            selectedIds.delete(f.id);
-            setNotice(`Moved "${f.name}" to Trash.`);
-            refresh();
+          trBtn.disabled = true;
+          try {
+            const { res, data } = await api(`/api/vault/files/${encodeURIComponent(f.id)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ trashed: true }),
+            });
+            if (res.ok) {
+              selectedIds.delete(f.id);
+              setNotice(`Moved "${f.name}" to Trash.`);
+              refresh();
+            } else {
+              setError(data?.error || "Could not move file to Trash.");
+            }
+          } catch {
+            setError("Network error while moving file to Trash.");
+          } finally {
+            trBtn.disabled = false;
           }
         });
         foot.appendChild(resortBtn);
@@ -1076,8 +1102,12 @@
     vsNewFolderInput.value = "";
     hideMsg(vsNoticeBox);
     hideMsg(vsErrorBox);
-    refresh().then(() => populateFolderSelect(vsFolderSelect, true, "Pick a folder..."));
     vsDialog.showModal();
+    refresh().then(() => {
+      if (vsDialog.open && pendingRetainedSave?.fileId === retainedFileId) {
+        populateFolderSelect(vsFolderSelect, true, "Pick a folder...");
+      }
+    }).catch(() => {});
   }
 
   async function saveRetainedToVault(opts) {
@@ -1201,13 +1231,20 @@
     vaultCreateFolderBtn.addEventListener("click", async () => {
       const name = vaultNewFolderInput.value.trim();
       if (!name) return;
-      const { res, data } = await api("/api/vault/folders", { method: "POST", body: JSON.stringify({ name }) });
-      if (!res.ok) setError(data.error || "Could not create folder.");
-      else {
-        vaultNewFolderInput.value = "";
-        vaultNewFolderBox.classList.add("hidden");
-        setNotice(`Folder "${data.folder.name}" ready.`);
-        refresh();
+      vaultCreateFolderBtn.disabled = true;
+      try {
+        const { res, data } = await api("/api/vault/folders", { method: "POST", body: JSON.stringify({ name }) });
+        if (!res.ok) setError(data.error || "Could not create folder.");
+        else {
+          vaultNewFolderInput.value = "";
+          vaultNewFolderBox.classList.add("hidden");
+          setNotice(`Folder "${data.folder.name}" ready.`);
+          refresh();
+        }
+      } catch {
+        setError("Network error while creating folder.");
+      } finally {
+        vaultCreateFolderBtn.disabled = false;
       }
     });
   }
@@ -1386,17 +1423,32 @@
   if (vaultBulkMoveSelect) {
     vaultBulkMoveSelect.addEventListener("change", async () => {
       const val = vaultBulkMoveSelect.value;
-      if (!val || selectedIds.size === 0) return;
+      const targetIds = Array.from(selectedIds);
+      if (!val || targetIds.length === 0) return;
       const targetFid = val === "__UNFILED__" ? null : val;
-      for (const id of selectedIds) {
-        await api(`/api/vault/files/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ folder_id: targetFid }),
-        });
+      vaultBulkMoveSelect.disabled = true;
+      let okCount = 0;
+      let failCount = 0;
+      for (const id of targetIds) {
+        try {
+          const { res } = await api(`/api/vault/files/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ folder_id: targetFid }),
+          });
+          if (res.ok) {
+            selectedIds.delete(id);
+            okCount += 1;
+          } else {
+            failCount += 1;
+          }
+        } catch {
+          failCount += 1;
+        }
       }
       vaultBulkMoveSelect.value = "";
-      selectedIds.clear();
-      setNotice("Moved selected files.");
+      vaultBulkMoveSelect.disabled = false;
+      if (failCount > 0) setError(`Moved ${okCount} file(s); ${failCount} failed.`);
+      else setNotice(`Moved ${okCount} selected file${okCount === 1 ? "" : "s"}.`);
       refresh();
     });
   }
@@ -1737,14 +1789,30 @@
 
   if (vaultBulkTrashBtn) {
     vaultBulkTrashBtn.addEventListener("click", async () => {
-      for (const id of selectedIds) {
-        await api(`/api/vault/files/${encodeURIComponent(id)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ trashed: true }),
-        });
+      const targetIds = Array.from(selectedIds);
+      if (!targetIds.length) return;
+      vaultBulkTrashBtn.disabled = true;
+      let okCount = 0;
+      let failCount = 0;
+      for (const id of targetIds) {
+        try {
+          const { res } = await api(`/api/vault/files/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ trashed: true }),
+          });
+          if (res.ok) {
+            selectedIds.delete(id);
+            okCount += 1;
+          } else {
+            failCount += 1;
+          }
+        } catch {
+          failCount += 1;
+        }
       }
-      selectedIds.clear();
-      setNotice("Moved selected files to Trash.");
+      vaultBulkTrashBtn.disabled = false;
+      if (failCount > 0) setError(`Moved ${okCount} file(s) to Trash; ${failCount} failed.`);
+      else setNotice(`Moved ${okCount} selected file${okCount === 1 ? "" : "s"} to Trash.`);
       refresh();
     });
   }
@@ -1821,6 +1889,7 @@
       if (!activePreviewFile) return;
       const snap = activePreviewFile;
       const seq = previewLoadSeq;
+      const prevVal = snap.folder_id || "__UNFILED__";
       const val = vpMoveSelect.value === "__UNFILED__" ? null : vpMoveSelect.value;
       try {
         const { res, data } = await api(`/api/vault/files/${encodeURIComponent(snap.id)}`, {
@@ -1828,14 +1897,17 @@
           body: JSON.stringify({ folder_id: val }),
         });
         if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
-        if (!res.ok) showMsg(vpErrorBox, data.error || "Move failed.");
-        else {
+        if (!res.ok) {
+          vpMoveSelect.value = prevVal;
+          showMsg(vpErrorBox, data?.error || "Move failed.");
+        } else {
           activePreviewFile = data.file;
           showMsg(vpNoticeBox, `Moved to "${folderNameById(activePreviewFile.folder_id)}".`);
           refresh();
         }
       } catch (err) {
         if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          vpMoveSelect.value = prevVal;
           showMsg(vpErrorBox, err?.message || "Move failed.");
         }
       }
@@ -1940,6 +2012,10 @@
         });
         if (seq !== previewLoadSeq || !vpDialog.open || activePreviewFile?.id !== snap.id) return;
         if (!res.ok) {
+          if (vpQrPreview) {
+            vpQrPreview.replaceChildren();
+            vpQrPreview.classList.add("hidden");
+          }
           showMsg(vpErrorBox, data.error || "QR generation failed.");
           return;
         }
@@ -1972,6 +2048,10 @@
         vpQrPreview.classList.remove("hidden");
       } catch (err) {
         if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          if (vpQrPreview) {
+            vpQrPreview.replaceChildren();
+            vpQrPreview.classList.add("hidden");
+          }
           showMsg(vpErrorBox, err?.message || "QR generation failed.");
         }
       }
@@ -2004,31 +2084,59 @@
   if (vpRestoreDupBtn) {
     vpRestoreDupBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
-      const { res, data } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ restore_duplicate: true }),
-      });
-      if (res.ok) {
-        activePreviewFile = data.file;
-        vpRestoreDupBtn.classList.add("hidden");
-        showMsg(vpNoticeBox, "Restored out of Duplicates.");
-        refresh();
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
+      vpRestoreDupBtn.disabled = true;
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(snap.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ restore_duplicate: true }),
+        });
+        if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
+        if (res.ok) {
+          activePreviewFile = data.file;
+          vpRestoreDupBtn.classList.add("hidden");
+          showMsg(vpNoticeBox, "Restored out of Duplicates.");
+          refresh();
+        } else {
+          showMsg(vpErrorBox, data?.error || "Could not restore duplicate.");
+        }
+      } catch {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, "Network error while restoring duplicate.");
+        }
+      } finally {
+        vpRestoreDupBtn.disabled = false;
       }
     });
   }
   if (vpTrashBtn) {
     vpTrashBtn.addEventListener("click", async () => {
       if (!activePreviewFile) return;
-      const nextTrash = !activePreviewFile.trashed;
-      const { res } = await api(`/api/vault/files/${encodeURIComponent(activePreviewFile.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ trashed: nextTrash }),
-      });
-      if (res.ok) {
-        revokePreviewUrls();
-        vpDialog.close();
-        setNotice(nextTrash ? `Moved "${activePreviewFile.name}" to Trash.` : `Restored "${activePreviewFile.name}".`);
-        refresh();
+      const snap = activePreviewFile;
+      const seq = previewLoadSeq;
+      const nextTrash = !snap.trashed;
+      vpTrashBtn.disabled = true;
+      try {
+        const { res, data } = await api(`/api/vault/files/${encodeURIComponent(snap.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ trashed: nextTrash }),
+        });
+        if (seq !== previewLoadSeq || activePreviewFile?.id !== snap.id) return;
+        if (res.ok) {
+          revokePreviewUrls();
+          vpDialog.close();
+          setNotice(nextTrash ? `Moved "${snap.name}" to Trash.` : `Restored "${snap.name}".`);
+          refresh();
+        } else {
+          showMsg(vpErrorBox, data?.error || "Could not update file.");
+        }
+      } catch {
+        if (seq === previewLoadSeq && activePreviewFile?.id === snap.id) {
+          showMsg(vpErrorBox, "Network error while updating file.");
+        }
+      } finally {
+        vpTrashBtn.disabled = false;
       }
     });
   }
@@ -2101,7 +2209,11 @@
         vdRunBtn.disabled = localEntries.length === 0;
         renderDeviceEntries();
         showMsg(vdNoticeBox, `Found ${localEntries.length} file(s) in "${handle.name}".`);
-      } catch {}
+      } catch (err) {
+        if (err?.name !== "AbortError") {
+          showMsg(vdErrorBox, err?.message || "Could not open selected folder.");
+        }
+      }
     });
   }
   if (vdRunBtn) {
@@ -2112,6 +2224,7 @@
       let moved = 0;
       const folderHints = [];
       for (const en of localEntries) {
+        if (!vdDialog.open || dir !== localDirHandle) break;
         if (en.status === "done") continue;
         let wroteDest = false;
         try {
@@ -2192,10 +2305,24 @@
       if (user) refresh();
       else {
         bridge()?.clearUploadToken?.();
+        revokePreviewUrls();
+        [vpDialog, vsDialog, vaDialog, vdDialog].forEach((dlg) => {
+          if (dlg && dlg.open) {
+            try { dlg.close(); } catch {}
+          }
+        });
+        activePreviewFile = null;
+        pendingRetainedSave = null;
+        localDirHandle = null;
+        localEntries = [];
         folders = [];
         files = [];
         activity = [];
         selectedIds.clear();
+        searchQuery = "";
+        if (vaultSearchInput) vaultSearchInput.value = "";
+        hideMsg(vaultNoticeBox);
+        hideMsg(vaultErrorBox);
         renderSidebar();
         renderFiles();
         renderSelectionBar();

@@ -4,6 +4,7 @@ import base64
 import http.client
 import io
 import json
+import math
 import os
 import re
 import urllib.error
@@ -24,7 +25,9 @@ TEXT_EXTENSIONS = {
     ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".sh", ".ps1", ".sql", ".rtf",
 }
 
-_TOK_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{1,31}")
+_1099_RE = re.compile(r"\b1099(?:-[a-z]+)?\b", re.IGNORECASE)
+_ET_AL_RE = re.compile(r"\bet\s+al\.?\b", re.IGNORECASE)
+_TOK_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{1,31}")
 _SUBSPLIT_RE = re.compile(r"[_-]+")
 _SPACE_RE = re.compile(r"[ \t]+")
 _MULTISPACE_RE = re.compile(r"\s+")
@@ -593,8 +596,20 @@ def _classify_local(
         has_title_or_lead_anchor = False
         score = 0.0
         for kw, weight in rule["keywords"].items():
+            if kw == "et al":
+                if _ET_AL_RE.search(excerpt_low):
+                    hits.append(kw)
+                    anchor_hits += 1
+                    score += weight
+                continue
+            if kw == "1099":
+                if _1099_RE.search(f"{topic_stem} {excerpt_low}"):
+                    hits.append(kw)
+                    anchor_hits += 1
+                    score += weight
+                continue
             if " " in kw:
-                if kw in excerpt_low:
+                if re.search(rf"\b{re.escape(kw)}\b", excerpt_low):
                     hits.append(kw)
                     anchor_hits += 1
                     score += weight
@@ -781,7 +796,7 @@ def _call_optional_gemini(system: str, prompt: str, image_data_url: str | None) 
             payload = json.loads(resp.read().decode("utf-8"))
         text = payload["candidates"][0]["content"]["parts"][0]["text"]
         return _extract_json_object(text)
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, ValueError, json.JSONDecodeError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, TypeError, AttributeError, ValueError, json.JSONDecodeError):
         return None
 
 
@@ -817,7 +832,7 @@ def _call_optional_openai_compat(system: str, prompt: str, image_data_url: str |
             payload = json.loads(resp.read().decode("utf-8"))
         text = payload["choices"][0]["message"]["content"]
         return _extract_json_object(text)
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, ValueError, json.JSONDecodeError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, TypeError, AttributeError, ValueError, json.JSONDecodeError):
         return None
 
 
@@ -871,11 +886,13 @@ def classify_file(
         if not is_new:
             fname = existing_names[fname.lower()]
         try:
-            conf = max(0.0, min(1.0, float(llm_out.get("confidence", 0.6))))
+            raw_conf = float(llm_out.get("confidence", 0.6))
+            conf = max(0.0, min(1.0, raw_conf)) if math.isfinite(raw_conf) else 0.6
         except (TypeError, ValueError):
             conf = 0.6
-        raw_tags = llm_out.get("tags") or []
-        tags = [re.sub(r"[^a-z0-9_-]", "", str(t).lower()) for t in raw_tags if str(t).strip()][:5]
+        raw_tags = llm_out.get("tags")
+        raw_tags_list = raw_tags if isinstance(raw_tags, list) else []
+        tags = [re.sub(r"[^a-z0-9_-]", "", str(t).lower()) for t in raw_tags_list if str(t).strip()][:5]
         return {
             "folder": fname,
             "folderDescription": str(llm_out.get("folderDescription", "")).strip()[:200],
@@ -917,8 +934,10 @@ def summarize_file(
         engine = "openai-compatible"
 
     if isinstance(llm_out, dict) and str(llm_out.get("summary", "")).strip():
-        kps = [_truncate_words(str(x).strip(), 90) for x in (llm_out.get("keyPoints") or []) if str(x).strip()][:5]
-        tags = [re.sub(r"[^a-z0-9_-]", "", str(t).lower()) for t in (llm_out.get("tags") or []) if str(t).strip()][:5]
+        raw_kps = llm_out.get("keyPoints")
+        raw_tags = llm_out.get("tags")
+        kps = [_truncate_words(str(x).strip(), 90) for x in (raw_kps if isinstance(raw_kps, list) else []) if str(x).strip()][:5]
+        tags = [re.sub(r"[^a-z0-9_-]", "", str(t).lower()) for t in (raw_tags if isinstance(raw_tags, list) else []) if str(t).strip()][:5]
         return {
             "summary": _truncate_words(str(llm_out["summary"]).strip(), 320),
             "keyPoints": kps,

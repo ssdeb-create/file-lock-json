@@ -33,7 +33,10 @@ async def api_mcp_create_token(request):
         return JSONResponse({"error": "Too many token requests. Please wait a moment."}, status_code=429)
     try:
         body = await request.json()
-        label = str(body.get("label", "MCP Client"))
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object expected."}, status_code=400)
+        raw_label = body.get("label")
+        label = "MCP Client" if raw_label is None else str(raw_label)
         tok = await run_in_threadpool(runtime.auth_service.create_mcp_token, user["id"], label)
         return JSONResponse(tok)
     except AuthError as exc:

@@ -12,6 +12,9 @@ from lfc_core.config import runtime
 def secure_delete_file(path: Path) -> None:
     """Permanently overwrites file bytes (random + zeros), flushes, renames, and unlinks."""
     try:
+        if path.is_symlink():
+            path.unlink(missing_ok=True)
+            return
         if not path.exists() or not path.is_file():
             return
         try:
@@ -73,7 +76,10 @@ def secure_delete_dir(dir_path: Path) -> None:
             dir_path.rename(scrub_root)
             scrub_root.rmdir()
         except OSError:
-            dir_path.rmdir()
+            if scrub_root.exists():
+                shutil.rmtree(scrub_root, ignore_errors=True)
+            elif dir_path.exists():
+                shutil.rmtree(dir_path, ignore_errors=True)
     except OSError:
         shutil.rmtree(dir_path, ignore_errors=True)
 

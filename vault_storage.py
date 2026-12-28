@@ -62,7 +62,7 @@ class S3PathStyleClient:
         self.timeout = timeout
         self._tls = threading.local()
         self._conns_lock = threading.Lock()
-        self._all_conns: set[http.client.HTTPConnection] = set()
+        self._all_conns: dict[int, http.client.HTTPConnection] = {}
 
     def _get_conn(self) -> http.client.HTTPConnection:
         conn = getattr(self._tls, "conn", None)
@@ -72,16 +72,31 @@ class S3PathStyleClient:
             conn = http.client.HTTPSConnection(self.host, self.port, timeout=self.timeout)
         else:
             conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        tid = threading.get_ident()
         self._tls.conn = conn
         with self._conns_lock:
-            self._all_conns.add(conn)
+            old = self._all_conns.pop(tid, None)
+            if len(self._all_conns) >= 32:
+                evict_tid, evict_conn = next(iter(self._all_conns.items()))
+                self._all_conns.pop(evict_tid, None)
+            else:
+                evict_conn = None
+            self._all_conns[tid] = conn
+        for stale in (old, evict_conn):
+            if stale is not None and stale is not conn:
+                try:
+                    stale.close()
+                except Exception:
+                    pass
         return conn
 
     def _reset_conn(self) -> None:
         conn = getattr(self._tls, "conn", None)
+        tid = threading.get_ident()
         if conn is not None:
             with self._conns_lock:
-                self._all_conns.discard(conn)
+                if self._all_conns.get(tid) is conn:
+                    self._all_conns.pop(tid, None)
             try:
                 conn.close()
             except Exception:
@@ -90,7 +105,7 @@ class S3PathStyleClient:
 
     def close(self) -> None:
         with self._conns_lock:
-            conns = list(self._all_conns)
+            conns = list(self._all_conns.values())
             self._all_conns.clear()
         for conn in conns:
             try:
@@ -223,16 +238,22 @@ class VaultStorageAdapter:
 
         self.s3_client: S3PathStyleClient | None = None
         if endpoint and access_key and secret_key and bucket:
-            self.s3_client = S3PathStyleClient(
-                endpoint_url=endpoint,
-                access_key_id=access_key,
-                secret_access_key=secret_key,
-                bucket=bucket,
-                region=region,
-            )
-            self.active_backend = "s3"
-            self.bucket = bucket
-            self.region = region
+            try:
+                self.s3_client = S3PathStyleClient(
+                    endpoint_url=endpoint,
+                    access_key_id=access_key,
+                    secret_access_key=secret_key,
+                    bucket=bucket,
+                    region=region,
+                )
+                self.active_backend = "s3"
+                self.bucket = bucket
+                self.region = region
+            except VaultStorageError as exc:
+                print(f"[VAULT_S3_WARN] Invalid S3 configuration, falling back to DB storage: {exc}", flush=True)
+                self.active_backend = "db"
+                self.bucket = ""
+                self.region = ""
         else:
             self.active_backend = "db"
             self.bucket = ""

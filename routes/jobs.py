@@ -193,7 +193,7 @@ def vault_job_outputs(sess: dict[str, Any], job_id: str, out_dir: Path, result: 
     vault_files: dict[str, dict[str, Any]] = {}
     for fname in expected_names:
         fpath = (out_dir / fname).resolve()
-        if not str(fpath).startswith(str(out_dir.resolve())) or not fpath.is_file():
+        if not fpath.is_relative_to(out_dir.resolve()) or not fpath.is_file():
             continue
         pt = fpath.read_bytes()
         nonce = os.urandom(12)
@@ -226,14 +226,17 @@ def vault_job_outputs(sess: dict[str, Any], job_id: str, out_dir: Path, result: 
                 "lock_format": None,
             }
 
-    with runtime.sessions_lock:
-        if sess.get("wiped"):
-            for finfo in vault_files.values():
-                if finfo.get("enc_path") is not None:
-                    secure_delete_file(Path(finfo["enc_path"]))
-            raise PermissionError("Session wiped while processing.")
-        wipe_session_jobs_unlocked(sess)
-        sess["jobs"][job_id] = {"files": vault_files, "bundle_key": bundle_key, "bundle_dirty": False}
+    try:
+        with runtime.sessions_lock:
+            if sess.get("wiped"):
+                raise PermissionError("Session wiped while processing.")
+            wipe_session_jobs_unlocked(sess)
+            sess["jobs"][job_id] = {"files": vault_files, "bundle_key": bundle_key, "bundle_dirty": False}
+    except Exception:
+        for finfo in vault_files.values():
+            if finfo.get("enc_path") is not None:
+                secure_delete_file(Path(finfo["enc_path"]))
+        raise
 
 
 async def api_create_session(request):
@@ -258,6 +261,8 @@ async def api_create_session(request):
                     for i in range(len(kb)):
                         kb[i] = 0
                 evicted_sess = oldest
+            else:
+                return JSONResponse({"error": "Server is temporarily busy. Please try again in a moment."}, status_code=503)
 
         sid = secrets.token_urlsafe(24)
         token = secrets.token_urlsafe(32)
@@ -379,11 +384,12 @@ def materialize_vault_files(
         if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
             raise ValueError("Combined batch size exceeds 250 MB limit.")
         validate_upload_content(safe, ext, content)
+        stem, ext = split_filename_parts(safe)
         candidate = safe
         idx = 2
-        while candidate in existing_names:
-            p = Path(safe)
-            candidate = f"{p.stem}_{idx}{p.suffix}"
+        existing_lower = {n.lower() for n in existing_names}
+        while candidate.lower() in existing_lower:
+            candidate = f"{stem}_{idx}{ext}"
             idx += 1
         existing_names.add(candidate)
         dest = in_dir / candidate
@@ -430,8 +436,10 @@ async def run_protected_job(
             raise PermissionError("Session wiped.")
         sess["active_jobs"] += 1
 
-    job_id, job_dir = create_job_dir()
+    job_id = ""
+    job_dir: Path | None = None
     try:
+        job_id, job_dir = create_job_dir()
         saved = (
             await save_uploads(uploads, job_dir / "in", allowed_exts=allowed_exts, validator_fn=validator_fn)
             if uploads
@@ -485,10 +493,11 @@ async def run_protected_job(
         with runtime.sessions_lock:
             sess["active_jobs"] = max(0, sess.get("active_jobs", 1) - 1)
             sess["last_seen"] = time.time()
-        try:
-            await asyncio.shield(run_in_threadpool(secure_delete_dir, job_dir))
-        except BaseException:
-            secure_delete_dir(job_dir)
+        if job_dir is not None:
+            try:
+                await asyncio.shield(run_in_threadpool(secure_delete_dir, job_dir))
+            except BaseException:
+                secure_delete_dir(job_dir)
 
 
 async def api_convert(request):
@@ -636,6 +645,8 @@ async def api_expand(request):
 
         raw_scale = form.get("scale")
         custom_scale = float(raw_scale) if raw_scale not in (None, "", "null") else None
+        if custom_scale is not None and (not math.isfinite(custom_scale) or custom_scale <= 0):
+            return JSONResponse({"error": "Scale must be a finite number greater than 0."}, status_code=400)
         raw_q = form.get("quality")
         custom_q = int(raw_q) if raw_q not in (None, "", "null") else None
         raw_pdf_dpi = form.get("pdf_raster_dpi")
@@ -980,6 +991,7 @@ async def api_markdown(request):
             job_title=job_title,
             default_detail="to Markdown",
             vault_file_ids=vault_ids,
+            allowed_exts={".pdf", ".doc", ".docx"},
         )
         return JSONResponse(result)
     except RateLimitError as exc:
@@ -991,6 +1003,12 @@ async def api_markdown(request):
     except Exception as exc:
         print(f"[JOB_ERR] {exc}", flush=True)
         return JSONResponse({"error": "Processing failed."}, status_code=400)
+    finally:
+        if form is not None:
+            try:
+                await form.close()
+            except Exception:
+                pass
 
 
 def read_and_decrypt_session_file(sess: dict[str, Any], job_id: str, storage_key: str) -> tuple[str, bytes, bool]:
@@ -1076,6 +1094,8 @@ async def api_session_files_rename(request):
         return JSONResponse({"error": str(exc)}, status_code=401)
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object expected."}, status_code=400)
         job_id = str(body.get("job_id", "")).strip()
         storage_key = Path(str(body.get("download_url", ""))).name
         new_name = str(body.get("name", ""))
@@ -1113,6 +1133,8 @@ async def api_session_files_lock(request):
         return JSONResponse({"error": "Rate limit exceeded. Please wait a moment."}, status_code=429)
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object expected."}, status_code=400)
         job_id = str(body.get("job_id", "")).strip()
         storage_key = Path(str(body.get("download_url", ""))).name
         password = str(body.get("password", ""))
@@ -1164,6 +1186,8 @@ async def api_session_files_unlock(request):
         return JSONResponse({"error": "Rate limit exceeded. Please wait a moment."}, status_code=429)
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object expected."}, status_code=400)
         job_id = str(body.get("job_id", "")).strip()
         storage_key = Path(str(body.get("download_url", ""))).name
         password = str(body.get("password", ""))
@@ -1247,6 +1271,10 @@ async def api_session_unlock_upload(request):
             await uf.close()
         except Exception:
             pass
+        try:
+            await form.close()
+        except Exception:
+            pass
 
 
 async def api_download(request):
@@ -1318,7 +1346,7 @@ async def api_download(request):
                         raise FileNotFoundError("A bundled file was modified concurrently. Please retry download.")
                     saad = f"{sid}:{job_id}:{sk}".encode("utf-8")
                     spt = aesgcm.decrypt(snonce, sct, saad)
-                    if not sis_locked and sk.lower().endswith("_pages.zip") and zipfile.is_zipfile(io.BytesIO(spt)):
+                    if not sis_locked and re.search(r"_pages(?:_\d+)?\.zip$", sk.lower()) and zipfile.is_zipfile(io.BytesIO(spt)):
                         with zipfile.ZipFile(io.BytesIO(spt), "r") as inner_zf:
                             for member in inner_zf.infolist():
                                 if member.is_dir():

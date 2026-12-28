@@ -117,10 +117,10 @@ def _stage_inputs(inputs: list[Path], in_dir: Path) -> list[Path]:
         cand = safe
         idx = 2
         stem, ext = split_filename_parts(safe)
-        while cand in seen:
+        while cand.lower() in seen:
             cand = f"{stem}_{idx}{ext}"
             idx += 1
-        seen.add(cand)
+        seen.add(cand.lower())
         dst = in_dir / cand
         shutil.copy2(src, dst)
         staged.append(dst)
@@ -342,6 +342,7 @@ def cmd_compress(args: argparse.Namespace) -> dict[str, Any]:
     target_bytes = _parse_size_bytes(args.target) if args.target else None
     cmode = "target_size" if target_bytes is not None else "preset"
     quality = max(10, min(95, int(args.quality))) if args.quality is not None else None
+    preset = "custom" if (cmode == "preset" and quality is not None) else args.preset
     engine = _load_processing_engine()
     return _run_job(
         args,
@@ -351,7 +352,7 @@ def cmd_compress(args: argparse.Namespace) -> dict[str, Any]:
             jid,
             jdir,
             cmode,
-            args.preset,
+            preset,
             quality,
             args.max_dim,
             target_bytes,
@@ -365,6 +366,7 @@ def cmd_expand(args: argparse.Namespace) -> dict[str, Any]:
     target_bytes = _parse_size_bytes(args.target) if args.target else None
     emode = "exact_size" if target_bytes is not None else "preset"
     quality = max(60, min(100, int(args.quality))) if args.quality is not None else None
+    preset = "custom" if (emode == "preset" and (quality is not None or args.scale is not None)) else args.preset
     pdf_raster_dpi = max(150, min(400, int(args.pdf_raster_dpi))) if int(args.pdf_raster_dpi) > 0 else 0
     engine = _load_processing_engine()
     return _run_job(
@@ -375,7 +377,7 @@ def cmd_expand(args: argparse.Namespace) -> dict[str, Any]:
             jid,
             jdir,
             emode,
-            args.preset,
+            preset,
             args.scale,
             quality,
             pdf_raster_dpi,
@@ -523,10 +525,16 @@ def cmd_rename(args: argparse.Namespace) -> dict[str, Any]:
     src = _resolve_input_files([args.file])[0]
     new_name = safe_rename_preserving_ext(src.name, args.new_name)
     dst = src.parent / new_name
-    if dst.resolve() != src.resolve():
-        if dst.exists() and not args.overwrite:
-            raise CliError(f"Destination already exists: '{dst}'. Use --overwrite to replace it.")
-        src.replace(dst)
+    if dst.name != src.name:
+        if dst.resolve() == src.resolve():
+            # Case-only rename on Windows/case-insensitive filesystems requires a temp hop
+            tmp_hop = src.parent / f".ren_{os.urandom(6).hex()}_{new_name}"
+            src.replace(tmp_hop)
+            tmp_hop.replace(dst)
+        else:
+            if dst.exists() and not args.overwrite:
+                raise CliError(f"Destination already exists: '{dst}'. Use --overwrite to replace it.")
+            src.replace(dst)
     return {
         "ok": True,
         "command": "rename",
@@ -593,7 +601,7 @@ def cmd_sort(args: argparse.Namespace) -> dict[str, Any]:
         str(r.get("folder", "")).strip().lower()
         for r in getattr(ai_sorter, "_DOMAIN_RULES", [])
         if r.get("folder")
-    } | {"images & scans", "scans & images", "unsorted", "duplicates", "documents"}
+    } | {"images & scans", "scans & images", "unsorted", "duplicates", "documents", "archives"}
 
     def _is_sort_candidate(p: Path) -> bool:
         if not p.is_file():
@@ -724,7 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_md = sub.add_parser("markdown", help="Convert PDF/DOC/DOCX to clean Markdown with token savings.")
     p_md.add_argument("files", nargs="+", help="PDF/DOC/DOCX file(s).")
-    p_md.add_argument("--preset", choices=["clean", "compact", "raw"], default="clean")
+    p_md.add_argument("--preset", choices=["clean", "compact", "preserve", "raw"], default="clean")
     p_md.add_argument("--tokenizer", default="o200k_base")
     p_md.add_argument("--combine", action="store_true")
     _add_common_output_args(p_md)

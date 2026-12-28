@@ -6,6 +6,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -138,19 +139,36 @@ async def api_vault_upload_files(request):
         target_folder_id = str(form.get("folder_id", "") or "").strip() or None
         new_folder_name = str(form.get("new_folder_name", "") or "").strip() or None
         auto_sort = str(form.get("auto_sort", "true")).strip().lower() != "false"
-        source = str(form.get("source", "upload") or "upload").strip()[:32]
+        source = str(form.get("source", "upload") or "upload").strip().lower()[:32]
+        if source in {"protected", "unlocked"} or source not in {
+            "upload", "tool", "scan", "camera", "scanner", "markdown", "history", "local", "import", "cli"
+        }:
+            source = "upload"
 
         folders_cache = await run_in_threadpool(runtime.vault_service.list_folders, user["id"])
         results: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
         try:
             for uf in uploads:
-                content = await uf.read()
+                chunks: list[bytes] = []
+                total_len = 0
+                exceeded = False
+                while True:
+                    chunk = await uf.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_len += len(chunk)
+                    if total_len > MAX_VAULT_FILE_BYTES:
+                        exceeded = True
+                        break
+                    chunks.append(chunk)
                 fname = uf.filename or "file"
-                if len(content) > MAX_VAULT_FILE_BYTES:
-                    del content
+                if exceeded:
+                    chunks.clear()
                     errors.append({"file": fname, "error": f"Exceeds {MAX_VAULT_FILE_BYTES // (1024 * 1024)} MB Vault limit."})
                     continue
+                content = b"".join(chunks)
+                chunks.clear()
                 try:
                     safe_fn = sanitize_filename(fname)
                     await run_in_threadpool(
@@ -204,7 +222,11 @@ async def api_vault_from_retained(request):
         folder_id = str(body.get("folder_id", "") or "").strip() or None
         new_folder_name = str(body.get("new_folder_name", "") or "").strip() or None
         auto_sort = bool(body.get("auto_sort", not folder_id and not new_folder_name))
-        source = str(body.get("source", "tool") or "tool").strip()[:32]
+        source = str(body.get("source", "tool") or "tool").strip().lower()[:32]
+        if source in {"protected", "unlocked"} or source not in {
+            "upload", "tool", "scan", "camera", "scanner", "markdown", "history", "local", "import", "cli"
+        }:
+            source = "tool"
         fname, pt = await run_in_threadpool(runtime.auth_service.decrypt_retained_file, user["id"], retained_id)
         res = await run_in_threadpool(
             lambda: runtime.vault_service.ingest_file(
@@ -272,6 +294,18 @@ async def api_vault_update_file(request):
     file_id = request.path_params["file_id"]
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object expected."}, status_code=400)
+        starred_val: bool | None = None
+        if "starred" in body and body["starred"] is not None:
+            if not isinstance(body["starred"], bool):
+                return JSONResponse({"error": "'starred' must be a boolean."}, status_code=400)
+            starred_val = body["starred"]
+        trashed_val: bool | None = None
+        if "trashed" in body and body["trashed"] is not None:
+            if not isinstance(body["trashed"], bool):
+                return JSONResponse({"error": "'trashed' must be a boolean."}, status_code=400)
+            trashed_val = body["trashed"]
         updated = await run_in_threadpool(
             lambda: runtime.vault_service.update_file(
                 user["id"],
@@ -279,8 +313,8 @@ async def api_vault_update_file(request):
                 name=body.get("name") if "name" in body else None,
                 folder_id=body.get("folder_id") if "folder_id" in body else "__UNCHANGED__",
                 new_folder_name=body.get("new_folder_name") if "new_folder_name" in body else None,
-                starred=bool(body["starred"]) if "starred" in body else None,
-                trashed=bool(body["trashed"]) if "trashed" in body else None,
+                starred=starred_val,
+                trashed=trashed_val,
                 restore_duplicate=bool(body.get("restore_duplicate", False)),
             )
         )
@@ -553,10 +587,19 @@ async def api_vault_zip(request):
     tmp_dir: Path | None = None
     try:
         body = await request.json()
-        file_ids = body.get("file_ids") if isinstance(body.get("file_ids"), list) else None
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "JSON object expected."}, status_code=400)
+        raw_fids = body.get("file_ids")
+        if raw_fids is not None:
+            if not isinstance(raw_fids, list) or not all(isinstance(x, str) and x.strip() for x in raw_fids):
+                return JSONResponse({"error": "'file_ids' must be a list of non-empty strings."}, status_code=400)
+            file_ids = [x.strip() for x in raw_fids]
+        else:
+            file_ids = None
         folder_id = str(body.get("folder_id", "") or "").strip() or None
         zip_name = str(body.get("zip_name", "vault_files"))
-        tmp_dir = Path(tempfile.mkdtemp(prefix="lfc_vzip_"))
+        runtime.jobs_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="lfc_vzip_", dir=str(runtime.jobs_dir)))
         zip_path = tmp_dir / "vault_export.zip"
         fname = await run_in_threadpool(
             lambda: runtime.vault_service.build_zip_to_path(
@@ -570,15 +613,12 @@ async def api_vault_zip(request):
         zip_size = zip_path.stat().st_size
 
         def _iter_zip():
-            try:
-                with open(zip_path, "rb") as f:
-                    while True:
-                        chunk = f.read(65536)
-                        if not chunk:
-                            break
-                        yield chunk
-            finally:
-                secure_delete_dir(tmp_dir)
+            with open(zip_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
 
         return StreamingResponse(
             _iter_zip(),
@@ -589,6 +629,7 @@ async def api_vault_zip(request):
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             },
+            background=BackgroundTask(secure_delete_dir, tmp_dir),
         )
     except VaultError as exc:
         if tmp_dir is not None:
@@ -604,6 +645,9 @@ async def api_vault_classify_local(request):
     user = await run_in_threadpool(vault_require_user, request)
     if not user:
         return JSONResponse({"error": "Sign in required."}, status_code=401)
+    client_ip = get_client_ip(request)
+    if not check_rate_limit(client_ip, "vault_classify", 60, 60.0):
+        return JSONResponse({"error": "Too many classification requests. Please wait a moment."}, status_code=429)
     try:
         body = await request.json()
         file_name = str(body.get("file_name", "file"))[:255]

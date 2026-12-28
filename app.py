@@ -529,6 +529,13 @@ async def _lifespan(app_instance):
         for sid in sids:
             _wipe_session(sid)
         wipe_all_jobs_on_disk()
+        vault_storage = getattr(runtime.vault_service, "storage", None)
+        s3_client = getattr(vault_storage, "s3_client", None)
+        if s3_client is not None and hasattr(s3_client, "close"):
+            try:
+                s3_client.close()
+            except Exception:
+                pass
         if runtime.db.backend == "postgres" and hasattr(runtime.db, "close_pool"):
             runtime.db.close_pool()
 

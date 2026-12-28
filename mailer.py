@@ -9,6 +9,7 @@ import ssl
 import urllib.error
 import urllib.request
 from email.message import EmailMessage
+from email.utils import parseaddr
 from typing import Callable
 
 
@@ -430,13 +431,16 @@ class EmailService:
 
     def _send_via_brevo(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
         api_key = os.environ.get("LFC_BREVO_API_KEY", "").strip()
-        sender_email = os.environ.get("LFC_EMAIL_FROM", "").strip()
-        sender_name = os.environ.get("LFC_EMAIL_FROM_NAME", "Local File Studio (No-Reply)").strip()
+        raw_sender = os.environ.get("LFC_EMAIL_FROM", "").strip()
+        parsed_name, parsed_addr = parseaddr(raw_sender)
+        sender_email = parsed_addr or raw_sender
+        sender_name = os.environ.get("LFC_EMAIL_FROM_NAME", "").strip() or parsed_name or "Local File Studio (No-Reply)"
+        _rn, reply_addr = parseaddr(self._no_reply_address())
         self._post_json(
             "https://api.brevo.com/v3/smtp/email",
             {
                 "sender": {"name": sender_name, "email": sender_email},
-                "replyTo": {"name": "No-Reply", "email": self._no_reply_address()},
+                "replyTo": {"name": "No-Reply", "email": reply_addr or self._no_reply_address()},
                 "to": [{"email": to_email}],
                 "subject": subject,
                 "textContent": text_body,
@@ -448,7 +452,10 @@ class EmailService:
 
     def _send_via_smtp(self, to_email: str, subject: str, text_body: str, html_body: str) -> None:
         host = os.environ.get("LFC_SMTP_HOST", "").strip()
-        port = int(os.environ.get("LFC_SMTP_PORT", "587").strip() or "587")
+        try:
+            port = int(os.environ.get("LFC_SMTP_PORT", "587").strip() or "587")
+        except ValueError as exc:
+            raise EmailConfigError("LFC_SMTP_PORT must be a valid integer port.") from exc
         user = os.environ.get("LFC_SMTP_USER", "").strip()
         password = os.environ.get("LFC_SMTP_PASS", "").strip()
         tls_mode = os.environ.get("LFC_SMTP_TLS", "starttls").strip().lower()

@@ -289,6 +289,8 @@ async def handle_register(req_or_app: Any, request: Any = None) -> Response:
         body = await req.json()
     except Exception:
         return _oauth_error_response("invalid_client_metadata", "Expected JSON body.", 400)
+    if not isinstance(body, dict):
+        return _oauth_error_response("invalid_client_metadata", "Expected JSON object.", 400)
 
     raw_uris = body.get("redirect_uris")
     if not isinstance(raw_uris, list) or not raw_uris or len(raw_uris) > 16:
@@ -316,6 +318,7 @@ async def handle_register(req_or_app: Any, request: Any = None) -> Response:
     now = time.time()
 
     def _insert() -> None:
+        runtime.db.init_schema()
         with runtime.db.connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) AS cnt FROM oauth_clients")
@@ -394,6 +397,8 @@ def _verify_client_secret(client_row: dict[str, Any], request: Any, form_data: d
         try:
             decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
             basic_id, provided = decoded.split(":", 1)
+            basic_id = urllib.parse.unquote_plus(basic_id)
+            provided = urllib.parse.unquote_plus(provided)
             if basic_id != str(client_row.get("client_id") or ""):
                 return False
         except Exception:
@@ -521,45 +526,142 @@ async def handle_authorize(req_or_app: Any, request: Any = None) -> Response:
         if state:
             deny_params["state"] = state
         resp = RedirectResponse(_append_query_params(redirect_uri, deny_params), status_code=302)
-        resp.delete_cookie(CSRF_COOKIE_NAME, path="/oauth/authorize")
+        resp.delete_cookie(CSRF_COOKIE_NAME, path="/oauth/authorize", samesite="lax", secure=is_https_request(req))
         return resp
 
-    email = str(form.get("email") or "").strip()
-    password = str(form.get("password") or "")
-    if not email or not password:
-        return _render_authorize_html(
-            client_name=ctx["client_name"],
-            redirect_host=parsed_ru.netloc,
-            csrf_token=csrf_tok,
-            error_msg="Enter both your file-lock email and password.",
-            prefill_email=email,
-            redirect_origin=redirect_origin,
+    challenge_id = str(form.get("challenge_id") or "").strip()
+    recovery_code = str(form.get("recovery_code") or "").strip()
+    totp_code = str(form.get("totp_code") or "").strip()
+
+    def _render_2fa_html(chal_id: str, rec_hint: str, err_msg: str = "") -> HTMLResponse:
+        safe_client = html.escape(str(ctx["client_name"]))
+        safe_host = html.escape(parsed_ru.netloc)
+        safe_csrf = html.escape(csrf_tok, quote=True)
+        safe_chal = html.escape(chal_id, quote=True)
+        safe_hint = html.escape(rec_hint, quote=True)
+        err_block = (
+            f'<div class="err" role="alert">{html.escape(err_msg)}</div>' if err_msg else ""
+        )
+        form_action_csp = f"'self' {redirect_origin}"
+        page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Verify 2FA — File Studio</title>
+<style>
+  body{{font-family:system-ui,-apple-system,Segoe UI,sans-serif;background:#f6f7f5;color:#1c2421;margin:0;padding:24px;display:flex;justify-content:center;align-items:center;min-height:100vh;box-sizing:border-box;}}
+  .card{{background:#fff;border:1px solid #e3e6e1;border-radius:16px;padding:28px;max-width:440px;width:100%;box-shadow:0 8px 28px rgba(28,36,33,.06);}}
+  h1{{font-size:1.2rem;margin:0 0 8px;}} p{{font-size:.9rem;color:#5a6660;line-height:1.45;margin:0 0 14px;}}
+  label{{display:block;font-size:.82rem;font-weight:600;margin:12px 0 5px;}}
+  input[type=text]{{width:100%;padding:10px 12px;border:1px solid #d2d8d3;border-radius:9px;font-size:1rem;letter-spacing:.2em;box-sizing:border-box;}}
+  .err{{background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;padding:10px 12px;border-radius:9px;font-size:.84rem;margin:12px 0;}}
+  .btns{{display:flex;gap:10px;margin-top:18px;}}
+  button{{flex:1;padding:11px 14px;border-radius:9px;font-weight:600;cursor:pointer;border:1px solid transparent;font-size:.9rem;}}
+  .primary{{background:#2e6f5e;color:#fff;}} .ghost{{background:#fff;border-color:#d2d8d3;color:#1c2421;}}
+</style></head><body><div class="card">
+  <h1>Two-factor verification</h1>
+  <p>Authorizing <strong>{safe_client}</strong> ({safe_host}). Enter both the 6-digit code sent to <strong>{safe_hint}</strong> and the live code from your authenticator app.</p>
+  {err_block}
+  <form method="POST" action="/oauth/authorize" autocomplete="off">
+    <input type="hidden" name="csrf" value="{safe_csrf}" />
+    <input type="hidden" name="challenge_id" value="{safe_chal}" />
+    <input type="hidden" name="recovery_hint" value="{safe_hint}" />
+    <label for="recovery_code">Recovery email code</label>
+    <input id="recovery_code" name="recovery_code" type="text" inputmode="numeric" maxlength="6" placeholder="123456" required />
+    <label for="totp_code">Authenticator app code</label>
+    <input id="totp_code" name="totp_code" type="text" inputmode="numeric" maxlength="6" placeholder="123456" required />
+    <div class="btns">
+      <button class="ghost" type="submit" name="action" value="deny" formnovalidate>Cancel</button>
+      <button class="primary" type="submit" name="action" value="approve">Verify &amp; Authorize</button>
+    </div>
+  </form>
+</div></body></html>"""
+        return HTMLResponse(
+            page,
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": (
+                    f"default-src 'none'; style-src 'unsafe-inline'; "
+                    f"form-action {form_action_csp}; frame-ancestors 'none'; base-uri 'none'"
+                ),
+            },
         )
 
-    norm_email = email.lower()
-    if not check_rate_limit(norm_email, "oauth_authorize_email", 10, 300.0):
-        return _render_authorize_html(
-            client_name=ctx["client_name"],
-            redirect_host=parsed_ru.netloc,
-            csrf_token=csrf_tok,
-            error_msg="Too many sign-in attempts for this account. Please wait a few minutes.",
-            prefill_email=email,
-            redirect_origin=redirect_origin,
-        )
+    if challenge_id:
+        rec_hint = str(form.get("recovery_hint") or "your recovery email").strip()
+        if not check_rate_limit(challenge_id, "oauth_authorize_2fa_chal", 10, 300.0):
+            return _render_2fa_html(challenge_id, rec_hint, "Too many attempts for this verification session.")
+        try:
+            user_obj, _sess_tok, _dev_tok = await run_in_threadpool(
+                lambda: runtime.auth_service.complete_login_2fa(
+                    challenge_id,
+                    recovery_code,
+                    totp_code,
+                    trust_device=False,
+                )
+            )
+        except AuthError as exc:
+            return _render_2fa_html(challenge_id, rec_hint, exc.message)
+    else:
+        email = str(form.get("email") or "").strip()
+        password = str(form.get("password") or "")
+        if not email or not password:
+            return _render_authorize_html(
+                client_name=ctx["client_name"],
+                redirect_host=parsed_ru.netloc,
+                csrf_token=csrf_tok,
+                error_msg="Enter both your file-lock email and password.",
+                prefill_email=email,
+                redirect_origin=redirect_origin,
+            )
 
-    try:
-        user_obj, _session_tok = await run_in_threadpool(
-            lambda: runtime.auth_service.authenticate_login(email, password, issue_session=False)
-        )
-    except AuthError as exc:
-        return _render_authorize_html(
-            client_name=ctx["client_name"],
-            redirect_host=parsed_ru.netloc,
-            csrf_token=csrf_tok,
-            error_msg=exc.message,
-            prefill_email=email,
-            redirect_origin=redirect_origin,
-        )
+        norm_email = email.lower()
+        if not check_rate_limit(norm_email, "oauth_authorize_email", 10, 300.0):
+            return _render_authorize_html(
+                client_name=ctx["client_name"],
+                redirect_host=parsed_ru.netloc,
+                csrf_token=csrf_tok,
+                error_msg="Too many sign-in attempts for this account. Please wait a few minutes.",
+                prefill_email=email,
+                redirect_origin=redirect_origin,
+            )
+
+        try:
+            step1 = await run_in_threadpool(
+                lambda: runtime.auth_service.login_step1(
+                    email,
+                    password,
+                    trusted_device_token="",
+                    active_session_token="",
+                )
+            )
+        except AuthError as exc:
+            return _render_authorize_html(
+                client_name=ctx["client_name"],
+                redirect_host=parsed_ru.netloc,
+                csrf_token=csrf_tok,
+                error_msg=exc.message,
+                prefill_email=email,
+                redirect_origin=redirect_origin,
+            )
+        except Exception:
+            return _render_authorize_html(
+                client_name=ctx["client_name"],
+                redirect_host=parsed_ru.netloc,
+                csrf_token=csrf_tok,
+                error_msg="Could not complete sign-in verification. Please try again.",
+                prefill_email=email,
+                redirect_origin=redirect_origin,
+            )
+
+        if step1.get("requires_2fa"):
+            return _render_2fa_html(
+                str(step1.get("challenge_id") or ""),
+                str(step1.get("recovery_email_hint") or "your recovery email"),
+            )
+        user_obj = step1["user"]
 
     raw_code = f"lfc_code_{secrets.token_urlsafe(32)}"
     code_hash = _sha256_hex(raw_code)
@@ -593,7 +695,7 @@ async def handle_authorize(req_or_app: Any, request: Any = None) -> Response:
         _append_query_params(redirect_uri, ok_params),
         status_code=302,
     )
-    resp.delete_cookie(CSRF_COOKIE_NAME, path="/oauth/authorize")
+    resp.delete_cookie(CSRF_COOKIE_NAME, path="/oauth/authorize", samesite="lax", secure=is_https_request(req))
     return resp
 
 
@@ -611,12 +713,12 @@ async def handle_token(req_or_app: Any, request: Any = None) -> Response:
     if "application/json" in ctype:
         try:
             body = await req.json()
-            params = {str(k): str(v) for k, v in body.items()} if isinstance(body, dict) else {}
+            params = {str(k): ("" if v is None else str(v)) for k, v in body.items()} if isinstance(body, dict) else {}
         except Exception:
             return _oauth_error_response("invalid_request", "Invalid JSON body.", 400)
     else:
         form = await req.form()
-        params = {str(k): str(v) for k, v in form.items()}
+        params = {str(k): ("" if v is None else str(v)) for k, v in form.items()}
 
     grant_type = params.get("grant_type", "").strip()
     client_id = params.get("client_id", "").strip()
@@ -624,7 +726,7 @@ async def handle_token(req_or_app: Any, request: Any = None) -> Response:
     if auth_hdr.lower().startswith("basic "):
         try:
             decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8")
-            basic_cid = decoded.split(":", 1)[0]
+            basic_cid = urllib.parse.unquote_plus(decoded.split(":", 1)[0])
             if client_id and client_id != basic_cid:
                 return _oauth_error_response("invalid_client", "Conflicting client_id in request.", 401)
             client_id = basic_cid
@@ -647,6 +749,7 @@ async def handle_token(req_or_app: Any, request: Any = None) -> Response:
         code_hash = _sha256_hex(raw_code)
 
         def _exchange() -> tuple[dict[str, Any] | None, str]:
+            runtime.db.init_schema()
             with runtime.db.connection() as conn:
                 cur = conn.cursor()
                 cur.execute(
@@ -681,6 +784,11 @@ async def handle_token(req_or_app: Any, request: Any = None) -> Response:
                 if not _is_valid_resource(req, str(row.get("resource") or "")):
                     cur.close()
                     return None, "Invalid authorization resource indicator."
+                req_resource = params.get("resource", "").strip()
+                stored_resource = str(row.get("resource") or "").strip()
+                if req_resource and stored_resource and req_resource.rstrip("/").lower() != stored_resource.rstrip("/").lower():
+                    cur.close()
+                    return None, "resource indicator mismatch."
 
                 # Check active token cap BEFORE consuming code
                 cur.execute(
@@ -765,6 +873,7 @@ async def handle_token(req_or_app: Any, request: Any = None) -> Response:
         def _refresh() -> tuple[dict[str, Any] | None, str]:
             revoked_user_id = ""
             revoked_mcp_id = ""
+            runtime.db.init_schema()
             with runtime.db.connection() as conn:
                 cur = conn.cursor()
                 cur.execute(

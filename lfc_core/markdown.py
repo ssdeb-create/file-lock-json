@@ -24,7 +24,7 @@ def count_tokens_standard(text: str, encoding_name: str = "o200k_base") -> tuple
         enc = tiktoken.get_encoding(enc_name)
         return len(enc.encode(text)), f"tiktoken · {enc_name}", True
     except Exception:
-        utf8_len = len(text.encode("utf-8"))
+        utf8_len = len(text.encode("utf-8", errors="replace"))
         words = len(text.split())
         approx = max(words, int(round(utf8_len / 4.0)))
         return approx, f"Estimated · {enc_name} (~4 chars/token)", False
@@ -160,7 +160,7 @@ def extract_docx_to_markdown(docx_path: Path, preset: str) -> tuple[str, str, in
                     elif val == "subtitle":
                         heading_level = 2
                     else:
-                        m = re.match(r"heading(\d)", val)
+                        m = re.match(r"heading\s*(\d)", val)
                         if m:
                             heading_level = max(1, min(6, int(m.group(1))))
                 if ppr.find(f"{{{W_NS}}}numPr") is not None:
@@ -178,7 +178,7 @@ def extract_docx_to_markdown(docx_path: Path, preset: str) -> tuple[str, str, in
             for tr in child.findall(f"{{{W_NS}}}tr"):
                 row_cells: list[str] = []
                 for tc in tr.findall(f"{{{W_NS}}}tc"):
-                    cell_txts = ["".join(n.text or "" for n in p.iter(f"{{{W_NS}}}t")) for p in tc.findall(f"{{{W_NS}}}p")]
+                    cell_txts = ["".join(n.text or "" for n in p.iter(f"{{{W_NS}}}t")) for p in tc.iter(f"{{{W_NS}}}p")]
                     joined = " ".join(x.strip() for x in cell_txts if x.strip())
                     row_cells.append(joined)
                 if any(row_cells):
@@ -353,7 +353,7 @@ def markdown_sync(
                     n += 1
                 out_name = f"{stem_s}_{n}.md"
             out_path = out_dir / out_name
-            out_path.write_text(md_txt + "\n", encoding="utf-8")
+            out_path.write_text(md_txt + "\n", encoding="utf-8", errors="replace")
             orig_tok, standard_label, exact_tokenizer = count_tokens_standard(raw_txt, tokenizer_name)
             md_tok, _, _ = count_tokens_standard(md_txt, tokenizer_name)
             saved_tok = max(0, orig_tok - md_tok)
@@ -374,7 +374,7 @@ def markdown_sync(
     if combine and len(saved) > 1:
         out_name = "combined_document.md"
         out_path = out_dir / out_name
-        out_path.write_text(combined_md + "\n", encoding="utf-8")
+        out_path.write_text(combined_md + "\n", encoding="utf-8", errors="replace")
         orig_tok, standard_label, exact_tokenizer = count_tokens_standard(combined_raw, tokenizer_name)
         md_tok, _, _ = count_tokens_standard(combined_md, tokenizer_name)
         saved_tok = max(0, orig_tok - md_tok)

@@ -55,7 +55,10 @@ def parse_size_bytes(raw: str, *, min_bytes: int = 1024) -> int:
     }
     if unit not in mult_map:
         raise ValueError(f"Unsupported size unit '{unit}'. Use B, KB, or MB.")
-    return max(min_bytes, int(round(num * mult_map[unit])))
+    scaled = num * mult_map[unit]
+    if not math.isfinite(scaled) or scaled <= 0:
+        raise ValueError("Size must be a finite value greater than 0.")
+    return max(min_bytes, int(round(scaled)))
 
 
 def make_zip(files: list[Path], zip_path: Path) -> Path:
@@ -63,13 +66,13 @@ def make_zip(files: list[Path], zip_path: Path) -> Path:
         used_names: set[str] = set()
         for fp in files:
             arcname = fp.name
-            if arcname in used_names:
+            if arcname.lower() in used_names:
                 stem, suf = fp.stem, fp.suffix
                 i = 2
-                while f"{stem}_{i}{suf}" in used_names:
+                while f"{stem}_{i}{suf}".lower() in used_names:
                     i += 1
                 arcname = f"{stem}_{i}{suf}"
-            used_names.add(arcname)
+            used_names.add(arcname.lower())
             zf.write(fp, arcname=arcname)
     return zip_path
 

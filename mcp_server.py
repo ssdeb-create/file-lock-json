@@ -60,10 +60,15 @@ def _check_tree_no_symlink_escape(root_dir: str, *, recursive: bool = True) -> N
     if root.is_dir():
         it = root.rglob("*") if recursive else root.iterdir()
         for item in it:
-            if item.is_symlink():
-                resolved = item.resolve()
+            is_link = item.is_symlink()
+            is_junc = bool(getattr(item, "is_junction", lambda: False)())
+            if is_link or is_junc:
+                try:
+                    resolved = item.resolve(strict=False)
+                except OSError as exc:
+                    raise ValueError(f"Blocked unresolvable link: '{item}'.") from exc
                 if not any(resolved == b or b in resolved.parents for b in allowed):
-                    raise ValueError(f"Blocked symlink pointing outside allowed directories: '{item}'.")
+                    raise ValueError(f"Blocked link pointing outside allowed directories: '{item}'.")
 
 
 def _check_paths_allowed(paths: list[str] | None, out: str | None = None) -> None:

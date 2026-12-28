@@ -54,6 +54,8 @@ def libreoffice_convert(src_path: Path, out_path: Path, target_fmt: str) -> None
             f"Converting .{src_path.suffix.lstrip('.')} to .{target_fmt} requires Microsoft Word (Windows) or LibreOffice (Linux/macOS)."
         )
     lo_profile = Path(tempfile.mkdtemp(prefix="lfc_lo_"))
+    lo_out = lo_profile / "out"
+    lo_out.mkdir(parents=True, exist_ok=True)
     try:
         res = subprocess.run(
             [
@@ -65,7 +67,7 @@ def libreoffice_convert(src_path: Path, out_path: Path, target_fmt: str) -> None
                 "--convert-to",
                 target_fmt.lower(),
                 "--outdir",
-                str(out_path.parent),
+                str(lo_out),
                 str(src_path),
             ],
             capture_output=True,
@@ -73,15 +75,19 @@ def libreoffice_convert(src_path: Path, out_path: Path, target_fmt: str) -> None
             timeout=90,
             check=False,
         )
+        if res.returncode != 0:
+            raise RuntimeError(f"Document conversion failed ({res.returncode}).")
+        produced = lo_out / f"{src_path.stem}.{target_fmt.lower()}"
+        if not produced.is_file():
+            matches = list(lo_out.glob(f"*.{target_fmt.lower()}"))
+            if len(matches) == 1:
+                produced = matches[0]
+            else:
+                raise RuntimeError("Document conversion produced no output file.")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(produced), str(out_path))
     finally:
         secure_delete_dir(lo_profile)
-    if res.returncode != 0:
-        raise RuntimeError(f"Document conversion failed ({res.returncode}).")
-    produced = out_path.parent / f"{src_path.stem}.{target_fmt.lower()}"
-    if not produced.is_file():
-        raise RuntimeError("Document conversion produced no output file.")
-    if produced.resolve() != out_path.resolve():
-        shutil.move(str(produced), str(out_path))
 
 
 def w_tag(name: str) -> str:
@@ -114,7 +120,8 @@ def ooxml_add_image_paragraph(
             im_norm.convert("RGB").save(out_buf, format="JPEG", quality=90)
             file_ext, mime = "jpg", "image/jpeg"
         else:
-            im_norm.convert("RGBA" if "A" in im_norm.getbands() else "RGB").save(out_buf, format="PNG")
+            rgba = im_norm.convert("RGBA") if (im_norm.mode in ("RGBA", "LA") or (im_norm.mode == "P" and "transparency" in im_norm.info)) else im_norm.convert("RGB")
+            rgba.save(out_buf, format="PNG")
             file_ext, mime = "png", "image/png"
         clean_bytes = out_buf.getvalue()
 
@@ -231,7 +238,8 @@ def build_docx_from_images(image_paths: list[Path], out_docx: Path) -> None:
                 im.convert("RGB").save(buf, format="JPEG", quality=92)
                 enc_ext = "jpg"
             else:
-                im.convert("RGBA" if "A" in im.getbands() else "RGB").save(buf, format="PNG")
+                rgba = im.convert("RGBA") if (im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)) else im.convert("RGB")
+                rgba.save(buf, format="PNG")
                 enc_ext = "png"
             img_counter = ooxml_add_image_paragraph(
                 body_el,
@@ -258,6 +266,8 @@ def merge_docx_files(docx_paths: list[Path], out_docx: Path, *, page_break: bool
 
     archive_files: dict[str, bytes] = {}
     with zipfile.ZipFile(docx_paths[0], "r") as z0:
+        if "word/document.xml" not in z0.namelist():
+            raise ValueError(f"DOCX file '{docx_paths[0].name}' is missing word/document.xml.")
         for info in z0.infolist():
             if not info.is_dir():
                 archive_files[info.filename] = z0.read(info.filename)
@@ -300,7 +310,16 @@ def merge_docx_files(docx_paths: list[Path], out_docx: Path, *, page_break: bool
         "gif": "image/gif",
         "webp": "image/webp",
         "bmp": "image/bmp",
+        "svg": "image/svg+xml",
+        "emf": "image/x-emf",
+        "wmf": "image/x-wmf",
     }
+    max_docpr_id = 1
+    for dp in base_doc.iter():
+        if dp.tag in (f"{{{WP_NS}}}docPr", f"{{{PIC_NS}}}cNvPr"):
+            raw_id = dp.get("id", "")
+            if raw_id.isascii() and raw_id.isdigit():
+                max_docpr_id = max(max_docpr_id, int(raw_id))
 
     for idx, src_docx in enumerate(docx_paths[1:], start=2):
         if page_break:
@@ -309,6 +328,8 @@ def merge_docx_files(docx_paths: list[Path], out_docx: Path, *, page_break: bool
             etree.SubElement(r_brk, w_tag("br"), {f"{{{W_NS}}}type": "page"})
 
         with zipfile.ZipFile(src_docx, "r") as zn:
+            if "word/document.xml" not in zn.namelist():
+                raise ValueError(f"DOCX file '{src_docx.name}' is missing word/document.xml.")
             src_doc = etree.fromstring(zn.read("word/document.xml"), parser=safe_parser)
             src_body = src_doc.find(f"{{{W_NS}}}body")
             if src_body is None:
@@ -324,10 +345,6 @@ def merge_docx_files(docx_paths: list[Path], out_docx: Path, *, page_break: bool
                     target_mode = rel_el.get("TargetMode", "")
                     if not old_rid:
                         continue
-                    max_rid_num += 1
-                    new_rid = f"rId{max_rid_num}"
-                    rid_map[old_rid] = new_rid
-                    new_target = target
                     rel_type_l = rel_type.lower()
                     is_media_rel = (
                         rel_type_l.endswith("/image")
@@ -336,6 +353,9 @@ def merge_docx_files(docx_paths: list[Path], out_docx: Path, *, page_break: bool
                     if is_media_rel and target and target_mode.lower() != "external" and not target.startswith("/"):
                         norm_zip_member = posixpath.normpath(posixpath.join("word", target))
                         if norm_zip_member.startswith("word/") and norm_zip_member in zn.namelist():
+                            max_rid_num += 1
+                            new_rid = f"rId{max_rid_num}"
+                            rid_map[old_rid] = new_rid
                             m_bytes = zn.read(norm_zip_member)
                             base_name = Path(norm_zip_member).name
                             m_ext = Path(base_name).suffix.lower().lstrip(".")
@@ -346,7 +366,14 @@ def merge_docx_files(docx_paths: list[Path], out_docx: Path, *, page_break: bool
                             unique_member = f"word/media/m{idx}_{max_rid_num}_{base_name}"
                             archive_files[unique_member] = m_bytes
                             new_target = f"media/m{idx}_{max_rid_num}_{base_name}"
-                    elif target_mode.lower() != "external":
+                        else:
+                            continue
+                    elif target_mode.lower() == "external":
+                        max_rid_num += 1
+                        new_rid = f"rId{max_rid_num}"
+                        rid_map[old_rid] = new_rid
+                        new_target = target
+                    else:
                         # Skip duplicate singleton package parts (styles, settings, fontTable, theme, numbering, etc.)
                         continue
                     attribs = {"Id": new_rid, "Type": rel_type, "Target": new_target}
@@ -357,8 +384,11 @@ def merge_docx_files(docx_paths: list[Path], out_docx: Path, *, page_break: bool
             for child in list(src_body):
                 if child.tag == w_tag("sectPr"):
                     continue
-                if rid_map:
-                    for el in child.iter():
+                for el in child.iter():
+                    if el.tag in (f"{{{WP_NS}}}docPr", f"{{{PIC_NS}}}cNvPr"):
+                        max_docpr_id += 1
+                        el.set("id", str(max_docpr_id))
+                    if rid_map:
                         for ak, av in list(el.attrib.items()):
                             if ak.startswith(f"{{{R_NS}}}") and av in rid_map:
                                 el.set(ak, rid_map[av])
@@ -427,7 +457,19 @@ def images_to_word(image_paths: list[Path], out_path: Path, target_fmt: str, wor
     run_word_com(_job)
 
 
+def _is_encrypted_ole_doc(src_path: Path) -> bool:
+    try:
+        head = src_path.read_bytes()[:65536]
+        if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+            return b"EncryptedPackage" in head or b"StrongEncryption" in head or b"EncryptionInfo" in head
+    except OSError:
+        pass
+    return False
+
+
 def word_to_word_or_pdf(src_path: Path, out_path: Path, target_fmt: str) -> None:
+    if _is_encrypted_ole_doc(src_path):
+        raise ValueError("Password-protected Word documents cannot be converted; please unlock first.")
     if not runtime.has_win32_word:
         libreoffice_convert(src_path, out_path, target_fmt)
         return
@@ -435,7 +477,9 @@ def word_to_word_or_pdf(src_path: Path, out_path: Path, target_fmt: str) -> None
     fmt_code = fmt_map[target_fmt.lower()]
 
     def _job(word):
-        doc = word.Documents.Open(str(src_path), ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False)
+        doc = word.Documents.Open(
+            str(src_path), ConfirmConversions=False, ReadOnly=True, AddToRecentFiles=False, PasswordDocument=""
+        )
         try:
             doc.SaveAs2(str(out_path), FileFormat=fmt_code)
         finally:
@@ -703,6 +747,23 @@ def expand_doc_via_word(
     if orig_size == target_bytes:
         shutil.copy2(src_doc, out_doc)
         return orig_size, f"Already exact size ({fmt_kb(target_bytes)})"
+
+    if not runtime.has_win32_word:
+        tmp_dir = work_dir or out_doc.parent
+        tmp_docx = tmp_dir / f"_{src_doc.stem}_lo_exp.docx"
+        tmp_docx_exp = tmp_dir / f"_{src_doc.stem}_lo_exp_out.docx"
+        libreoffice_convert(src_doc, tmp_docx, "docx")
+        build_docx_exact_size(tmp_docx, tmp_docx_exp, target_bytes=max(orig_size + 64, target_bytes), upscale_media=True, work_dir=tmp_dir)
+        libreoffice_convert(tmp_docx_exp, out_doc, "doc")
+        raw = out_doc.read_bytes()
+        if len(raw) < target_bytes:
+            raw = raw + (b"\x00" * (target_bytes - len(raw)))
+            out_doc.write_bytes(raw)
+        elif len(raw) > target_bytes and orig_size < target_bytes:
+            src_raw = src_doc.read_bytes()
+            out_doc.write_bytes(src_raw + (b"\x00" * (target_bytes - len(src_raw))))
+        final_sz = out_doc.stat().st_size
+        return final_sz, f"Expanded DOC via LibreOffice ({fmt_kb(final_sz)})"
 
     tmp_dir = work_dir or out_doc.parent
     uid = uuid.uuid4().hex[:6]

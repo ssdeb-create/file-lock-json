@@ -35,17 +35,34 @@ class FileLockError(Exception):
         self.code = code
 
 
+_WIN_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+MAX_PDF_PASSWORD_LEN = 40
+
+
+def _avoid_reserved_stem(stem: str) -> str:
+    clean = (stem or "file").rstrip(" .") or "file"
+    if clean.upper() in _WIN_RESERVED_NAMES:
+        return f"_{clean}"
+    return clean
+
+
 def sanitize_filename(name: str) -> str:
     base = Path(str(name or "file").replace("\\", "/")).name
     cleaned = re.sub(r"[^A-Za-z0-9._ -]", "_", base).strip(" .")
     if not cleaned:
         return "file"
-    # Collapse repeated spaces or underscores only at edges; limit length while preserving suffix
     if len(cleaned) > 190:
         stem, ext = split_filename_parts(cleaned)
+        if len(ext) > 64:
+            ext = ext[-64:]
         max_stem = max(1, 190 - len(ext))
         cleaned = f"{stem[:max_stem].rstrip(' .') or 'file'}{ext}"
     stem, ext = split_filename_parts(cleaned)
+    stem = _avoid_reserved_stem(stem)
     return f"{stem}{ext}"
 
 
@@ -106,7 +123,7 @@ def safe_rename_preserving_ext(current_name: str, requested_name: str) -> str:
         raise FileLockError("Enter a valid file name (letters, numbers, spaces, -, _).", status_code=400, code="invalid_filename")
 
     max_stem = max(1, 190 - len(orig_ext))
-    stem_clean = stem_clean[:max_stem].rstrip(" .") or "file"
+    stem_clean = _avoid_reserved_stem(stem_clean[:max_stem].rstrip(" .") or "file")
     return f"{stem_clean}{orig_ext}"
 
 
@@ -226,6 +243,12 @@ def lock_file_bytes(
         raise FileLockError("This file is already password-locked.", status_code=400, code="already_locked")
 
     if is_pdf_filename_or_bytes(safe_name, data):
+        if len(pw) > MAX_PDF_PASSWORD_LEN:
+            raise FileLockError(
+                f"PDF passwords must not exceed {MAX_PDF_PASSWORD_LEN} characters for broad PDF viewer compatibility.",
+                status_code=400,
+                code="weak_lock_password",
+            )
         try:
             doc = pymupdf.open(stream=data, filetype="pdf")
         except Exception as exc:
@@ -233,10 +256,11 @@ def lock_file_bytes(
         try:
             if doc.is_encrypted:
                 raise FileLockError("This PDF is already password-protected.", status_code=400, code="already_locked")
+            owner_pw = secrets.token_urlsafe(24)
             out_bytes = doc.tobytes(
                 encryption=pymupdf.PDF_ENCRYPT_AES_256,
                 user_pw=pw,
-                owner_pw=pw + secrets.token_hex(8),
+                owner_pw=owner_pw,
                 permissions=pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_COPY | pymupdf.PDF_PERM_ACCESSIBILITY,
                 garbage=3,
                 deflate=True,

@@ -73,6 +73,9 @@ async def ws_ticket(websocket: WebSocket):
     try:
         raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=10.0)
         auth = json.loads(raw_auth)
+        if not isinstance(auth, dict):
+            await websocket.close(code=1008)
+            return
         sid = str(auth.get("session_id", "")).strip()
         tok = str(auth.get("session_token", "")).strip()
         if not sid or not tok:
@@ -111,7 +114,14 @@ async def ws_ticket(websocket: WebSocket):
                 if should_close_wiped:
                     await websocket.close(code=1000)
                     return
-                if "ping" in msg_raw:
+                is_ping = msg_raw.strip().lower() == "ping"
+                if not is_ping and msg_raw.lstrip().startswith("{"):
+                    try:
+                        parsed_msg = json.loads(msg_raw)
+                        is_ping = isinstance(parsed_msg, dict) and str(parsed_msg.get("type", "")).lower() == "ping"
+                    except Exception:
+                        is_ping = False
+                if is_ping:
                     await websocket.send_json({"type": "pong", "ticket_id": sid, "status": "LIVE"})
             except asyncio.TimeoutError:
                 should_close_wiped = False

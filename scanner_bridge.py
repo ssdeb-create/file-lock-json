@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -127,8 +128,8 @@ def normalize_escl_base_url(raw_url: str, *, allow_loopback: bool = True) -> str
         raise ValueError("Scanner URL is missing a hostname or IP address.")
     if parsed.username or parsed.password:
         raise ValueError("Credentials inside scanner URLs are not supported.")
-    host_l = parsed.hostname.lower()
-    if host_l == "169.254.169.254" or host_l == "metadata.google.internal":
+    host_l = parsed.hostname.lower().rstrip(".")
+    if host_l in ("169.254.169.254", "169.254.170.2", "metadata.google.internal"):
         raise ValueError("Cloud metadata hosts are blocked.")
     try:
         ip_obj = ipaddress.ip_address(host_l)
@@ -136,8 +137,10 @@ def normalize_escl_base_url(raw_url: str, *, allow_loopback: bool = True) -> str
             ip_obj = ip_obj.ipv4_mapped
         if ip_obj.is_unspecified or ip_obj.is_multicast:
             raise ValueError("Invalid scanner IP address.")
-        if str(ip_obj) == "169.254.169.254":
-            raise ValueError("Cloud metadata IP is blocked.")
+        if str(ip_obj) in ("169.254.169.254", "169.254.170.2") or (
+            not allow_loopback and ip_obj in ipaddress.ip_network("169.254.0.0/16")
+        ):
+            raise ValueError("Cloud metadata / link-local metadata IP is blocked.")
         if not allow_loopback and ip_obj.is_loopback:
             raise ValueError("Loopback scanner addresses are blocked over browser requests.")
         if not allow_loopback and not (ip_obj.is_private or ip_obj.is_link_local):
@@ -148,6 +151,26 @@ def normalize_escl_base_url(raw_url: str, *, allow_loopback: bool = True) -> str
         if not allow_loopback:
             if host_l in ("localhost", "localhost.localdomain") or not host_l.endswith(".local"):
                 raise ValueError("Browser-triggered eSCL scans require a local LAN IP or .local mDNS scanner host.") from None
+            try:
+                infos = socket.getaddrinfo(host_l, None)
+            except OSError:
+                infos = []
+            for info in infos:
+                try:
+                    rip = ipaddress.ip_address(info[4][0])
+                    if isinstance(rip, ipaddress.IPv6Address) and rip.ipv4_mapped is not None:
+                        rip = rip.ipv4_mapped
+                    if (
+                        rip.is_loopback
+                        or rip.is_unspecified
+                        or rip.is_multicast
+                        or rip in ipaddress.ip_network("169.254.0.0/16")
+                        or not (rip.is_private or rip.is_link_local)
+                    ):
+                        raise ValueError("Scanner hostname resolved to a blocked address.")
+                except ValueError as vexc:
+                    if "blocked" in str(vexc).lower():
+                        raise
     path = parsed.path or ""
     # Strip trailing /eSCL or /eSCL/ScannerCapabilities if pasted directly
     path = re.sub(r"/eSCL(?:/ScannerCapabilities|/ScanJobs)?/?$", "", path, flags=re.IGNORECASE)
@@ -481,8 +504,11 @@ def scan_sane_pages(
             "--format=png",
         ]
         if want_adf:
-            cmd.extend(["--batch=" + out_pattern, "--batch-count=" + str(page_limit)])
+            cmd.extend(["--source", "ADF", "--batch=" + out_pattern, "--batch-count=" + str(page_limit)])
             proc = subprocess.run(cmd, capture_output=True, timeout=180, shell=False)
+            if proc.returncode != 0 and b"option" in (proc.stderr or b"").lower():
+                cmd_fallback = [c for c in cmd if c not in ("--source", "ADF")]
+                proc = subprocess.run(cmd_fallback, capture_output=True, timeout=180, shell=False)
             files = sorted(Path(tmp).glob("scan_page_*.png"))
             if proc.returncode != 0 and not files:
                 raise RuntimeError((proc.stderr or b"").decode("utf-8", errors="replace").strip() or "SANE scan failed.")
@@ -794,11 +820,19 @@ def execute_scan(payload: dict[str, Any]) -> list[dict[str, Any]]:
         escl_url = str(payload.get("escl_url", "")).strip()
         allow_insecure = bool(payload.get("allow_insecure_tls", False))
         doc_fmt: str | None = None
-        reg_key = device_id if device_id.startswith("escl:") else (f"escl:{escl_url}" if escl_url else "")
         if not escl_url and device_id.startswith("escl:"):
             escl_url = device_id[len("escl:") :]
+        norm_escl = ""
+        if escl_url:
+            try:
+                norm_escl = normalize_escl_base_url(escl_url, allow_loopback=True)
+            except ValueError:
+                norm_escl = escl_url
+        reg_key = device_id if device_id.startswith("escl:") else (f"escl:{norm_escl}" if norm_escl else "")
         with _ESCL_LOCK:
-            reg = _REGISTERED_ESCL.get(reg_key)
+            reg = _REGISTERED_ESCL.get(reg_key) or (
+                _REGISTERED_ESCL.get(f"escl:{norm_escl}") if norm_escl else None
+            )
             if reg:
                 allow_insecure = bool(reg.get("allow_insecure_tls", allow_insecure))
                 supported_fmts = reg.get("document_formats") or []

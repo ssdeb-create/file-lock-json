@@ -8,6 +8,7 @@
     return `${proto}//${window.location.host}`;
   };
   let mode = "convert";
+  let camReqSeq = 0;
   let selectedFormat = "pdf";
   let selectedMergeFormat = "pdf";
   let compressMethod = "preset";
@@ -489,8 +490,31 @@
   }
 
   function applyAuthUI(user) {
+    const prevUserId = currentUser?.id || null;
     currentUser = user || null;
+    const nextUserId = currentUser?.id || null;
+    if (prevUserId !== nextUserId) {
+      cachedUploadToken = "";
+      cachedUploadTokenExp = 0;
+    }
     if (currentUser) {
+      if (prevUserId && prevUserId !== nextUserId) {
+        document.querySelectorAll("dialog[open]").forEach((dlg) => {
+          try { dlg.close(); } catch {}
+        });
+        filesQueue = [];
+        vaultFilesQueue = [];
+        clearScanPages();
+        currentResultData = null;
+        currentBundleUrl = null;
+        resultsCard.classList.add("hidden");
+        resultsList.replaceChildren();
+        retentionBanner.classList.add("hidden");
+        if (mdMetricsBox) mdMetricsBox.classList.add("hidden");
+        if (mdPreviewCode) mdPreviewCode.textContent = "";
+        lastMarkdownPreview = "";
+        renderQueue();
+      }
       sessionStorage.removeItem("lfc_guest");
       document.body.classList.remove("auth-active");
       authGateCard.classList.add("hidden");
@@ -530,7 +554,34 @@
       if (openMcpBtn) openMcpBtn.classList.add("hidden");
       logoutBtn.classList.add("hidden");
       if (vaultSidebarGroup) vaultSidebarGroup.classList.add("hidden");
+      document.querySelectorAll("dialog[open]").forEach((dlg) => {
+        try { dlg.close(); } catch {}
+      });
+      pendingTfaSetupChallengeId = "";
+      if (tfaQrSetupBox) tfaQrSetupBox.classList.add("hidden");
+      if (tfaQrImg) tfaQrImg.removeAttribute("src");
+      if (tfaManualKey) {
+        tfaManualKey.textContent = "";
+        delete tfaManualKey.dataset.rawKey;
+      }
+      if (mcpNewTokenInput) mcpNewTokenInput.value = "";
+      if (mcpJsonPreview) mcpJsonPreview.textContent = "";
+      if (mcpNewTokenBox) mcpNewTokenBox.classList.add("hidden");
+      if (mcpTokensList) mcpTokensList.replaceChildren();
       vaultFilesQueue = [];
+      if (!isGuestActive) {
+        filesQueue = [];
+        clearScanPages();
+        currentResultData = null;
+        currentBundleUrl = null;
+        resultsCard.classList.add("hidden");
+        resultsList.replaceChildren();
+        retentionBanner.classList.add("hidden");
+        if (mdMetricsBox) mdMetricsBox.classList.add("hidden");
+        if (mdPreviewCode) mdPreviewCode.textContent = "";
+        lastMarkdownPreview = "";
+        renderQueue();
+      }
       if (mode === "vault") switchMode("convert");
       historyCard.classList.add("hidden");
       historyList.replaceChildren();
@@ -1362,27 +1413,30 @@
     currentBundleUrl = null;
     closeTicketWebSocket();
     if (!sid || !tok || window.location.protocol === "file:") return;
-    try {
-      fetch(directUrl("/api/session/wipe"), {
-        method: "POST",
-        keepalive: true,
-        headers: {
-          "Content-Type": "application/json",
-          "X-Requested-With": "LocalFileStudio",
-          "X-Session-Id": sid,
-          "X-Session-Token": tok,
-        },
-        body: JSON.stringify({ session_id: sid }),
-      }).catch(() => {});
-    } catch {}
+    let beaconSent = false;
     try {
       if (navigator.sendBeacon) {
         const blob = new Blob([JSON.stringify({ session_id: sid, session_token: tok })], {
           type: DIRECT_BACKEND ? "text/plain" : "application/json",
         });
-        navigator.sendBeacon(directUrl("/api/session/wipe"), blob);
+        beaconSent = navigator.sendBeacon(directUrl("/api/session/wipe"), blob);
       }
     } catch {}
+    if (!beaconSent) {
+      try {
+        fetch(directUrl("/api/session/wipe"), {
+          method: "POST",
+          keepalive: true,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Requested-With": "LocalFileStudio",
+            "X-Session-Id": sid,
+            "X-Session-Token": tok,
+          },
+          body: JSON.stringify({ session_id: sid }),
+        }).catch(() => {});
+      } catch {}
+    }
   }
 
   async function wipeAllNow() {
@@ -1398,6 +1452,7 @@
       resultsList.replaceChildren();
       retentionBanner.classList.add("hidden");
       if (mdMetricsBox) mdMetricsBox.classList.add("hidden");
+      if (mdPreviewCode) mdPreviewCode.textContent = "";
       lastMarkdownPreview = "";
       clearError();
       renderQueue();
@@ -1414,6 +1469,9 @@
     resultsCard.classList.add("hidden");
     resultsList.replaceChildren();
     retentionBanner.classList.add("hidden");
+    if (mdMetricsBox) mdMetricsBox.classList.add("hidden");
+    if (mdPreviewCode) mdPreviewCode.textContent = "";
+    lastMarkdownPreview = "";
     clearError();
     renderQueue();
     if (sid && tok) {
@@ -1511,21 +1569,21 @@
   };
 
   async function downloadProtectedFile(url, filename, btnEl) {
-    if (!url) return;
+    if (!url) return false;
     const origText = btnEl ? btnEl.textContent : "";
     if (btnEl) {
       btnEl.disabled = true;
       btnEl.textContent = "Preparing...";
     }
     try {
-      const isHistoryUrl = url.startsWith("/api/history/");
-      const targetUrl = isHistoryUrl ? url : directUrl(url);
-      if (!isHistoryUrl && (!tabSessionId || !tabSessionToken)) {
+      const isSameOriginCookieUrl = url.startsWith("/api/history/") || url.startsWith("/api/vault/");
+      const targetUrl = isSameOriginCookieUrl ? url : directUrl(url);
+      if (!isSameOriginCookieUrl && (!tabSessionId || !tabSessionToken)) {
         throw new Error("Session expired or wiped for privacy. Re-process files to download.");
       }
       const res = await fetch(targetUrl, {
         method: "GET",
-        headers: isHistoryUrl ? { "X-Requested-With": "LocalFileStudio" } : authHeaders(),
+        headers: isSameOriginCookieUrl ? { "X-Requested-With": "LocalFileStudio" } : authHeaders(),
         cache: "no-store",
       });
       if (!res.ok) {
@@ -1535,7 +1593,7 @@
       const blob = await res.blob();
       if (isAndroidApp()) {
         await sendBlobToAndroid("save", blob, filename, "");
-        return;
+        return true;
       }
       const objUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1546,8 +1604,10 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(objUrl), 10000);
+      return true;
     } catch (err) {
       showError(err?.message || "Failed to download decrypted file.");
+      return false;
     } finally {
       if (btnEl) {
         btnEl.disabled = false;
@@ -2284,6 +2344,7 @@
     shareFileName.textContent = target.filename;
     shareFileMeta.textContent = `${fmtBytes(target.outputBytes || 0)} · Private expiring link`;
     shareLinkInput.value = "";
+    if (shareEmailInput) shareEmailInput.value = "";
     shareEmailNoteInput.value = "";
     shareCopyLinkBtn.classList.add("hidden");
     shareRevokeBtn.classList.add("hidden");
@@ -2475,10 +2536,12 @@
           }
         }
         const canWebShare = Boolean(navigator.share && navigator.canShare);
+        const snapTarget = activeShareTarget;
         if (canWebShare) {
           showShareNotice("Preparing file for your device share sheet…");
           try {
             const f = await fetchShareFileObject();
+            if (activeShareTarget !== snapTarget) return;
             if (f && navigator.canShare({ files: [f] })) {
               showShareNotice("File ready! Tap below to open your device's Bluetooth / Nearby share sheet:", [
                 {
@@ -2487,14 +2550,14 @@
                     try {
                       await navigator.share({
                         files: [f],
-                        title: activeShareTarget.filename,
-                        text: `Shared via File Studio: ${activeShareTarget.filename}`,
+                        title: snapTarget.filename,
+                        text: `Shared via File Studio: ${snapTarget.filename}`,
                       });
                       showShareNotice("Opened share sheet.");
                     } catch (err) {
                       if (err && err.name === "AbortError") return;
                       showShareError("Your browser denied the share sheet. Downloading the file instead.");
-                      downloadProtectedFile(activeShareTarget.downloadUrl, activeShareTarget.filename, null);
+                      await downloadProtectedFile(snapTarget.downloadUrl, snapTarget.filename, null);
                     }
                   },
                 },
@@ -2503,11 +2566,15 @@
             }
           } catch {}
         }
-        await downloadProtectedFile(
-          activeShareTarget.downloadUrl,
-          activeShareTarget.filename,
+        const okDl = await downloadProtectedFile(
+          snapTarget.downloadUrl,
+          snapTarget.filename,
           null
         );
+        if (!okDl) {
+          showShareError("Could not download file for Bluetooth sharing. Try again.");
+          return;
+        }
         showShareNotice("This browser doesn't expose Bluetooth directly. The file was downloaded so you can send it with Nearby Sharing, AirDrop, or Bluetooth.");
       }, "Bluetooth / Nearby")
     );
@@ -2612,9 +2679,11 @@
       }
 
       if (navigator.share && navigator.canShare) {
+        const snapTarget = activeShareTarget;
         showShareNotice("Preparing file for your device share sheet…");
         try {
           const f = await fetchShareFileObject();
+          if (activeShareTarget !== snapTarget) return;
           if (f && navigator.canShare({ files: [f] })) {
             showShareNotice(
               `File ready! Open your share sheet and pick DigiLocker, or open DigiLocker on the web.${lockedPdfHint}`,
@@ -2631,7 +2700,7 @@
                     } catch (err) {
                       if (err && err.name === "AbortError") return;
                       showShareError("Browser denied share sheet — downloading file instead.");
-                      downloadProtectedFile(activeShareTarget.downloadUrl, fname, null);
+                      await downloadProtectedFile(snapTarget.downloadUrl, fname, null);
                     }
                   },
                 },
@@ -2643,7 +2712,12 @@
         } catch {}
       }
 
-      await downloadProtectedFile(activeShareTarget.downloadUrl, fname, null);
+      const snapTarget = activeShareTarget;
+      const okDl = await downloadProtectedFile(snapTarget.downloadUrl, fname, null);
+      if (!okDl) {
+        showShareError("Could not download file for DigiLocker. Try again.");
+        return;
+      }
       showShareNotice(
         `Saved "${fname}". Open DigiLocker Drive to upload it directly.${lockedPdfHint}`,
         [{ label: "Open DigiLocker", href: DIGILOCKER_URL }]
@@ -2708,6 +2782,7 @@
         showError("Your browser does not support live camera capture here. Use Add photo instead.");
         return;
       }
+      const mySeq = ++camReqSeq;
       scanCamStatus.textContent = "Waiting for camera permission...";
       try {
         const camSelect = document.getElementById("scanCamDeviceSelect");
@@ -2715,10 +2790,15 @@
         const videoConstraints = selectedId
           ? { deviceId: { exact: selectedId }, width: { ideal: 1920 }, height: { ideal: 1440 } }
           : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } };
-        scanStream = await navigator.mediaDevices.getUserMedia({
+        const stream = await navigator.mediaDevices.getUserMedia({
           video: videoConstraints,
           audio: false,
         });
+        if (mySeq !== camReqSeq || mode !== "scan") {
+          stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+          return;
+        }
+        scanStream = stream;
         scanVideo.srcObject = scanStream;
         scanViewfinderWrap.classList.remove("hidden");
         scanCamToggleBtn.textContent = "Stop camera";
@@ -2843,7 +2923,8 @@
   }
 
   runBtn.addEventListener("click", async () => {
-    if (mode === "scan" ? scanPages.length === 0 : totalQueuedCount() === 0) return;
+    const runMode = mode;
+    if (runMode === "scan" ? scanPages.length === 0 : totalQueuedCount() === 0) return;
     if (isBusy) return;
     clearError();
     resultsCard.classList.add("hidden");
@@ -3003,7 +3084,7 @@
       if (status < 200 || status >= 300) {
         throw new Error(data.error || "Processing failed.");
       }
-      renderResults(data);
+      renderResults(data, { runMode });
     } catch (err) {
       activeRunXhr = null;
       const msg = err?.message || "";
@@ -3037,6 +3118,8 @@
   }
 
   function renderResults(data, opts = {}) {
+    const resMode = opts.runMode || data._runMode || mode;
+    data._runMode = resMode;
     currentResultData = data;
     if (!opts.preserveNotice) clearResultsNotice();
     resultsList.innerHTML = "";
@@ -3102,16 +3185,20 @@
             });
             if (!res.ok) throw new Error(rData.error || "Could not rename file.");
             let finalName = rData.output_name;
+            item.output_name = finalName;
             if (currentUser && item.retained_file_id) {
               const histRes = await historyFilePost(item.retained_file_id, "rename", { name: finalName });
-              if (histRes.res.ok) finalName = histRes.data.output_filename || finalName;
-              else if (histRes.res.status !== 404 && histRes.res.status !== 410) {
+              if (histRes.res.ok) {
+                finalName = histRes.data.output_filename || finalName;
+                item.output_name = finalName;
+                fetchHistory();
+              } else if (histRes.res.status !== 404 && histRes.res.status !== 410) {
+                renderResults(currentResultData, { preserveNotice: true, runMode: resMode });
                 throw new Error(histRes.data.error || "Renamed session file, but could not update history copy.");
               }
             }
-            item.output_name = finalName;
             showResultsNotice(`Renamed to "${finalName}".`);
-            renderResults(currentResultData, { preserveNotice: true });
+            renderResults(currentResultData, { preserveNotice: true, runMode: resMode });
           },
           () => {
             form.remove();
@@ -3139,12 +3226,6 @@
               password: pw,
             });
             if (!res.ok) throw new Error(lData.error || (isUnlock ? "Could not unlock file." : "Could not lock file."));
-            if (currentUser && item.retained_file_id) {
-              const histRes = await historyFilePost(item.retained_file_id, isUnlock ? "unlock" : "lock", { password: pw });
-              if (!histRes.res.ok && histRes.res.status !== 404 && histRes.res.status !== 410) {
-                throw new Error(histRes.data.error || "Updated session file, but could not update history copy.");
-              }
-            }
             item.output_name = lData.output_name;
             item.output_bytes = lData.output_bytes;
             item.is_locked = Boolean(lData.is_locked);
@@ -3155,12 +3236,21 @@
             } else {
               item.note = cleanNote || "Unlocked";
             }
+            if (currentUser && item.retained_file_id) {
+              const histRes = await historyFilePost(item.retained_file_id, isUnlock ? "unlock" : "lock", { password: pw });
+              if (histRes.res.ok) {
+                fetchHistory();
+              } else if (histRes.res.status !== 404 && histRes.res.status !== 410) {
+                renderResults(currentResultData, { preserveNotice: true, runMode: resMode });
+                throw new Error(histRes.data.error || "Updated session file, but could not update history copy.");
+              }
+            }
             showResultsNotice(
               item.is_locked
                 ? `Password-locked "${item.output_name}".`
                 : `Unlocked "${item.output_name}".`
             );
-            renderResults(currentResultData, { preserveNotice: true });
+            renderResults(currentResultData, { preserveNotice: true, runMode: resMode });
           },
         });
       });
@@ -3204,17 +3294,17 @@
       resultsList.appendChild(li);
     });
 
-    if (mode === "convert") resultsTitle.textContent = "Conversion ready";
-    else if (mode === "compress") resultsTitle.textContent = "Compression complete";
-    else if (mode === "expand") resultsTitle.textContent = "Expansion complete";
-    else if (mode === "scan") resultsTitle.textContent = "Scanned PDF ready";
-    else if (mode === "markdown") resultsTitle.textContent = "Markdown ready";
+    if (resMode === "convert") resultsTitle.textContent = "Conversion ready";
+    else if (resMode === "compress") resultsTitle.textContent = "Compression complete";
+    else if (resMode === "expand") resultsTitle.textContent = "Expansion complete";
+    else if (resMode === "scan") resultsTitle.textContent = "Scanned PDF ready";
+    else if (resMode === "markdown") resultsTitle.textContent = "Markdown ready";
     else resultsTitle.textContent = "Merge complete";
 
-    if (mode === "compress" && totalIn > 0) {
+    if (resMode === "compress" && totalIn > 0) {
       const pct = (((totalIn - totalOut) / totalIn) * 100).toFixed(1);
       resultsSummary.textContent = `Total: ${fmtBytes(totalIn)} -> ${fmtBytes(totalOut)} (${pct}% saved)`;
-    } else if (mode === "expand" && totalIn > 0) {
+    } else if (resMode === "expand" && totalIn > 0) {
       const pct = (((totalOut - totalIn) / totalIn) * 100).toFixed(1);
       const sign = totalOut >= totalIn ? "+" : "";
       resultsSummary.textContent = `Total: ${fmtBytes(totalIn)} -> ${fmtBytes(totalOut)} (${sign}${pct}%)`;
@@ -3309,14 +3399,16 @@
     }
   }
 
-  async function copyTextHelper(text, btnEl, okLabel = "Copied!") {
+  async function copyTextHelper(text, btnEl, okLabel = "Copied!", onError = null) {
     try {
       await navigator.clipboard.writeText(text);
       const orig = btnEl.textContent;
       btnEl.textContent = okLabel;
       setTimeout(() => { btnEl.textContent = orig; }, 1600);
     } catch {
-      showMcpMsg(mcpErrorBox, "Clipboard blocked — select and copy the text manually.");
+      const msg = "Clipboard blocked — select and copy the text manually.";
+      if (typeof onError === "function") onError(msg);
+      else showMcpMsg(mcpErrorBox, msg);
     }
   }
 
@@ -3442,6 +3534,8 @@
         if (mcpLabelInput) mcpLabelInput.value = "";
         showMcpMsg(mcpNoticeBox, `Token "${data.label}" created. Copy it now — it will not be shown again.`);
         refreshMcpTokens();
+      } catch {
+        showMcpMsg(mcpErrorBox, "Network error while creating MCP token.");
       } finally {
         mcpCreateBtn.disabled = false;
         mcpCreateBtn.textContent = "Generate token";
@@ -3650,18 +3744,29 @@
   }
   if (tfaCopyKeyBtn && tfaManualKey) {
     tfaCopyKeyBtn.addEventListener("click", () => {
-      copyTextHelper((tfaManualKey.dataset.rawKey || tfaManualKey.textContent || "").replace(/\s+/g, ""), tfaCopyKeyBtn);
+      copyTextHelper(
+        (tfaManualKey.dataset.rawKey || tfaManualKey.textContent || "").replace(/\s+/g, ""),
+        tfaCopyKeyBtn,
+        "Copied!",
+        (msg) => showTfaMsg(tfaErrorBox, msg)
+      );
     });
   }
   if (tfaSkipPendingBtn) {
     tfaSkipPendingBtn.addEventListener("click", async () => {
       tfaSkipPendingBtn.disabled = true;
       try {
-        await apiJson("/api/auth/2fa/setup/dismiss-pending", { method: "POST", body: "{}" });
+        const { res, data } = await apiJson("/api/auth/2fa/setup/dismiss-pending", { method: "POST", body: "{}" });
+        if (!res.ok) {
+          showTfaMsg(tfaErrorBox, data?.error || "Could not dismiss pending setup.");
+          return;
+        }
         if (currentUser) {
           currentUser.two_factor_setup_pending = false;
         }
         twoFactorDialog.close();
+      } catch {
+        showTfaMsg(tfaErrorBox, "Network error while dismissing setup prompt.");
       } finally {
         tfaSkipPendingBtn.disabled = false;
       }
@@ -3755,32 +3860,46 @@
   }
   if (tfaRevokeOthersBtn) {
     tfaRevokeOthersBtn.addEventListener("click", async () => {
-      const { res, data } = await apiJson("/api/auth/2fa/devices/revoke", {
-        method: "POST",
-        body: JSON.stringify({ keep_current: true }),
-      });
-      if (!res.ok) {
-        showTfaMsg(tfaErrorBox, data.error || "Could not revoke devices.");
-        return;
+      tfaRevokeOthersBtn.disabled = true;
+      try {
+        const { res, data } = await apiJson("/api/auth/2fa/devices/revoke", {
+          method: "POST",
+          body: JSON.stringify({ keep_current: true }),
+        });
+        if (!res.ok) {
+          showTfaMsg(tfaErrorBox, data.error || "Could not revoke devices.");
+          return;
+        }
+        showTfaMsg(tfaNoticeBox, data.message || "Other trusted devices removed.");
+        const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
+        if (st.res.ok) render2faDialogState(st.data);
+      } catch {
+        showTfaMsg(tfaErrorBox, "Network error while revoking devices.");
+      } finally {
+        tfaRevokeOthersBtn.disabled = false;
       }
-      showTfaMsg(tfaNoticeBox, data.message || "Other trusted devices removed.");
-      const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
-      if (st.res.ok) render2faDialogState(st.data);
     });
   }
   if (tfaRevokeAllBtn) {
     tfaRevokeAllBtn.addEventListener("click", async () => {
-      const { res, data } = await apiJson("/api/auth/2fa/devices/revoke", {
-        method: "POST",
-        body: JSON.stringify({ keep_current: false }),
-      });
-      if (!res.ok) {
-        showTfaMsg(tfaErrorBox, data.error || "Could not revoke devices.");
-        return;
+      tfaRevokeAllBtn.disabled = true;
+      try {
+        const { res, data } = await apiJson("/api/auth/2fa/devices/revoke", {
+          method: "POST",
+          body: JSON.stringify({ keep_current: false }),
+        });
+        if (!res.ok) {
+          showTfaMsg(tfaErrorBox, data.error || "Could not revoke devices.");
+          return;
+        }
+        showTfaMsg(tfaNoticeBox, data.message || "All trusted devices removed.");
+        const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
+        if (st.res.ok) render2faDialogState(st.data);
+      } catch {
+        showTfaMsg(tfaErrorBox, "Network error while revoking devices.");
+      } finally {
+        tfaRevokeAllBtn.disabled = false;
       }
-      showTfaMsg(tfaNoticeBox, data.message || "All trusted devices removed.");
-      const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
-      if (st.res.ok) render2faDialogState(st.data);
     });
   }
   if (tfaDisableForm) {
@@ -3801,11 +3920,21 @@
           showTfaMsg(tfaErrorBox, data.error || "Could not disable 2FA.");
           return;
         }
+        pendingTfaSetupChallengeId = "";
+        if (tfaQrSetupBox) tfaQrSetupBox.classList.add("hidden");
+        if (tfaQrImg) tfaQrImg.removeAttribute("src");
+        if (tfaManualKey) {
+          tfaManualKey.textContent = "";
+          delete tfaManualKey.dataset.rawKey;
+        }
+        setTfaVerifyUnlocked(false, "Generate your QR code and send the email code first to unlock these fields.");
         if (tfaDisablePwInput) tfaDisablePwInput.value = "";
         applyAuthUI(data.user);
         const st = await apiJson("/api/auth/2fa/status", { method: "GET" });
         if (st.res.ok) render2faDialogState(st.data);
         showTfaMsg(tfaNoticeBox, data.message || "Two-factor authentication turned off.");
+      } catch {
+        showTfaMsg(tfaErrorBox, "Network error while disabling 2FA.");
       } finally {
         tfaDisableBtn.disabled = false;
       }
@@ -4088,6 +4217,8 @@
         pendingReset2faChallengeId = "";
         if (resetSingleCodeWrap) resetSingleCodeWrap.classList.remove("hidden");
         if (reset2faCodeWrap) reset2faCodeWrap.classList.add("hidden");
+        if (resetCodeInput) resetCodeInput.value = "";
+        if (verifyResetCodeBtn) verifyResetCodeBtn.disabled = true;
         if (resetStepHint) {
           resetStepHint.textContent = "Enter the 6-digit code from your email and click Verify code to unlock the new password fields.";
         }
@@ -4193,12 +4324,13 @@
       }
       const pwValid =
         newPw.length >= 16 &&
+        newPw.length <= 128 &&
         /[A-Z]/.test(newPw) &&
         /[a-z]/.test(newPw) &&
         /\d/.test(newPw) &&
-        /[^A-Za-z0-9]/.test(newPw);
+        /[^A-Za-z0-9\s]/.test(newPw);
       if (!pwValid) {
-        showAuthError("New password must be 16+ characters with uppercase, lowercase, digit, and special character.");
+        showAuthError("New password must be 16–128 characters with uppercase, lowercase, digit, and special character (not whitespace).");
         return;
       }
       if (newPw !== confPw) {
@@ -4399,6 +4531,7 @@
     isCameraActive: () => Boolean(scanStream),
     restartCameraWithDevice: async (deviceId) => {
       if (!scanStream || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+      const mySeq = ++camReqSeq;
       try {
         scanStream.getTracks().forEach((t) => t.stop());
       } catch {}
@@ -4406,7 +4539,12 @@
         const videoConstraints = deviceId
           ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1440 } }
           : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } };
-        scanStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+        const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+        if (mySeq !== camReqSeq || mode !== "scan") {
+          stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+          return;
+        }
+        scanStream = stream;
         scanVideo.srcObject = scanStream;
         scanViewfinderWrap.classList.remove("hidden");
         scanCamToggleBtn.textContent = "Stop camera";
@@ -4464,8 +4602,12 @@
     checkBackendHealth();
     pingSession();
   });
-  setInterval(checkBackendHealth, 5000);
-  setInterval(pingSession, 10000);
+  setInterval(() => {
+    if (document.visibilityState === "visible") checkBackendHealth();
+  }, 5000);
+  setInterval(() => {
+    if (document.visibilityState === "visible") pingSession();
+  }, 10000);
   checkBackendHealth();
   handleEmailTokenInUrl().then((handled) => {
     if (!handled) checkAuthStatus();

@@ -24,8 +24,24 @@ from lfc_core.config import (
 from lfc_core.naming import sanitize_filename
 
 
+_EXTRA_XML_BAD_RE = re.compile(r"[\ud800-\udfff\ufffe\uffff]")
+
+
 def strip_xml_invalid(text: str) -> str:
-    return _XML_CTRL_RE.sub("", text or "")
+    return _EXTRA_XML_BAD_RE.sub("", _XML_CTRL_RE.sub("", text or ""))
+
+
+def _rescale_high_bit_to_l(im: Image.Image) -> Image.Image:
+    if im.mode == "I;16":
+        return im.point(lambda x: min(255, max(0, x >> 8))).convert("L")
+    if im.mode in ("I", "F"):
+        extrema = im.getextrema()
+        if isinstance(extrema, tuple) and len(extrema) == 2 and extrema[1] > extrema[0]:
+            lo, hi = float(extrema[0]), float(extrema[1])
+            scale = 255.0 / (hi - lo)
+            return im.point(lambda x: int(round((x - lo) * scale))).convert("L")
+        return im.convert("L")
+    return im
 
 
 def open_image_normalized(path: Path) -> Image.Image:
@@ -38,7 +54,9 @@ def open_image_normalized(path: Path) -> Image.Image:
 def save_image_as_format(im: Image.Image, out_path: Path, fmt: str, quality: int = 92) -> None:
     fmt_lower = fmt.lower()
     if fmt_lower in {"jpg", "jpeg"}:
-        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        if im.mode in ("I;16", "I", "F"):
+            rgb = _rescale_high_bit_to_l(im).convert("RGB")
+        elif im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             rgba = im.convert("RGBA")
             bg = Image.new("RGB", rgba.size, (255, 255, 255))
             bg.paste(rgba, mask=rgba.split()[3])
@@ -49,7 +67,9 @@ def save_image_as_format(im: Image.Image, out_path: Path, fmt: str, quality: int
             rgb = im
         rgb.save(out_path, format="JPEG", quality=quality, optimize=True)
     elif fmt_lower == "png":
-        if im.mode == "P" and "transparency" in im.info:
+        if im.mode in ("I;16", "I", "F"):
+            out_im = _rescale_high_bit_to_l(im).convert("RGB")
+        elif im.mode == "P" and "transparency" in im.info:
             out_im = im.convert("RGBA")
         elif im.mode == "P" and "transparency" not in im.info:
             out_im = im.convert("RGB")
@@ -131,6 +151,10 @@ def pdf_to_images(pdf_path: Path, out_dir: Path, base_stem: str, fmt: str, dpi: 
         zoom = dpi / 72.0
         matrix = pymupdf.Matrix(zoom, zoom)
         for idx, page in enumerate(doc, start=1):
+            rect = page.rect
+            longest_pt = max(rect.width, rect.height, 1.0)
+            zoom = min(dpi / 72.0, float(MAX_EXPAND_IMG_DIM) / longest_pt)
+            matrix = pymupdf.Matrix(zoom, zoom)
             pix = page.get_pixmap(matrix=matrix, alpha=False)
             im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             pix = None
@@ -166,7 +190,9 @@ def compress_image_bytes(
     buf = io.BytesIO()
     ext_l = ext.lower().lstrip(".")
     if ext_l in ("jpg", "jpeg"):
-        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        if im.mode in ("I;16", "I", "F"):
+            rgb = _rescale_high_bit_to_l(im).convert("RGB")
+        elif im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
             rgba = im.convert("RGBA")
             bg = Image.new("RGB", rgba.size, (255, 255, 255))
             bg.paste(rgba, mask=rgba.split()[3])
@@ -505,7 +531,10 @@ def scan_pages_to_pdf_sync(
 ) -> dict[str, Any]:
     out_dir = job_dir / "out"
     out_dir.mkdir(parents=True, exist_ok=True)
-    safe_stem = sanitize_filename(output_stem).rsplit(".", 1)[0].strip(" ._-") or "scanned_document"
+    safe_raw = sanitize_filename(output_stem)
+    p_stem = Path(safe_raw)
+    base_name = p_stem.stem if p_stem.suffix.lower() in (SCAN_IMPORT_EXTS | {".pdf"}) else safe_raw
+    safe_stem = base_name.strip(" ._-") or "scanned_document"
     out_name = f"{safe_stem}.pdf"
     out_path = out_dir / out_name
 

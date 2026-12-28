@@ -666,12 +666,19 @@ def expand_to_exact_size(
                         hi_q = mid_q - 1
 
             if match_mode == "at_least" and (best_cand is None or len(best_cand) < target_bytes):
-                for q_try in (96, 98, 100):
-                    up_im = upscale_image_obj(base_im, min(max_scale, best_s * 1.15 if best_cand else 1.5))
-                    t_at = encode_jpeg_bytes(up_im, q_try, subsampling=0, optimize=False)
-                    if len(t_at) >= target_bytes:
-                        out_path.write_bytes(t_at)
-                        return orig_size, len(t_at), f"{prefix_note}Upscaled >= {fmt_kb(target_bytes)} ({up_im.size[0]}x{up_im.size[1]}, q={q_try})"
+                for mult_try in (1.15, 1.35, 1.6, 2.0):
+                    cand_s = min(max_scale, (best_s if best_cand else 1.5) * mult_try)
+                    up_im = upscale_image_obj(base_im, cand_s)
+                    try:
+                        for q_try in (96, 98, 100):
+                            t_at = encode_jpeg_bytes(up_im, q_try, subsampling=0, optimize=False)
+                            if len(t_at) >= target_bytes:
+                                out_path.write_bytes(t_at)
+                                return orig_size, len(t_at), f"{prefix_note}Upscaled >= {fmt_kb(target_bytes)} ({up_im.size[0]}x{up_im.size[1]}, q={q_try})"
+                    finally:
+                        up_im.close()
+                    if cand_s >= max_scale:
+                        break
 
         if best_cand is None:
             for q_try, subs, opt in (
@@ -1027,6 +1034,7 @@ def merge_files(
 
     if target in IMAGE_FORMATS:
         frames: list[Image.Image] = []
+        norm_frames: list[Image.Image] = []
         try:
             for idx, src in enumerate(saved_paths):
                 ext = src.suffix.lower().lstrip(".")
@@ -1041,21 +1049,29 @@ def merge_files(
                     with pymupdf.open(pdf_src) as doc:
                         if doc.is_encrypted:
                             raise ValueError(f"Password-protected PDF '{src.name}' cannot be merged; please unlock first.")
-                        zoom = dpi / 72.0
-                        mat = pymupdf.Matrix(zoom, zoom)
                         for pg in doc:
+                            rect = pg.rect
+                            longest_pt = max(rect.width, rect.height, 1.0)
+                            zoom = min(dpi / 72.0, 4096.0 / longest_pt)
+                            mat = pymupdf.Matrix(zoom, zoom)
                             pix = pg.get_pixmap(matrix=mat, alpha=False)
                             frames.append(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
+                            pix = None
 
             if not frames:
                 raise ValueError("No visual pages/images found to merge.")
 
-            norm_frames: list[Image.Image] = []
             for fr in frames:
                 if fr.mode in ("RGBA", "LA") or (fr.mode == "P" and "transparency" in fr.info):
                     norm_frames.append(fr.convert("RGBA"))
                 else:
                     norm_frames.append(fr.convert("RGB"))
+            for fr in frames:
+                try:
+                    fr.close()
+                except Exception:
+                    pass
+            frames.clear()
 
             if match_scale == "fit_width" and len(norm_frames) > 1:
                 if layout == "horizontal":
@@ -1099,6 +1115,11 @@ def merge_files(
                 raise ValueError(
                     f"Combined image dimensions ({canvas_w}x{canvas_h}) exceed the JPEG 65,500px limit. "
                     "Use Grid layout, PNG output, or PDF output."
+                )
+            if (canvas_w * canvas_h) > 120_000_000:
+                raise ValueError(
+                    f"Combined image ({canvas_w}x{canvas_h}) exceeds the 120 MP safety limit. "
+                    "Lower DPI, use Grid layout, or merge to PDF."
                 )
 
             bg_color = (255, 255, 255, 0) if target == "png" else (255, 255, 255)
@@ -1147,6 +1168,11 @@ def merge_files(
             for fr in frames:
                 try:
                     fr.close()
+                except Exception:
+                    pass
+            for nf in norm_frames:
+                try:
+                    nf.close()
                 except Exception:
                     pass
 
@@ -1503,6 +1529,8 @@ def convert_sync(
         elif src_ext == "pdf" and target in IMAGE_FORMATS:
             uniq_stem = Path(_dedup_batch_name(f"{stem}.__pages__", used_conv_names)).stem
             page_imgs = pdf_to_images(src, out_dir, uniq_stem, target, dpi=dpi)
+            for p_img in page_imgs:
+                used_conv_names.add(p_img.name.lower())
             all_out_files.extend(page_imgs)
             if len(page_imgs) == 1:
                 out_path = page_imgs[0]
@@ -1578,6 +1606,8 @@ def convert_sync(
             tmp_pdf = job_dir / f"_{uniq_stem}_render.pdf"
             word_to_word_or_pdf(src, tmp_pdf, "pdf")
             page_imgs = pdf_to_images(tmp_pdf, out_dir, uniq_stem, target, dpi=dpi)
+            for p_img in page_imgs:
+                used_conv_names.add(p_img.name.lower())
             all_out_files.extend(page_imgs)
             if len(page_imgs) == 1:
                 out_path = page_imgs[0]

@@ -541,7 +541,7 @@
         setPill(scanHwBadge, "Scan failed", "warn");
         showHwAlert(err?.message || "Scanner did not return a page. Check paper and lid, then try again.");
       } finally {
-        scanHwScanBtn.disabled = false;
+        scanHwScanBtn.disabled = !scanHwDeviceSelect || !scanHwDeviceSelect.value;
         scanHwScanBtn.textContent = origLabel;
       }
     });
@@ -756,12 +756,16 @@
         const pStart = indexOfBytes(rawBuf, PNG_SIG, scanStart);
 
         if (jStart === -1 && pStart === -1) {
-          emitPrintableText(rawBuf.subarray(scanStart));
+          const safeEnd = Math.max(scanStart, rawBuf.length - 8);
+          if (safeEnd > scanStart) {
+            emitPrintableText(rawBuf.subarray(scanStart, safeEnd));
+          }
           pendingKind = "";
           if (rawBuf.length > 16384) {
             setBuf(rawBuf.slice(rawBuf.length - 8));
+            searchFrom = 0;
           } else {
-            searchFrom = Math.max(0, rawBuf.length - 8);
+            searchFrom = safeEnd;
           }
           break;
         }
@@ -856,11 +860,30 @@
       let line = "";
       for (const word of words) {
         const test = line ? `${line} ${word}` : word;
-        if (ctx.measureText(test).width > maxWidth && line) {
-          ctx.fillText(line, margin, y);
-          line = word;
-          y += lineHeight;
-          if (y > height - margin) break;
+        if (ctx.measureText(test).width > maxWidth) {
+          if (line) {
+            ctx.fillText(line, margin, y);
+            line = "";
+            y += lineHeight;
+            if (y > height - margin) break;
+          }
+          if (ctx.measureText(word).width > maxWidth) {
+            let chunk = "";
+            for (const ch of word) {
+              const tChunk = chunk + ch;
+              if (ctx.measureText(tChunk).width > maxWidth && chunk) {
+                ctx.fillText(chunk, margin, y);
+                chunk = ch;
+                y += lineHeight;
+                if (y > height - margin) break;
+              } else {
+                chunk = tChunk;
+              }
+            }
+            line = chunk;
+          } else {
+            line = word;
+          }
         } else {
           line = test;
         }
@@ -916,6 +939,10 @@
     }
     btServer = null;
     btDevice = null;
+    if (scanBtMeta) {
+      scanBtMeta.textContent = "";
+      scanBtMeta.classList.add("hidden");
+    }
     setPill(scanBtBadge, "Disconnected", "");
     if (scanBtStatus) scanBtStatus.textContent = "Ready to pair a Bluetooth Low Energy device";
     if (scanBtDisconnectBtn) scanBtDisconnectBtn.classList.add("hidden");
@@ -942,11 +969,12 @@
         });
         btDevice = dev;
         dev.addEventListener("gattserverdisconnected", () => {
+          if (btDevice !== dev) return;
           const dname = dev.name || "Bluetooth device";
           disconnectBluetooth();
           setPill(scanBtBadge, "Disconnected", "warn");
           if (scanBtStatus) scanBtStatus.textContent = `${dname} disconnected`;
-        });
+        }, { once: true });
 
         const server = await dev.gatt.connect();
         btServer = server;
@@ -1086,6 +1114,10 @@
       try { await usbDevice.close(); } catch {}
     }
     usbDevice = null;
+    if (scanUsbMeta) {
+      scanUsbMeta.textContent = "";
+      scanUsbMeta.classList.add("hidden");
+    }
     setPill(scanUsbBadge, "Disconnected", "");
     if (scanUsbStatus) scanUsbStatus.textContent = "Plug in a USB scanner and click connect";
     if (scanUsbDisconnectBtn) scanUsbDisconnectBtn.classList.add("hidden");
@@ -1108,6 +1140,10 @@
       navigator.usb.addEventListener("disconnect", (ev) => {
         if (usbDevice && ev.device === usbDevice) {
           usbDevice = null;
+          if (scanUsbMeta) {
+            scanUsbMeta.textContent = "";
+            scanUsbMeta.classList.add("hidden");
+          }
           setPill(scanUsbBadge, "Unplugged", "warn");
           if (scanUsbStatus) scanUsbStatus.textContent = "USB device was disconnected";
           if (scanUsbDisconnectBtn) scanUsbDisconnectBtn.classList.add("hidden");
@@ -1168,6 +1204,10 @@
     if (serialPort) {
       try { await serialPort.close(); } catch {}
       serialPort = null;
+    }
+    if (scanSerMeta) {
+      scanSerMeta.textContent = "";
+      scanSerMeta.classList.add("hidden");
     }
     setPill(scanSerBadge, "Disconnected", "");
     if (scanSerStatus) scanSerStatus.textContent = "For paired Classic Bluetooth SPP or USB-serial scanners";

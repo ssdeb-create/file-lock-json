@@ -43,6 +43,17 @@ def evaluate_digilocker_metadata(
             },
             False,
         )
+    if size <= 0:
+        return (
+            {
+                "name": name,
+                "size": size,
+                "ready": False,
+                "status": "empty",
+                "reason": "File is empty (0 bytes) and cannot be uploaded to DigiLocker Drive.",
+            },
+            False,
+        )
     if size > DIGILOCKER_MAX_BYTES:
         return (
             {
@@ -78,7 +89,7 @@ def evaluate_digilocker_bytes(name: str, head_or_full_bytes: bytes, total_size: 
     ext = Path(name).suffix.lower()
     if not rec["ready"]:
         return rec
-    if ext != ".pdf" and is_locked_container(head_or_full_bytes[:16]):
+    if is_locked_container(head_or_full_bytes[:16]):
         return {
             "name": name,
             "size": total_size,

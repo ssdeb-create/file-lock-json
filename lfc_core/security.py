@@ -4,7 +4,9 @@ import base64
 import hashlib
 import hmac
 import io
+import ipaddress
 import json
+import math
 import os
 import time
 import urllib.parse
@@ -66,25 +68,36 @@ def verify_json_token(secret: bytes, token: str, *, check_exp: bool = True) -> d
         data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
         if not isinstance(data, dict):
             return None
-        if check_exp and time.time() >= float(data.get("exp", 0)):
-            return None
+        if check_exp:
+            exp_val = float(data.get("exp", 0))
+            if not math.isfinite(exp_val) or time.time() >= exp_val:
+                return None
         return data
     except Exception:
         return None
+
+
+def _parse_valid_ip(raw: str) -> str:
+    try:
+        return str(ipaddress.ip_address(raw.strip()))
+    except ValueError:
+        return ""
 
 
 def get_client_ip(request) -> str:
     if runtime.trust_proxy_ip:
         hdr = os.environ.get("LFC_TRUSTED_IP_HEADER", "cf-connecting-ip").strip().lower()
         if hdr and hdr != "x-forwarded-for":
-            val = request.headers.get(hdr, "").strip()
+            val = _parse_valid_ip(request.headers.get(hdr, ""))
             if val:
                 return val
         xff = request.headers.get("x-forwarded-for", "").strip()
         if xff:
             parts = [p.strip() for p in xff.split(",") if p.strip()]
             if parts:
-                return parts[-1]
+                ip_val = _parse_valid_ip(parts[-1])
+                if ip_val:
+                    return ip_val
     return request.client.host if request.client and request.client.host else "unknown"
 
 
@@ -95,12 +108,14 @@ def check_rate_limit(client_ip: str, bucket: str, limit: int, window_seconds: fl
         if key not in runtime.rate_buckets and len(runtime.rate_buckets) >= MAX_RATE_BUCKET_KEYS:
             stale_keys = [
                 k for k, q in runtime.rate_buckets.items()
-                if not q or (now - q[-1]) > 3600.0
+                if not q or (now - q[-1]) > max(window_seconds, 300.0)
             ]
             for sk in stale_keys:
                 runtime.rate_buckets.pop(sk, None)
             if len(runtime.rate_buckets) >= MAX_RATE_BUCKET_KEYS:
-                oldest_key = min(runtime.rate_buckets.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)[0]
+                same_bucket = [kv for kv in runtime.rate_buckets.items() if kv[0][1] == bucket]
+                pool = same_bucket if same_bucket else list(runtime.rate_buckets.items())
+                oldest_key = min(pool, key=lambda kv: kv[1][-1] if kv[1] else 0.0)[0]
                 runtime.rate_buckets.pop(oldest_key, None)
         dq = runtime.rate_buckets[key]
         while dq and (now - dq[0]) > window_seconds:
@@ -145,7 +160,7 @@ def extract_hostname(host_header: str) -> str:
         hostname = h[1:end]
         rest = h[end + 1 :]
         if rest:
-            if not rest.startswith(":") or not rest[1:].isdigit():
+            if not rest.startswith(":") or not rest[1:].isascii() or not rest[1:].isdigit():
                 return ""
             port = int(rest[1:])
             if port < 1 or port > 65535:
@@ -153,7 +168,7 @@ def extract_hostname(host_header: str) -> str:
         return hostname
     if ":" in h:
         hostname, port_s = h.split(":", 1)
-        if not port_s.isdigit():
+        if not port_s.isascii() or not port_s.isdigit():
             return ""
         port = int(port_s)
         if port < 1 or port > 65535:
@@ -164,9 +179,10 @@ def extract_hostname(host_header: str) -> str:
 
 def normalize_origin(origin: str) -> str:
     parsed = urllib.parse.urlparse((origin or "").strip())
-    if not parsed.scheme or not parsed.netloc:
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
         return ""
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return f"{scheme}://{parsed.netloc.lower()}"
 
 
 def is_allowed_external_origin(origin: str) -> bool:
@@ -175,7 +191,7 @@ def is_allowed_external_origin(origin: str) -> bool:
         return False
     if norm in runtime.allowed_origins:
         return True
-    return any(pat.match(norm) for pat in runtime.allowed_origin_patterns)
+    return any(pat.fullmatch(norm) for pat in runtime.allowed_origin_patterns)
 
 
 def is_same_or_allowed_origin(origin: str, host_hdr: str) -> bool:
@@ -194,13 +210,16 @@ def apply_cors_headers(response: Response, origin: str) -> None:
     if not norm:
         return
     response.headers["Access-Control-Allow-Origin"] = norm
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = (
         "Content-Type, X-Requested-With, X-Session-Id, X-Session-Token, X-Upload-Auth"
     )
     response.headers["Access-Control-Expose-Headers"] = "Content-Disposition, X-Unlocked-Filename"
-    response.headers["Access-Control-Max-Age"] = "600"
-    response.headers["Vary"] = "Origin"
+    existing_vary = response.headers.get("Vary", "").strip()
+    if not existing_vary:
+        response.headers["Vary"] = "Origin"
+    elif "origin" not in {v.strip().lower() for v in existing_vary.split(",")}:
+        response.headers["Vary"] = f"{existing_vary}, Origin"
     response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
 
 
@@ -382,19 +401,25 @@ async def save_uploads(
                 raise ValueError(f"Unsupported file type '{safe}'. Allowed: {allowed_list}.")
             candidate = safe
             idx = 2
-            while candidate in seen:
+            while candidate.lower() in seen:
                 p = Path(safe)
                 candidate = f"{p.stem}_{idx}{p.suffix}"
                 idx += 1
-            seen.add(candidate)
-            content = await uf.read()
-            if not content:
+            seen.add(candidate.lower())
+            buf = bytearray()
+            while True:
+                chunk = await uf.read(1024 * 1024)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_UPLOAD_FILE_BYTES:
+                    raise ValueError(f"File '{safe}' exceeds 100 MB per-file safety limit.")
+                if (total_bytes + len(buf)) > MAX_UPLOAD_TOTAL_BYTES:
+                    raise ValueError("Combined upload size exceeds 250 MB batch limit.")
+            if not buf:
                 raise ValueError(f"File '{safe}' is empty.")
-            if len(content) > MAX_UPLOAD_FILE_BYTES:
-                raise ValueError(f"File '{safe}' exceeds 100 MB per-file safety limit.")
+            content = bytes(buf)
             total_bytes += len(content)
-            if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
-                raise ValueError("Combined upload size exceeds 250 MB batch limit.")
             dest = in_dir / candidate
 
             def _validate_and_write(
