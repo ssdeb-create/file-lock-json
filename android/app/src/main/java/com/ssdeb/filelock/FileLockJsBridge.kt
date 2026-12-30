@@ -15,6 +15,12 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import com.ssdeb.filelock.backup.AndroidBackupRunner
+import com.ssdeb.filelock.backup.BackupApiClient
+import com.ssdeb.filelock.backup.BackupConfigStore
+import com.ssdeb.filelock.backup.BackupScheduler
+import com.ssdeb.filelock.backup.BackupSettings
+import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -29,7 +35,11 @@ class FileLockJsBridge(
     private val currentUrlProvider: () -> String,
     private val openExternalHandler: (String) -> Boolean,
     private val legacyDownloadHandler: (File, String, String) -> Unit,
+    private val openBackupSettingsHandler: () -> Unit = {},
+    private val requestBackupPermissionsHandler: () -> Unit = {},
+    private val pickBackupFolderHandler: () -> Unit = {},
 ) {
+    private val backupConfigStore by lazy { BackupConfigStore(activity.applicationContext) }
     private data class TransferSession(
         val id: String,
         val mode: String,
@@ -210,6 +220,154 @@ class FileLockJsBridge(
                 Toast.makeText(activity, text, Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    @JavascriptInterface
+    fun openBackupSettings(): Boolean {
+        if (!isTrustedOrigin()) return false
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                openBackupSettingsHandler()
+            }
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun syncBackupSession(email: String?, apiBaseUrl: String?, pairingToken: String?): Boolean {
+        if (!isTrustedOrigin()) return false
+        val cleanEmail = email?.trim().orEmpty()
+        if (cleanEmail.isEmpty()) {
+            return clearBackupSession()
+        }
+        val cleanBaseUrl = apiBaseUrl?.trim().orEmpty()
+        val cleanToken = pairingToken?.trim().orEmpty()
+        val previousEmail = backupConfigStore.expectedEmail
+        if (previousEmail.isNotBlank() && !previousEmail.equals(cleanEmail, ignoreCase = true)) {
+            val oldTokenId = backupConfigStore.pairingTokenId
+            val oldToken = backupConfigStore.pairingToken
+            val oldBase = backupConfigStore.apiBaseUrl
+            backupConfigStore.clearSession()
+            BackupScheduler.cancelAll(activity.applicationContext)
+            if (oldTokenId.isNotBlank() && oldToken.isNotBlank() && !ioExecutor.isShutdown) {
+                runCatching {
+                    ioExecutor.execute {
+                        BackupApiClient(backupConfigStore).revokePairingTokenWithCredentials(oldBase, oldToken, oldTokenId)
+                    }
+                }
+            }
+        }
+        backupConfigStore.expectedEmail = cleanEmail
+        if (cleanBaseUrl.isNotBlank() && BackupApiClient.isAllowedBaseUrl(cleanBaseUrl)) {
+            backupConfigStore.apiBaseUrl = cleanBaseUrl.trimEnd('/')
+        }
+        if (cleanToken.isNotBlank()) {
+            backupConfigStore.pairingToken = cleanToken
+            BackupScheduler.applySchedule(activity.applicationContext, backupConfigStore)
+        } else if (backupConfigStore.pairingToken.isBlank() && !ioExecutor.isShutdown) {
+            runCatching {
+                ioExecutor.execute {
+                    val client = BackupApiClient(backupConfigStore)
+                    if (client.hasAuthAvailable()) {
+                        runCatching {
+                            client.createPairingToken("Android Auto Backup")
+                            client.getSettings()
+                            client.getDriveStatus()
+                            BackupScheduler.applySchedule(activity.applicationContext, backupConfigStore)
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun clearBackupSession(): Boolean {
+        if (!isTrustedOrigin()) return false
+        val oldTokenId = backupConfigStore.pairingTokenId
+        val oldToken = backupConfigStore.pairingToken
+        val oldBase = backupConfigStore.apiBaseUrl
+        backupConfigStore.clearSession()
+        BackupScheduler.cancelAll(activity.applicationContext)
+        if (oldTokenId.isNotBlank() && oldToken.isNotBlank() && !ioExecutor.isShutdown) {
+            runCatching {
+                ioExecutor.execute {
+                    BackupApiClient(backupConfigStore).revokePairingTokenWithCredentials(oldBase, oldToken, oldTokenId)
+                }
+            }
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun getBackupStateJson(): String {
+        if (!isTrustedOrigin()) return "{}"
+        return runCatching {
+            backupConfigStore.toBridgeStateJson(
+                permissionsGranted = AndroidBackupRunner.hasMediaPermission(activity.applicationContext),
+            ).toString()
+        }.getOrDefault("{}")
+    }
+
+    @JavascriptInterface
+    fun updateBackupSettingsFromWeb(settingsJson: String?): Boolean {
+        if (!isTrustedOrigin() || settingsJson.isNullOrBlank()) return false
+        return runCatching {
+            val obj = JSONObject(settingsJson)
+            val updated = BackupSettings.fromJson(obj, fallback = backupConfigStore.loadSettings())
+            backupConfigStore.saveSettings(updated)
+            BackupScheduler.applySchedule(activity.applicationContext, backupConfigStore)
+            true
+        }.getOrDefault(false)
+    }
+
+    @JavascriptInterface
+    fun triggerBackupNow(): Boolean {
+        if (!isTrustedOrigin()) return false
+        if (backupConfigStore.isSignedIn()) {
+            return BackupScheduler.enqueueManualBackup(activity.applicationContext)
+        }
+        // Try silent pairing using WebView session cookie if available.
+        if (!ioExecutor.isShutdown) {
+            runCatching {
+                ioExecutor.execute {
+                    val client = BackupApiClient(backupConfigStore)
+                    if (client.hasAuthAvailable()) {
+                        runCatching {
+                            val (email, _) = client.getSettings()
+                            if (email.isNotBlank()) {
+                                client.createPairingToken("Android Auto Backup")
+                                BackupScheduler.enqueueManualBackup(activity.applicationContext)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun requestBackupPermissions(): Boolean {
+        if (!isTrustedOrigin()) return false
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                requestBackupPermissionsHandler()
+            }
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun pickBackupFolder(): Boolean {
+        if (!isTrustedOrigin()) return false
+        activity.runOnUiThread {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                pickBackupFolderHandler()
+            }
+        }
+        return true
     }
 
     private fun handleSave(session: TransferSession) {

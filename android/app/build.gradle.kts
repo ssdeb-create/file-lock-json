@@ -26,6 +26,8 @@ val hasReleaseSigning = releaseStoreFilePath != null &&
 
 val appHost = (System.getenv("ANDROID_APP_HOST")?.trim()?.takeIf { it.isNotEmpty() } ?: "file-lock-json.vercel.app")
 val appUrl = "https://$appHost/"
+val apiBaseUrl = (System.getenv("ANDROID_API_BASE_URL")?.trim()?.trimEnd('/')?.takeIf { it.startsWith("https://") }
+    ?: "https://file-lock-json-sg.onrender.com")
 
 android {
     namespace = "com.ssdeb.filelock"
@@ -39,6 +41,7 @@ android {
         versionName = (System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.0.0")
         buildConfigField("String", "APP_HOST", "\"$appHost\"")
         buildConfigField("String", "APP_URL", "\"$appUrl\"")
+        buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
         manifestPlaceholders["appHost"] = appHost
         resourceConfigurations += listOf("en")
     }
@@ -99,4 +102,8 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.core:core-splashscreen:1.0.1")
     implementation("androidx.webkit:webkit:1.12.1")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

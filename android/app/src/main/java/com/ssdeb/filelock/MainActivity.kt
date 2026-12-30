@@ -49,6 +49,9 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.ssdeb.filelock.backup.AndroidBackupRunner
+import com.ssdeb.filelock.backup.BackupConfigStore
+import com.ssdeb.filelock.backup.BackupSettingsActivity
 import java.io.File
 import java.util.Locale
 
@@ -81,6 +84,32 @@ class MainActivity : AppCompatActivity() {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    private val backupPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val grantedAny = results.values.any { it }
+        Toast.makeText(
+            this,
+            if (grantedAny) "Auto Backup media permissions granted." else "Permission denied. Use Add folder for SAF backup.",
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private val backupFolderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            BackupConfigStore(applicationContext).addSafFolderUri(uri.toString())
+            Toast.makeText(this, "Folder added to Auto Backup.", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -205,6 +234,18 @@ class MainActivity : AppCompatActivity() {
             openExternalHandler = { url -> openExternalUri(url) },
             legacyDownloadHandler = { file, safeName, mime ->
                 runOnUiThread { handleLegacyDownload(file, safeName, mime) }
+            },
+            openBackupSettingsHandler = {
+                startActivity(Intent(this, BackupSettingsActivity::class.java))
+            },
+            requestBackupPermissionsHandler = {
+                backupPermissionsLauncher.launch(AndroidBackupRunner.requiredPermissions())
+            },
+            pickBackupFolderHandler = {
+                runCatching { backupFolderPickerLauncher.launch(null) }
+                    .onFailure {
+                        Toast.makeText(this, "No folder picker found on this device.", Toast.LENGTH_SHORT).show()
+                    }
             },
         )
         jsBridge.cleanupStaleFiles()

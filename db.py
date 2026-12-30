@@ -342,6 +342,7 @@ class Database:
             blob_type = "BYTEA" if self.backend == "postgres" else "BLOB"
             bool_type = "BOOLEAN" if self.backend == "postgres" else "INTEGER"
             bool_false = "FALSE" if self.backend == "postgres" else "0"
+            bool_true = "TRUE" if self.backend == "postgres" else "1"
             bigint_type = "BIGINT" if self.backend == "postgres" else "INTEGER"
             double_type = "DOUBLE PRECISION" if self.backend == "postgres" else "REAL"
 
@@ -621,6 +622,89 @@ class Database:
                 )
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_oauth_rt_exp ON oauth_refresh_tokens(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS backup_settings (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    enabled {bool_type} NOT NULL DEFAULT {bool_false},
+                    schedule_mode TEXT NOT NULL DEFAULT 'daily',
+                    schedule_time TEXT NOT NULL DEFAULT '23:45',
+                    interval_hours INTEGER NOT NULL DEFAULT 24,
+                    days_of_week_json TEXT NOT NULL DEFAULT '[0,1,2,3,4,5,6]',
+                    use_mcp {bool_type} NOT NULL DEFAULT {bool_true},
+                    mcp_sort_use_ocr {bool_type} NOT NULL DEFAULT {bool_true},
+                    mcp_sort_use_ai {bool_type} NOT NULL DEFAULT {bool_false},
+                    remote_root_folder TEXT NOT NULL DEFAULT 'DailyBackup',
+                    folder_layout TEXT NOT NULL DEFAULT 'domain/date',
+                    date_match_mode TEXT NOT NULL DEFAULT 'Both',
+                    max_file_size_mb INTEGER NOT NULL DEFAULT 500,
+                    source_folders_json TEXT NOT NULL DEFAULT '["AUTO_DOCUMENTS","AUTO_PICTURES","AUTO_DOWNLOADS"]',
+                    mobile_categories_json TEXT NOT NULL DEFAULT '["photos","documents","downloads"]',
+                    platform_overrides_json TEXT NOT NULL DEFAULT '{{}}',
+                    updated_at {double_type} NOT NULL
+                )
+                """,
+                f"""
+                CREATE TABLE IF NOT EXISTS backup_drive_connections (
+                    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    expected_email TEXT NOT NULL,
+                    drive_email TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    access_token_enc {blob_type} NOT NULL,
+                    refresh_token_enc {blob_type},
+                    token_expires_at {double_type},
+                    connected_at {double_type} NOT NULL,
+                    updated_at {double_type} NOT NULL
+                )
+                """,
+                f"""
+                CREATE TABLE IF NOT EXISTS backup_drive_oauth_states (
+                    state_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    expected_email TEXT NOT NULL,
+                    redirect_uri TEXT NOT NULL,
+                    return_url TEXT NOT NULL DEFAULT '',
+                    expires_at {double_type} NOT NULL,
+                    used {bool_type} NOT NULL DEFAULT {bool_false},
+                    created_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_backup_oauth_states_exp ON backup_drive_oauth_states(expires_at)",
+                f"""
+                CREATE TABLE IF NOT EXISTS backup_runs (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    device_type TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    file_count INTEGER NOT NULL DEFAULT 0,
+                    skipped_count INTEGER NOT NULL DEFAULT 0,
+                    use_mcp {bool_type} NOT NULL DEFAULT {bool_true},
+                    folder_layout TEXT NOT NULL DEFAULT 'domain/date',
+                    remote_summary TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    started_at {double_type} NOT NULL,
+                    finished_at {double_type},
+                    created_at {double_type} NOT NULL,
+                    updated_at {double_type} NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_backup_runs_user_created ON backup_runs(user_id, created_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_backup_runs_user_device ON backup_runs(user_id, device_type, created_at DESC)",
+                f"""
+                CREATE TABLE IF NOT EXISTS backup_device_tokens (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    device_type TEXT NOT NULL,
+                    token_prefix TEXT NOT NULL,
+                    token_hash TEXT UNIQUE NOT NULL,
+                    created_at {double_type} NOT NULL,
+                    last_used_at {double_type},
+                    expires_at {double_type},
+                    revoked {bool_type} NOT NULL DEFAULT {bool_false}
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_backup_device_tokens_user ON backup_device_tokens(user_id)",
             ]
 
             with self.connection() as conn:

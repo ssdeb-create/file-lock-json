@@ -49,6 +49,8 @@
   const vaultSidebarGroup = document.getElementById("vaultSidebarGroup");
   const toolsWorkspaceMain = document.getElementById("toolsWorkspaceMain");
   const vaultWorkspaceMain = document.getElementById("vaultWorkspaceMain");
+  const backupWorkspaceMain = document.getElementById("backupWorkspaceMain");
+  const downloadsWorkspaceMain = document.getElementById("downloadsWorkspaceMain");
 
   const authGateCard = document.getElementById("authGateCard");
   const workspaceSection = document.getElementById("workspaceSection");
@@ -539,6 +541,9 @@
       if (window.LFCVault && typeof window.LFCVault.onAuthChange === "function") {
         window.LFCVault.onAuthChange(currentUser);
       }
+      if (window.LFCBackup && typeof window.LFCBackup.onAuthChange === "function") {
+        window.LFCBackup.onAuthChange(currentUser);
+      }
     } else {
       const isGuestActive = sessionStorage.getItem("lfc_guest") === "1";
       accountBadge.textContent = "Guest";
@@ -591,6 +596,9 @@
       document.body.classList.toggle("auth-active", !isGuestActive);
       if (window.LFCVault && typeof window.LFCVault.onAuthChange === "function") {
         window.LFCVault.onAuthChange(null);
+      }
+      if (window.LFCBackup && typeof window.LFCBackup.onAuthChange === "function") {
+        window.LFCBackup.onAuthChange(null);
       }
     }
   }
@@ -2160,12 +2168,23 @@
       b.setAttribute("aria-selected", active ? "true" : "false");
     });
     const isVault = mode === "vault";
-    if (toolsWorkspaceMain) toolsWorkspaceMain.classList.toggle("hidden", isVault);
+    const isBackup = mode === "backup";
+    const isDownloads = mode === "downloads";
+    if (toolsWorkspaceMain) toolsWorkspaceMain.classList.toggle("hidden", isVault || isBackup || isDownloads);
     if (vaultWorkspaceMain) vaultWorkspaceMain.classList.toggle("hidden", !isVault);
+    if (backupWorkspaceMain) backupWorkspaceMain.classList.toggle("hidden", !isBackup);
+    if (downloadsWorkspaceMain) downloadsWorkspaceMain.classList.toggle("hidden", !isDownloads);
     if (isVault) {
       stopScanCamera();
       if (window.LFCVault && typeof window.LFCVault.refresh === "function") {
         window.LFCVault.refresh();
+      }
+      return;
+    }
+    if (isBackup || isDownloads) {
+      stopScanCamera();
+      if (window.LFCBackup && typeof window.LFCBackup.onModeChange === "function") {
+        window.LFCBackup.onModeChange(mode);
       }
       return;
     }
@@ -4523,6 +4542,17 @@
     },
     openShareDialog,
     switchMode,
+    openAuthGate: () => {
+      sessionStorage.removeItem("lfc_guest");
+      applyAuthUI(currentUser);
+      if (!currentUser) {
+        switchAuthMode("login", true);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    },
+    isGuestMode: () => sessionStorage.getItem("lfc_guest") === "1",
+    copyText: copyTextHelper,
+    fmtDateTime,
     addScanPages,
     getScanPageCount: () => scanPages.length,
     isScanMode: () => mode === "scan",

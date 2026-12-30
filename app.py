@@ -17,6 +17,7 @@ from starlette.staticfiles import StaticFiles
 import uvicorn
 
 from auth_service import AuthRetentionService
+from backup_service import BackupService
 from db import Database, load_local_env_files
 from file_lock import sanitize_filename as _fl_sanitize_filename
 from mailer import EmailService
@@ -115,6 +116,27 @@ from routes.auth import (  # noqa: E402
     api_share_email,
     api_share_revoke_link,
 )
+from routes.backup import (  # noqa: E402
+    api_backup_classify,
+    api_backup_create_pairing_token,
+    api_backup_download_target,
+    api_backup_drive_callback,
+    api_backup_drive_connect,
+    api_backup_drive_disconnect,
+    api_backup_drive_status,
+    api_backup_drive_token,
+    api_backup_drive_upload,
+    api_backup_get_settings,
+    api_backup_list_downloads,
+    api_backup_list_pairing_tokens,
+    api_backup_list_runs,
+    api_backup_record_run,
+    api_backup_revoke_pairing_token,
+    api_backup_status,
+    api_backup_update_settings,
+    pwa_manifest,
+    pwa_service_worker,
+)
 from routes.jobs import (  # noqa: E402
     api_compress,
     api_convert,
@@ -192,6 +214,7 @@ __all__ = [
     "APP_DIR",
     "AUTH_COOKIE_NAME",
     "AUTH_SERVICE",
+    "BACKUP_SERVICE",
     "DB",
     "DOC_FORMATS",
     "EMAIL_SERVICE",
@@ -257,11 +280,13 @@ DB = Database(APP_DIR)
 EMAIL_SERVICE = EmailService()
 AUTH_SERVICE = AuthRetentionService(APP_DIR, DB, EMAIL_SERVICE)
 VAULT_SERVICE = VaultService(DB, AUTH_SERVICE._master_secret_bytes)
+BACKUP_SERVICE = BackupService(APP_DIR, DB, AUTH_SERVICE._master_secret_bytes)
 
 runtime.db = DB
 runtime.email_service = EMAIL_SERVICE
 runtime.auth_service = AUTH_SERVICE
 runtime.vault_service = VAULT_SERVICE
+runtime.backup_service = BACKUP_SERVICE
 
 HAS_WIN32_WORD = runtime.has_win32_word
 TRUST_PROXY_IP = runtime.trust_proxy_ip
@@ -281,6 +306,7 @@ _RUNTIME_FIELD_MAP = {
     "EMAIL_SERVICE": "email_service",
     "AUTH_SERVICE": "auth_service",
     "VAULT_SERVICE": "vault_service",
+    "BACKUP_SERVICE": "backup_service",
     "HAS_WIN32_WORD": "has_win32_word",
     "TRUST_PROXY_IP": "trust_proxy_ip",
     "STRICT_IP_BINDING": "strict_ip_binding",
@@ -317,7 +343,26 @@ routes = [
     Route("/healthz", healthz, methods=["GET"]),
     Route("/robots.txt", robots_txt, methods=["GET"]),
     Route("/sitemap.xml", sitemap_xml, methods=["GET"]),
+    Route("/manifest.webmanifest", pwa_manifest, methods=["GET"]),
+    Route("/sw.js", pwa_service_worker, methods=["GET"]),
     Route("/api/health", health, methods=["GET"]),
+    Route("/api/backup/settings", api_backup_get_settings, methods=["GET"]),
+    Route("/api/backup/settings", api_backup_update_settings, methods=["PUT"]),
+    Route("/api/backup/drive/status", api_backup_drive_status, methods=["GET"]),
+    Route("/api/backup/drive/connect", api_backup_drive_connect, methods=["POST"]),
+    Route("/api/backup/drive/callback", api_backup_drive_callback, methods=["GET"]),
+    Route("/api/backup/drive/disconnect", api_backup_drive_disconnect, methods=["POST"]),
+    Route("/api/backup/drive/token", api_backup_drive_token, methods=["POST"]),
+    Route("/api/backup/drive/upload", api_backup_drive_upload, methods=["POST"]),
+    Route("/api/backup/classify", api_backup_classify, methods=["POST"]),
+    Route("/api/backup/runs", api_backup_record_run, methods=["POST"]),
+    Route("/api/backup/runs", api_backup_list_runs, methods=["GET"]),
+    Route("/api/backup/status", api_backup_status, methods=["GET"]),
+    Route("/api/backup/pairing-tokens", api_backup_list_pairing_tokens, methods=["GET"]),
+    Route("/api/backup/pairing-token", api_backup_create_pairing_token, methods=["POST"]),
+    Route("/api/backup/pairing-token/{token_id}", api_backup_revoke_pairing_token, methods=["DELETE"]),
+    Route("/api/backup/downloads", api_backup_list_downloads, methods=["GET"]),
+    Route("/api/backup/downloads/{target}", api_backup_download_target, methods=["GET"]),
     Route("/api/auth/status", api_auth_status, methods=["GET"]),
     Route("/api/auth/upload-token", api_auth_upload_token, methods=["GET"]),
     Route("/api/auth/register", api_auth_register, methods=["POST"]),
@@ -448,8 +493,14 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
             _apply_cors_headers(preflight, origin)
             return preflight
 
+        is_public_backup_get = request.method == "GET" and (
+            path == "/api/backup/drive/callback"
+            or path == "/api/backup/downloads"
+            or path.startswith("/api/backup/downloads/")
+        )
         if path.startswith("/api/") and not (
-            (path.startswith("/api/share/d/") or path.startswith("/api/share/v/")) and request.method == "GET"
+            ((path.startswith("/api/share/d/") or path.startswith("/api/share/v/")) and request.method == "GET")
+            or is_public_backup_get
         ):
             sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
             if sec_fetch and sec_fetch != "same-origin":
@@ -486,8 +537,14 @@ class _SecurityMiddleware(BaseHTTPMiddleware):
         if _is_https_request(request):
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-            response.headers["Pragma"] = "no-cache"
+            if path == "/static/sw.js":
+                response.headers["Service-Worker-Allowed"] = "/"
+                response.headers["Cache-Control"] = "no-cache"
+            elif path.startswith("/api/backup/downloads/") and response.status_code == 200:
+                response.headers.setdefault("Cache-Control", "public, max-age=300")
+            else:
+                response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+                response.headers["Pragma"] = "no-cache"
         return response
 
 

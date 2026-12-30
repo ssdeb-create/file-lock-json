@@ -40,6 +40,14 @@
       "destination": "https://file-lock-json-sg.onrender.com/api/mcp/:path*"
     },
     {
+      "source": "/api/backup",
+      "destination": "https://file-lock-json-sg.onrender.com/api/backup"
+    },
+    {
+      "source": "/api/backup/:path*",
+      "destination": "https://file-lock-json-sg.onrender.com/api/backup/:path*"
+    },
+    {
       "source": "/api/health",
       "destination": "https://file-lock-json-sg.onrender.com/api/health"
     },
@@ -70,7 +78,7 @@
       ]
     },
     {
-      "source": "/((?!static/|robots\\.txt$|sitemap\\.xml$|lock-file$|compress-pdf$|convert-pdf$).*)",
+      "source": "/((?!static/|robots\\.txt$|sitemap\\.xml$|manifest\\.webmanifest$|lock-file$|compress-pdf$|convert-pdf$).*)",
       "headers": [
         { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate, max-age=0" },
         { "key": "Pragma", "value": "no-cache" }
@@ -86,6 +94,21 @@
       "source": "/static/(.*)",
       "headers": [
         { "key": "Cache-Control", "value": "public, max-age=86400, stale-while-revalidate=604800" }
+      ]
+    },
+    {
+      "source": "/(sw\\.js|static/sw\\.js)",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "Service-Worker-Allowed", "value": "/" },
+        { "key": "Content-Type", "value": "application/javascript; charset=utf-8" }
+      ]
+    },
+    {
+      "source": "/(manifest\\.webmanifest|static/manifest\\.webmanifest)",
+      "headers": [
+        { "key": "Content-Type", "value": "application/manifest+json; charset=utf-8" },
+        { "key": "Cache-Control", "value": "public, max-age=3600" }
       ]
     }
   ]

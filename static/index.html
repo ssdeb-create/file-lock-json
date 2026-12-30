@@ -9,6 +9,9 @@
   <meta name="google-site-verification" content="J9LSpJr83BtseCJncH7uMOzCeZSEqkeSyefSdA1gawE" />
   <link rel="canonical" href="https://file-lock-json.vercel.app/" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="apple-touch-icon" href="/static/icon-192.png" />
+  <link rel="manifest" href="/static/manifest.webmanifest" />
+  <meta name="theme-color" content="#2e6f5e" />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="File Lock — File Studio" />
   <meta property="og:title" content="File Lock (File Studio) — Convert, Compress, Merge &amp; Lock Documents" />
@@ -18,7 +21,7 @@
   <meta name="twitter:title" content="File Lock (File Studio) — Convert, Compress, Merge &amp; Lock Documents" />
   <meta name="twitter:description" content="Private online workspace to convert, compress, resize, merge, and password-lock PDF, Word, and image files." />
   <title>File Lock (File Studio) — Convert, Compress, Merge &amp; Lock Documents</title>
-  <link rel="stylesheet" href="/static/styles.css?v=20261227-2fa" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261230-backup" />
   <script src="/static/analytics-init.js"></script>
   <script defer src="/_vercel/insights/script.js"></script>
   <script type="application/ld+json">
@@ -59,6 +62,8 @@
         <button id="open2faBtn" class="ghost-btn hidden" type="button">2FA</button>
         <button id="openMcpBtn" class="ghost-btn hidden" type="button">AI Connectors</button>
         <button id="logoutBtn" class="ghost-btn hidden" type="button">Sign out</button>
+        <button id="pwaInstallBtn" class="ghost-btn hidden" type="button">Install app</button>
+        <button id="openDownloadsBtn" class="ghost-btn" type="button">Downloads</button>
         <button id="openUnlockBtn" class="ghost-btn" type="button">Unlock file</button>
         <button id="infoBtn" class="ghost-btn" type="button">Privacy</button>
       </div>
@@ -328,6 +333,18 @@
           </article>
         </div>
 
+        <section id="publicDownloadsSection" class="public-downloads-section" aria-labelledby="publicDownloadsTitle">
+          <div class="public-downloads-head">
+            <div>
+              <span class="seo-eyebrow">Desktop, Mobile &amp; PWA</span>
+              <h3 id="publicDownloadsTitle">Download &amp; Install File Lock</h3>
+              <p class="seo-lead">Get the Auto Backup agent packaged with File Lock on <strong>Windows 11</strong>, <strong>Linux</strong>, and <strong>Android</strong> — or install the web app directly.</p>
+            </div>
+            <span class="platform-scope-pill">Windows 11 &amp; Linux desktop only</span>
+          </div>
+          <div id="publicDownloadsHost" class="downloads-host" data-downloads-host="public"></div>
+        </section>
+
         <div class="seo-faq">
           <h3>Frequently Asked Questions</h3>
           <details>
@@ -434,6 +451,30 @@
               <span class="tab-copy">
                 <span class="tab-title">File Sorter</span>
                 <span class="tab-sub">Vault &amp; AI folders</span>
+              </span>
+            </button>
+          </nav>
+        </div>
+
+        <div id="backupSidebarGroup" class="sidebar-group">
+          <div class="sidebar-label">Backup &amp; Apps</div>
+          <nav class="mode-tabs" role="tablist" aria-label="Backup and downloads">
+            <button class="tab-btn" data-mode="backup" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Auto Backup</span>
+                <span class="tab-sub">Drive sync &amp; MCP</span>
+              </span>
+            </button>
+            <button class="tab-btn" data-mode="downloads" type="button" role="tab" aria-selected="false">
+              <span class="tab-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              </span>
+              <span class="tab-copy">
+                <span class="tab-title">Downloads</span>
+                <span class="tab-sub">Win11, Linux &amp; APK</span>
               </span>
             </button>
           </nav>
@@ -1292,6 +1333,361 @@
           </div>
         </section>
       </div>
+
+      <!-- AUTO BACKUP WORKSTATION (SIGNED-IN; SIGN-IN PROMPT FOR GUESTS) -->
+      <div id="backupWorkspaceMain" class="workspace-main hidden">
+        <div class="workspace-head">
+          <div>
+            <h2>Auto Backup</h2>
+            <p class="workspace-sub">Periodic Google Drive backup synced across Windows 11, Linux, and Android — bound to your signed-in email ID.</p>
+          </div>
+          <div class="vault-head-actions">
+            <button id="backupGoDownloadsBtn" class="ghost-btn" type="button">Downloads</button>
+            <button id="backupRefreshBtn" class="ghost-btn" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div id="backupNoticeBox" class="alert-success mb-14 hidden" role="status"></div>
+        <div id="backupErrorBox" class="alert-error mb-14 mt-0 hidden" role="alert"></div>
+
+        <!-- Signed-out / Guest prompt -->
+        <section id="backupSignedOutCard" class="workspace-card backup-gate-card">
+          <div class="backup-gate-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+          </div>
+          <h3>Sign in to set up Auto Backup</h3>
+          <p class="workspace-sub">Auto Backup links your Google Drive account to your exact File Lock email ID, syncs periodic schedules across Windows 11, Linux, and Android, and tracks backup runs privately.</p>
+          <div class="auth-actions-row mt-16">
+            <button id="backupSignInBtn" type="button" class="primary-btn compact-btn">Sign In / Create Account</button>
+            <button id="backupGateDownloadsBtn" type="button" class="ghost-dark-btn">View Downloads</button>
+          </div>
+        </section>
+
+        <!-- Signed-in Backup Controls -->
+        <div id="backupSignedInBody" class="hidden">
+          <!-- Google Drive Same-Email Connection Card -->
+          <section id="backupDriveCard" class="workspace-card">
+            <div class="results-header">
+              <div>
+                <div class="backup-card-title-row">
+                  <h3>Google Drive Connection</h3>
+                  <span class="scope-chip" title="Least-privilege OAuth scope">drive.file</span>
+                  <span id="backupDriveBadge" class="scan-status-pill">Not Connected</span>
+                </div>
+                <p class="subtitle-dark">Backs up exclusively to Google Drive for the <strong>exact same email ID</strong> as your File Lock account.</p>
+              </div>
+              <div class="results-actions">
+                <button id="backupDriveConnectBtn" type="button" class="primary-btn compact-btn">Connect Google Drive</button>
+                <button id="backupDriveDisconnectBtn" type="button" class="del-small-btn hidden">Disconnect</button>
+              </div>
+            </div>
+
+            <div id="backupDriveMismatchAlert" class="alert-error mt-0 mb-14 hidden" role="alert"></div>
+
+            <div class="backup-email-grid">
+              <div class="backup-email-cell">
+                <span class="backup-cell-label">File Lock Account Email</span>
+                <strong id="backupExpectedEmail">—</strong>
+              </div>
+              <div class="backup-email-cell">
+                <span class="backup-cell-label">Connected Google Drive Email</span>
+                <strong id="backupDriveEmail">Not connected</strong>
+              </div>
+              <div class="backup-email-cell">
+                <span class="backup-cell-label">Token Status</span>
+                <strong id="backupDriveExpiry">—</strong>
+              </div>
+            </div>
+            <p id="backupDriveHint" class="helper-note"></p>
+          </section>
+
+          <!-- Android Native Bridge Controls (shown only inside Android APK WebView) -->
+          <section id="backupAndroidBridgeCard" class="workspace-card hidden">
+            <div class="results-header">
+              <div>
+                <div class="backup-card-title-row">
+                  <h3>This Android Device</h3>
+                  <span class="scan-status-pill ok">APK Connected</span>
+                </div>
+                <p id="backupAndroidBridgeState" class="subtitle-dark">Control native WorkManager backup, permissions, and folder access on this phone.</p>
+              </div>
+              <div class="results-actions">
+                <button id="backupAndroidRunNowBtn" type="button" class="primary-btn compact-btn">Back up now</button>
+                <button id="backupAndroidNativeBtn" type="button" class="ghost-dark-btn">Native settings</button>
+                <button id="backupAndroidPermsBtn" type="button" class="ghost-dark-btn">Permissions</button>
+                <button id="backupAndroidFolderBtn" type="button" class="ghost-dark-btn">Pick folder</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Periodic Backup Settings Form -->
+          <section class="workspace-card">
+            <form id="backupSettingsForm" novalidate>
+              <div class="results-header">
+                <div>
+                  <div class="backup-card-title-row">
+                    <h3>Periodic Backup Settings</h3>
+                    <span id="backupDirtyBadge" class="scan-status-pill ok">Synced</span>
+                  </div>
+                  <p class="subtitle-dark">Changes sync automatically to both your desktop (Windows 11 / Linux) and Android apps.</p>
+                </div>
+                <div class="results-actions">
+                  <button id="backupDiscardBtn" type="button" class="ghost-dark-btn hidden">Discard</button>
+                  <button id="backupSaveTopBtn" type="submit" class="primary-btn compact-btn" disabled>Save settings</button>
+                </div>
+              </div>
+
+              <!-- Master Toggle -->
+              <label class="backup-switch-card">
+                <div class="backup-switch-copy">
+                  <strong>Enable Auto Backup</strong>
+                  <span>Allow scheduled backups on your connected Windows 11, Linux, and Android devices.</span>
+                </div>
+                <span class="backup-switch">
+                  <input id="backupEnabledToggle" type="checkbox" />
+                  <span class="backup-slider" aria-hidden="true"></span>
+                </span>
+              </label>
+
+              <!-- Prominent MCP Sorting Toggle -->
+              <div id="backupMcpBox" class="backup-mcp-box">
+                <label class="backup-switch-card backup-mcp-switch-row">
+                  <div class="backup-switch-copy">
+                    <div class="backup-card-title-row">
+                      <strong>File Lock MCP Sorting</strong>
+                      <span id="backupMcpStateBadge" class="backup-mcp-pill on">ON</span>
+                    </div>
+                    <span id="backupMcpDesc">ON: Uses File Lock MCP <code>sort_folder</code> and organizes into <code>DailyBackup/&lt;Domain&gt;/&lt;YYYY-MM-DD&gt;/</code> + <code>_manifests/</code>.</span>
+                  </div>
+                  <span class="backup-switch">
+                    <input id="backupUseMcpToggle" type="checkbox" checked />
+                    <span class="backup-slider" aria-hidden="true"></span>
+                  </span>
+                </label>
+
+                <div id="backupMcpSubOpts" class="sub-options mt-12">
+                  <label class="checkbox-card">
+                    <input id="backupMcpOcrToggle" type="checkbox" checked />
+                    <span>Use OCR for scanned PDFs &amp; images</span>
+                  </label>
+                  <label class="checkbox-card">
+                    <input id="backupMcpAiToggle" type="checkbox" />
+                    <span>Use AI classification assist</span>
+                  </label>
+                </div>
+
+                <div class="backup-layout-preview">
+                  <span class="backup-cell-label">Google Drive layout preview</span>
+                  <code id="backupLayoutPreview">DailyBackup/&lt;Domain&gt;/&lt;YYYY-MM-DD&gt;/  (+ _manifests/)</code>
+                </div>
+              </div>
+
+              <!-- Schedule Settings -->
+              <div class="options-panel">
+                <div class="section-label">Schedule</div>
+                <div class="sub-tabs backup-mode-tabs" role="radiogroup" aria-label="Schedule mode">
+                  <button type="button" class="sub-tab-btn active" data-bsched="daily">Daily</button>
+                  <button type="button" class="sub-tab-btn" data-bsched="interval">Every N Hours</button>
+                  <button type="button" class="sub-tab-btn" data-bsched="manual">Manual</button>
+                </div>
+
+                <div class="sub-options mt-8">
+                  <div id="backupTimeField" class="opt-field">
+                    <label for="backupScheduleTime">Schedule Time (24h)</label>
+                    <input id="backupScheduleTime" class="text-input" type="time" value="23:45" />
+                  </div>
+                  <div id="backupIntervalField" class="opt-field hidden">
+                    <label for="backupIntervalHours">Interval (hours, 1–168)</label>
+                    <input id="backupIntervalHours" class="num-input" type="number" min="1" max="168" value="24" />
+                  </div>
+                </div>
+
+                <div id="backupDaysWrap" class="mt-16">
+                  <div class="section-label">Days of Week</div>
+                  <div class="backup-days-grid" role="group" aria-label="Days of week">
+                    <button type="button" class="backup-day-btn active" data-bday="0" aria-pressed="true">Sun</button>
+                    <button type="button" class="backup-day-btn active" data-bday="1" aria-pressed="true">Mon</button>
+                    <button type="button" class="backup-day-btn active" data-bday="2" aria-pressed="true">Tue</button>
+                    <button type="button" class="backup-day-btn active" data-bday="3" aria-pressed="true">Wed</button>
+                    <button type="button" class="backup-day-btn active" data-bday="4" aria-pressed="true">Thu</button>
+                    <button type="button" class="backup-day-btn active" data-bday="5" aria-pressed="true">Fri</button>
+                    <button type="button" class="backup-day-btn active" data-bday="6" aria-pressed="true">Sat</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Source Folders & Android Categories -->
+              <div class="options-panel">
+                <div class="section-label">PC Source Folders <span class="label-hint">Windows 11 &amp; Linux</span></div>
+                <div class="backup-check-row">
+                  <label class="checkbox-card">
+                    <input type="checkbox" class="backup-pc-preset" value="AUTO_DOCUMENTS" checked />
+                    <span>Documents</span>
+                  </label>
+                  <label class="checkbox-card">
+                    <input type="checkbox" class="backup-pc-preset" value="AUTO_PICTURES" checked />
+                    <span>Pictures</span>
+                  </label>
+                  <label class="checkbox-card">
+                    <input type="checkbox" class="backup-pc-preset" value="AUTO_DOWNLOADS" checked />
+                    <span>Downloads</span>
+                  </label>
+                </div>
+
+                <div class="inline-action-row mt-12">
+                  <input id="backupCustomPathInput" class="text-input" type="text" maxlength="260" placeholder="Add custom PC folder path (e.g. D:\Projects or ~/Notes)" />
+                  <button id="backupAddPathBtn" type="button" class="ghost-dark-btn">Add path</button>
+                </div>
+                <ul id="backupCustomPathsList" class="backup-paths-list mt-8"></ul>
+
+                <div class="section-label mt-16">Android Mobile Categories &amp; Power Rules</div>
+                <div class="backup-check-row">
+                  <label class="checkbox-card">
+                    <input type="checkbox" class="backup-android-cat" value="photos" checked />
+                    <span>Photos</span>
+                  </label>
+                  <label class="checkbox-card">
+                    <input type="checkbox" class="backup-android-cat" value="documents" checked />
+                    <span>Documents</span>
+                  </label>
+                  <label class="checkbox-card">
+                    <input type="checkbox" class="backup-android-cat" value="downloads" checked />
+                    <span>Downloads</span>
+                  </label>
+                  <label class="checkbox-card">
+                    <input id="backupWifiOnlyToggle" type="checkbox" checked />
+                    <span>Wi-Fi only</span>
+                  </label>
+                  <label class="checkbox-card">
+                    <input id="backupChargingOnlyToggle" type="checkbox" />
+                    <span>Charging only</span>
+                  </label>
+                </div>
+              </div>
+
+              <!-- File & Remote Folder Rules -->
+              <div class="options-panel">
+                <div class="section-label">File &amp; Destination Rules</div>
+                <div class="backup-rules-grid">
+                  <div class="opt-field">
+                    <label for="backupDateMatchMode">Date Match Mode</label>
+                    <select id="backupDateMatchMode" class="select-input">
+                      <option value="Both" selected>Both (Created or Modified)</option>
+                      <option value="Created">Created date only</option>
+                      <option value="Modified">Modified date only</option>
+                    </select>
+                  </div>
+                  <div class="opt-field">
+                    <label for="backupMaxFileSizeMB">Max File Size (MB) <span class="label-hint">0 = unlimited</span></label>
+                    <input id="backupMaxFileSizeMB" class="num-input" type="number" min="0" max="5000" value="500" />
+                  </div>
+                  <div class="opt-field">
+                    <label for="backupRemoteRootFolder">Remote Root Folder</label>
+                    <input id="backupRemoteRootFolder" class="text-input" type="text" maxlength="64" value="DailyBackup" placeholder="DailyBackup" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="backup-save-bar">
+                <button id="backupSaveBtn" type="submit" class="primary-btn compact-btn" disabled>Save backup settings</button>
+                <span id="backupSavedStatus" class="subtitle-dark">All changes synced</span>
+              </div>
+            </form>
+          </section>
+
+          <!-- PC & Android App Pairing / Connection Card -->
+          <section id="backupPairingCard" class="workspace-card">
+            <div class="results-header">
+              <div>
+                <h3>Connect Desktop &amp; Android Apps</h3>
+                <p class="subtitle-dark">Generate a scoped pairing token so your installed Windows 11, Linux, or Android app connects to this account securely.</p>
+              </div>
+            </div>
+
+            <div class="opt-field">
+              <label for="backupBackendUrlInput">Backend URL</label>
+              <div class="inline-action-row mt-4">
+                <input id="backupBackendUrlInput" class="text-input" type="text" readonly />
+                <button id="backupCopyBackendUrlBtn" type="button" class="ghost-dark-btn">Copy URL</button>
+              </div>
+            </div>
+
+            <form id="backupPairForm" class="backup-pair-form mt-12">
+              <input id="backupPairLabelInput" class="text-input" type="text" maxlength="64" placeholder="Device label (e.g. Home Win11 PC)" />
+              <select id="backupPairDeviceSelect" class="select-input" aria-label="Device platform">
+                <option value="pc-win11">Windows 11</option>
+                <option value="pc-linux">Linux</option>
+                <option value="android">Android</option>
+              </select>
+              <button id="backupCreateTokenBtn" type="submit" class="primary-btn compact-btn">Generate token</button>
+            </form>
+
+            <div id="backupNewTokenBox" class="mcp-token-box hidden">
+              <strong>Copy your pairing token now (shown only once):</strong>
+              <div class="inline-action-row mt-4">
+                <input id="backupNewTokenInput" class="text-input" type="text" readonly />
+                <button id="backupCopyTokenBtn" type="button" class="ghost-dark-btn">Copy token</button>
+              </div>
+              <div class="mcp-snippet-wrap mt-8">
+                <div class="md-preview-head">
+                  <span>Windows 11 / Linux CLI pairing command</span>
+                  <button id="backupCopyCmdBtn" type="button" class="ghost-dark-btn">Copy command</button>
+                </div>
+                <pre id="backupPairCmdPreview" class="md-preview-code"></pre>
+              </div>
+            </div>
+
+            <div class="mt-16">
+              <strong>Active pairing tokens</strong>
+              <ul id="backupTokensList" class="mcp-tokens-list mt-8"></ul>
+            </div>
+          </section>
+
+          <!-- Recent Backup Runs Table -->
+          <section id="backupRunsCard" class="workspace-card">
+            <div class="results-header">
+              <div>
+                <h3>Recent Backup Runs</h3>
+                <p class="subtitle-dark">Latest execution history across Windows 11, Linux, and Android devices.</p>
+              </div>
+              <div class="results-actions">
+                <button id="backupRunsRefreshBtn" type="button" class="ghost-dark-btn">Refresh</button>
+              </div>
+            </div>
+
+            <div id="backupLatestStrip" class="backup-latest-strip"></div>
+
+            <div id="backupRunsEmpty" class="history-empty hidden">No backup runs recorded yet. Connect a device and run your first backup.</div>
+            <div id="backupRunsTableWrap" class="backup-table-wrap hidden">
+              <table class="backup-runs-table">
+                <thead>
+                  <tr>
+                    <th>Platform</th>
+                    <th>Status</th>
+                    <th>Files</th>
+                    <th>MCP</th>
+                    <th>Timestamp</th>
+                    <th>Details / Error</th>
+                  </tr>
+                </thead>
+                <tbody id="backupRunsTbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- DOWNLOADS & INSTALL WORKSTATION (ALL USERS) -->
+      <div id="downloadsWorkspaceMain" class="workspace-main hidden">
+        <div class="workspace-head">
+          <div>
+            <h2>Download &amp; Install</h2>
+            <p class="workspace-sub">Install File Lock with Auto Backup on Windows 11, Linux, and Android — or install the web app directly.</p>
+          </div>
+          <span class="platform-scope-pill">Desktop app: Windows 11 &amp; Linux only</span>
+        </div>
+        <div id="workspaceDownloadsHost" class="downloads-host" data-downloads-host="workspace"></div>
+      </div>
     </div>
   </main>
 
@@ -1832,8 +2228,9 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js?v=20261227-2fa"></script>
+  <script src="/static/app.js?v=20261230-backup"></script>
   <script src="/static/scanner.js?v=20261227-p3"></script>
   <script src="/static/vault.js?v=20261227-p3"></script>
+  <script src="/static/backup.js?v=20261230-backup"></script>
 </body>
 </html>

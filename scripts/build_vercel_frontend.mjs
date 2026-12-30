@@ -40,6 +40,14 @@ function minifyCssSafe(cssText) {
     .trim();
 }
 
+const UNHASHED_STATIC_FILES = new Set([
+  "sw.js",
+  "manifest.webmanifest",
+  "icon-192.png",
+  "icon-512.png",
+  "icon-maskable-512.png",
+]);
+
 const hashedMap = new Map();
 for (const entry of fs.readdirSync(staticDir, { withFileTypes: true })) {
   if (!entry.isFile() || entry.name === "index.html") continue;
@@ -48,12 +56,37 @@ for (const entry of fs.readdirSync(staticDir, { withFileTypes: true })) {
   if (entry.name.endsWith(".css")) {
     buf = Buffer.from(minifyCssSafe(buf.toString("utf8")), "utf8");
   }
+  if (UNHASHED_STATIC_FILES.has(entry.name)) {
+    fs.writeFileSync(path.join(distStaticDir, entry.name), buf);
+    continue;
+  }
   const ext = path.extname(entry.name);
   const stem = path.basename(entry.name, ext);
   const digest = hashContent(buf);
   const outName = `${stem}.${digest}${ext}`;
   fs.writeFileSync(path.join(distStaticDir, outName), buf);
   hashedMap.set(entry.name, outName);
+}
+
+// Rewrite any hashed asset refs (e.g., favicon.svg) inside copied manifest.webmanifest
+// and publish root-level sw.js + manifest.webmanifest for full-origin PWA scope.
+const distManifestPath = path.join(distStaticDir, "manifest.webmanifest");
+if (fs.existsSync(distManifestPath)) {
+  let manifestText = fs.readFileSync(distManifestPath, "utf8");
+  for (const [origName, hashedName] of hashedMap.entries()) {
+    const escaped = origName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    manifestText = manifestText.replace(
+      new RegExp(`/static/${escaped}(?:\\?v=[^"'\\s>]+)?`, "g"),
+      `/static/${hashedName}`
+    );
+  }
+  fs.writeFileSync(distManifestPath, manifestText, "utf8");
+  fs.writeFileSync(path.join(distDir, "manifest.webmanifest"), manifestText, "utf8");
+}
+
+const distSwPath = path.join(distStaticDir, "sw.js");
+if (fs.existsSync(distSwPath)) {
+  fs.copyFileSync(distSwPath, path.join(distDir, "sw.js"));
 }
 
 let indexHtml = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");

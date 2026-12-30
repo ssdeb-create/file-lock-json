@@ -78,11 +78,18 @@ jobs:
             echo "ANDROID_KEY_PASSWORD=$GEN_PASS" >> "$GITHUB_ENV"
           fi
 
+      - name: Run Android unit tests
+        working-directory: android
+        env:
+          ANDROID_API_BASE_URL: https://file-lock-json-sg.onrender.com
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
+
       - name: Build universal release APK
         working-directory: android
         env:
           ANDROID_VERSION_CODE: ${{ github.run_number }}
           ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
+          ANDROID_API_BASE_URL: https://file-lock-json-sg.onrender.com
         run: gradle --no-daemon --stacktrace :app:assembleRelease
 
       - name: Verify APK signature and metadata

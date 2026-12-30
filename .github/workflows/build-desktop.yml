@@ -1,0 +1,123 @@
+name: Build Desktop Auto Backup
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to attach artifacts to (e.g. desktop-v1.0.0)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "desktop-v*"
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  # Supported desktop targets ONLY: Windows 11 (x64) and Linux (x64). No macOS job.
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-11
+            archive: filelock-backup-windows-11-x64.zip
+            checksum: SHA256SUMS-windows-11.txt
+          - os: ubuntu-latest
+            target: linux
+            archive: filelock-backup-linux-x64.tar.gz
+            checksum: SHA256SUMS-linux.txt
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller pytest mcp cryptography pillow pymupdf lxml tiktoken segno
+
+      - name: Run desktop unit tests
+        run: python -m pytest desktop/tests/test_desktop_backup.py -v
+
+      - name: Verify installer script syntax (Windows 11 PowerShell)
+        if: matrix.target == 'windows-11'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            "${{ github.workspace }}/desktop/installers/install-windows11.ps1",
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+
+      - name: Verify installer script syntax (Linux bash)
+        if: matrix.target == 'linux'
+        run: bash -n desktop/installers/install-linux.sh
+
+      - name: Build packaged desktop archive
+        env:
+          FILELOCK_BACKUP_TEST_OS: ${{ matrix.target == 'windows-11' && 'windows' || 'linux' }}
+          FILELOCK_BACKUP_TEST_WIN_BUILD: ${{ matrix.target == 'windows-11' && '22631' || '' }}
+        run: python desktop/build_desktop.py
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: filelock-backup-${{ matrix.target }}-x64
+          path: |
+            desktop/artifacts/${{ matrix.archive }}
+            desktop/artifacts/${{ matrix.checksum }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum filelock-backup-windows-11-x64.zip filelock-backup-linux-x64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish artifacts to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: "File Lock Auto Backup Desktop ${{ inputs.release_tag || github.ref_name }}"
+          body: |
+            Supported desktop platforms only: **Windows 11 (x64, build >= 22000)** and **Linux (x64)**.
+            macOS / Windows 10 are not supported.
+          files: |
+            release-assets/filelock-backup-windows-11-x64.zip
+            release-assets/filelock-backup-linux-x64.tar.gz
+            release-assets/SHA256SUMS.txt

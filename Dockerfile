@@ -23,6 +23,7 @@ COPY --chown=appuser:appgrp auth_service.py /app/auth_service.py
 COPY --chown=appuser:appgrp vault_storage.py /app/vault_storage.py
 COPY --chown=appuser:appgrp ai_sorter.py /app/ai_sorter.py
 COPY --chown=appuser:appgrp vault_service.py /app/vault_service.py
+COPY --chown=appuser:appgrp backup_service.py /app/backup_service.py
 COPY --chown=appuser:appgrp file_lock.py /app/file_lock.py
 COPY --chown=appuser:appgrp remote_mcp.py /app/remote_mcp.py
 COPY --chown=appuser:appgrp mcp_oauth.py /app/mcp_oauth.py
@@ -31,6 +32,7 @@ COPY --chown=appuser:appgrp Start-ScannerBridge.bat /app/Start-ScannerBridge.bat
 COPY --chown=appuser:appgrp lfc_core /app/lfc_core
 COPY --chown=appuser:appgrp routes /app/routes
 COPY --chown=appuser:appgrp static /app/static
+COPY --chown=appuser:appgrp releases /app/releases
 
 RUN mkdir -p /app/jobs /app/data && chown -R appuser:appgrp /app/jobs /app/data
 
