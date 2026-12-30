@@ -14,7 +14,7 @@ import java.net.URLEncoder
 import java.util.Locale
 
 /**
- * HTTPS-only client for File Lock's /api/backup/* REST API.
+ * HTTPS-only client for File Lock's /api/backup/ REST API endpoints.
  * Supports either long-lived revocable Bearer pairing tokens (`lfc_bak_...`) or
  * the WebView `lfc_auth` session cookie for initial session bootstrapping.
  */
