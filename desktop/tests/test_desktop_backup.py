@@ -31,7 +31,7 @@ from filelock_backup.gdrive import (
     verify_same_email,
 )
 from filelock_backup.launcher import build_linux_desktop_entry
-from filelock_backup.mcp_sorter import organize_staging
+from filelock_backup.mcp_sorter import organize_staging, select_mcp_server_command
 from filelock_backup.platform_guard import (
     UnsupportedPlatformError,
     check_platform_supported,
@@ -561,3 +561,64 @@ class TestLoopbackBridgeSecurity:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+
+# ---------------- 8. Frozen Entrypoint & Direct Execution ----------------
+
+class TestEntrypointAndFrozenMcp:
+    def test_entrypoint_and_dunder_main_run_directly(self) -> None:
+        import subprocess
+
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        env["FILELOCK_BACKUP_TEST_OS"] = "Linux"
+        env["FILELOCK_BACKUP_TEST_WIN_BUILD"] = ""
+
+        r_help = subprocess.run(
+            [sys.executable, str(DESKTOP_DIR / "entrypoint.py"), "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert r_help.returncode == 0, r_help.stderr
+        assert "check-platform" in r_help.stdout
+
+        r_entry = subprocess.run(
+            [sys.executable, str(DESKTOP_DIR / "entrypoint.py"), "check-platform"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert r_entry.returncode == 0, r_entry.stderr
+        assert json.loads(r_entry.stdout)["deviceType"] == "pc-linux"
+
+        r_main = subprocess.run(
+            [sys.executable, str(DESKTOP_DIR / "filelock_backup" / "__main__.py"), "check-platform"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        assert r_main.returncode == 0, r_main.stderr
+        assert json.loads(r_main.stdout)["deviceType"] == "pc-linux"
+
+    def test_frozen_mcp_command_uses_internal_flag_even_when_bundled_script_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundled = tmp_path / "mcp_server.py"
+        bundled.write_text("# bundled", encoding="utf-8")
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+
+        cmd, args = select_mcp_server_command(server_script=bundled, python_exe=sys.executable, explicit_script=False)
+        assert cmd == sys.executable
+        assert args == ["--run-mcp-server"]
+
+        # Explicit external override still invokes that script via python_exe.
+        cmd2, args2 = select_mcp_server_command(server_script=bundled, python_exe="python3", explicit_script=True)
+        assert cmd2 == "python3"
+        assert args2 == [str(bundled.resolve()), "--transport", "stdio"]

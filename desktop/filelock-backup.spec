@@ -24,6 +24,7 @@ datas = [
 
 hiddenimports = [
     "filelock_backup",
+    "filelock_backup.__main__",
     "filelock_backup.platform_guard",
     "filelock_backup.config",
     "filelock_backup.api_client",
@@ -59,7 +60,7 @@ hiddenimports = [
 ]
 
 a = Analysis(
-    [os.path.join(SPEC_DIR, "filelock_backup", "__main__.py")],
+    [os.path.join(SPEC_DIR, "entrypoint.py")],
     pathex=[SPEC_DIR, REPO_ROOT],
     binaries=[],
     datas=datas,

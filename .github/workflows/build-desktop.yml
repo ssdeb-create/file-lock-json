@@ -78,6 +78,12 @@ jobs:
           FILELOCK_BACKUP_TEST_WIN_BUILD: ${{ matrix.target == 'windows-11' && '22631' || '' }}
         run: python desktop/build_desktop.py
 
+      - name: Smoke-test frozen desktop binary and bundled MCP stdio server
+        env:
+          FILELOCK_BACKUP_TEST_OS: ${{ matrix.target == 'windows-11' && 'windows' || 'linux' }}
+          FILELOCK_BACKUP_TEST_WIN_BUILD: ${{ matrix.target == 'windows-11' && '22631' || '' }}
+        run: python desktop/smoke_test_frozen.py
+
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v4
         with:

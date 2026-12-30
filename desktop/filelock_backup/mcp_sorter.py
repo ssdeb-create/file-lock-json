@@ -71,11 +71,28 @@ def _extract_tool_payload(result: Any) -> dict[str, Any]:
     raise RuntimeError("MCP tool returned no parseable JSON payload.")
 
 
+def select_mcp_server_command(
+    *,
+    server_script: Path | None,
+    python_exe: str,
+    explicit_script: bool = False,
+) -> tuple[str, list[str]]:
+    """Choose the stdio MCP server command for frozen vs source execution."""
+    if getattr(sys, "frozen", False) and not explicit_script:
+        return sys.executable, ["--run-mcp-server"]
+    if server_script is None or not server_script.is_file():
+        if getattr(sys, "frozen", False):
+            return sys.executable, ["--run-mcp-server"]
+        raise FileNotFoundError("Local filelock mcp_server.py not found.")
+    return python_exe, [str(server_script.resolve()), "--transport", "stdio"]
+
+
 async def _run_local_mcp_sort_async(
     staging_dir: Path,
     *,
     server_script: Path | None,
     python_exe: str,
+    explicit_script: bool,
     dry_run: bool,
     use_ai: bool,
     ocr: bool,
@@ -90,14 +107,11 @@ async def _run_local_mcp_sort_async(
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
 
-    if getattr(sys, "frozen", False) and (server_script is None or not server_script.is_file()):
-        command = sys.executable
-        args = ["--run-mcp-server"]
-    else:
-        if server_script is None or not server_script.is_file():
-            raise FileNotFoundError("Local filelock mcp_server.py not found.")
-        command = python_exe
-        args = [str(server_script.resolve()), "--transport", "stdio"]
+    command, args = select_mcp_server_command(
+        server_script=server_script,
+        python_exe=python_exe,
+        explicit_script=explicit_script,
+    )
 
     server_params = StdioServerParameters(
         command=command,
@@ -154,6 +168,7 @@ def run_local_mcp_sort(
             staging_dir,
             server_script=script_path,
             python_exe=exe,
+            explicit_script=bool((mcp_server_script or "").strip()),
             dry_run=dry_run,
             use_ai=use_ai,
             ocr=ocr,
