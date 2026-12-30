@@ -253,7 +253,11 @@ data class BackupSettings(
                 .trim()
                 .trim('.')
                 .take(80)
-            return if (cleaned.isBlank() || cleaned == "_manifests") fallback else cleaned
+            return if (cleaned.isBlank() || cleaned == "_manifests" || cleaned.all { it == '_' || it == '.' }) {
+                fallback
+            } else {
+                cleaned
+            }
         }
 
         fun sanitizeFilename(raw: String, fallback: String = "backup_file"): String {
