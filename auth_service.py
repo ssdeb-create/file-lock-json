@@ -992,9 +992,12 @@ class AuthRetentionService:
         if not (em_ok and totp_ok):
             remaining = max(0, MAX_TWO_FACTOR_ATTEMPTS - int(rec["attempts"]) - 1)
             att_txt = f"{remaining} attempt{'s' if remaining != 1 else ''} left"
-            if purpose == "enroll":
+            if purpose in {"enroll", "login"}:
                 if not em_ok and not totp_ok:
-                    detail = "Both the recovery email code and authenticator app code did not match"
+                    detail = (
+                        "Both the recovery email code and authenticator app code did not match "
+                        "(note: these are two separate 6-digit codes and will be different)"
+                    )
                 elif not em_ok:
                     detail = "The recovery email code did not match. Check the latest email sent to your recovery address"
                 else:
@@ -1013,7 +1016,7 @@ class AuthRetentionService:
                         )
                 raise AuthError(f"{detail} ({att_txt}).", status_code=400, code="wrong_code")
             raise AuthError(
-                f"Incorrect verification code(s). Both your recovery email code and a fresh authenticator app code must match ({att_txt}).",
+                f"Incorrect verification code(s) ({att_txt}). Enter the latest 6-digit code from your recovery email and the current 6-digit code from your authenticator app — these are two separate codes and will be different from each other.",
                 status_code=400,
                 code="wrong_code",
             )
