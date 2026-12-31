@@ -22,19 +22,32 @@ The desktop agent integrates directly with the **File Lock** web application (`h
 ## Installation
 
 ### Windows 11
-Extract `filelock-backup-windows-11-x64.zip` and run:
+Extract `filelock-backup-windows-11-x64.zip`, open PowerShell inside the extracted `filelock-backup` folder (where `install-windows11.ps1` sits), and run:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install-windows11.ps1
 ```
 Pass `-CreateDesktopShortcut` and/or `-RegisterSchedule` as needed, or `-Uninstall` to remove.
 
 ### Linux
-Extract `filelock-backup-linux-x64.tar.gz` and run:
+Extract `filelock-backup-linux-x64.tar.gz`, enter the extracted `filelock-backup` directory, and run:
 ```bash
 chmod +x ./install-linux.sh
 ./install-linux.sh --register-schedule
 ```
 Pass `--uninstall` to remove.
+
+## AI Sorter Automatic Fallback (`v2.1.2`)
+
+The bundled sorter (`ai_sorter.py`) forwards your User/shell environment variables into the local MCP server subprocess and falls back automatically when `mcpSortUseAi` is enabled:
+
+- **Gemini keys & models:** `GEMINI_API_KEYS` (comma-separated) / `GEMINI_API_KEY`, `GEMINI_MODELS` / `GEMINI_MODEL` (default chain: `gemini-3.1-flash-lite` → `gemini-3-flash-preview` → `gemini-3.5-flash-lite`).
+- **OpenAI-compatible fallback:** `AI_API_KEYS` / `AI_API_KEY`, `AI_BASE_URL`, `AI_MODELS` / `AI_MODEL`, plus optional `AI_FALLBACK_PROVIDERS` JSON list.
+- **Budgets & resilience:** `AI_FALLBACK_DEADLINE_SEC` (`12.0s`), `AI_FALLBACK_CALL_TIMEOUT_SEC` (`5.0s`), per-slot circuit breaker (`429`/`404`/`401`/`5xx` cooldowns + half-open recovery + round-robin rotation), and guaranteed offline fallback to `local-smart`.
+
+## Packaging & CI Notes
+
+- **Frozen entrypoint (`v2.1.1+`):** PyInstaller builds enter through `desktop/entrypoint.py` (avoiding the relative-import crash on `__main__.py`), and `mcp_sorter.select_mcp_server_command()` launches the bundled binary with `--run-mcp-server` when frozen.
+- **CI smoke tests:** `.github/workflows/build-desktop.yml` runs `python desktop/smoke_test_frozen.py` (`--version`, `--help`, `check-platform`, and an MCP stdio handshake confirming `sort_folder`) on both `windows-latest` and `ubuntu-latest` before publishing release archives.
 
 ## Common CLI Commands
 
