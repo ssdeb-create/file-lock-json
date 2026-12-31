@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import io
 import json
 import math
 import os
+import random
 import re
+import subprocess
+import tempfile
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pymupdf
 from lxml import etree
@@ -24,6 +32,23 @@ TEXT_EXTENSIONS = {
     ".js", ".jsx", ".ts", ".tsx", ".mjs", ".py", ".rb", ".go", ".rs",
     ".java", ".c", ".h", ".cpp", ".hpp", ".cs", ".sh", ".ps1", ".sql", ".rtf",
 }
+
+_COMPOUND_EXTS = (
+    ".fastq.gz", ".fq.gz", ".fasta.gz", ".fa.gz", ".fna.gz",
+    ".vcf.gz", ".bcf.gz", ".gtf.gz", ".gff.gz", ".gff3.gz", ".bed.gz",
+    ".tar.gz", ".tar.bz2", ".tar.xz",
+)
+_RUN_ID_RE = re.compile(r"^(?:srr|err|drr|gse|gsm)\d{4,}(?:$|[^0-9])", re.IGNORECASE)
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_MAX_XML_BYTES = 8 * 1024 * 1024
+
+
+def _effective_ext(file_name: str) -> str:
+    low = (file_name or "").lower()
+    for ext in _COMPOUND_EXTS:
+        if low.endswith(ext):
+            return ext
+    return Path(low).suffix
 
 _1099_RE = re.compile(r"\b1099(?:-[a-z]+)?\b", re.IGNORECASE)
 _ET_AL_RE = re.compile(r"\bet\s+al\.?\b", re.IGNORECASE)
@@ -69,6 +94,25 @@ _STOPWORDS = {
 # keywords OR a single high-weight (>=6) keyword OR a filename/title anchor hit.
 _DOMAIN_RULES: list[dict[str, Any]] = [
     {
+        "folder": "Bioinformatics & Genomics",
+        "description": "Sequencing runs, RNA-seq, circRNA pipelines, differential expression, and genomics tables",
+        "keywords": {
+            "bioinformatics": 9, "bioinfo": 8, "circrna": 9, "ciri": 8, "ciri2": 9,
+            "ciriquant": 9, "deseq": 9, "deseq2": 9, "rnaseq": 9, "fastq": 9,
+            "fasta": 8, "sra": 8, "srr": 8, "bam": 6, "sam": 4, "vcf": 8,
+            "gtf": 8, "gff": 8, "gff3": 8, "bedtools": 9, "samtools": 9,
+            "bcftools": 9, "hisat2": 9, "stringtie": 9, "salmon": 7, "trimmomatic": 9,
+            "fastqc": 9, "fastp": 9, "seqkit": 9, "nextflow": 8, "snakemake": 8,
+            "bowtie": 8, "bwa": 7, "minimap2": 9, "sorghum": 7, "pathway": 6,
+            "kegg": 8, "differential": 5, "readcount": 8, "readcounts": 8,
+            "backsplice": 9, "ncbi": 8, "ensembl": 8, "galaxy": 6, "genpro": 8,
+            "transcriptome": 9, "transcriptomics": 9, "alignment": 6, "exon": 7,
+            "intron": 7, "foldchange": 8, "padj": 8, "fdr": 6, "genomics": 7,
+            "genomic": 6, "genome": 6, "reads": 4, "readlength": 8, "readlengths": 8,
+        },
+        "tags": ["bioinformatics", "genomics"],
+    },
+    {
         "folder": "Science & Biotech",
         "description": "Biology, biotechnology, molecular science, chemistry, physics, and scientific references",
         "keywords": {
@@ -104,6 +148,8 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
             "usd": 4, "eur": 4, "rupees": 5, "dividend": 6, "mutual": 4, "investment": 5,
             "brokerage": 7, "equity": 4, "ifsc": 7, "upi": 6, "neft": 7, "rtgs": 7,
             "iban": 7, "swift": 4, "taxable": 7, "withholding": 6, "deduction": 5,
+            "gstr": 8, "form16": 8, "challan": 7, "epf": 6, "paytm": 6, "phonepe": 6,
+            "razorpay": 7,
         },
         "tags": ["finance", "billing"],
     },
@@ -129,6 +175,7 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
             "license": 5, "driving": 5, "voter": 7, "ssn": 7, "identity": 6,
             "identification": 6, "citizenship": 7, "visa": 7, "nationality": 7,
             "dob": 6, "epic": 5, "idcard": 8, "pancard": 8, "domicile": 7,
+            "digilocker": 8, "ration": 7, "epfo": 8, "uan": 7, "pan": 5,
         },
         "tags": ["identity", "kyc"],
     },
@@ -286,6 +333,7 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
         "description": "Screen captures and interface snapshots",
         "keywords": {
             "screenshot": 9, "screengrab": 9, "screencap": 9, "snip": 6,
+            "screen shot": 9, "snipped": 7,
         },
         "tags": ["screenshot", "image"],
     },
@@ -295,7 +343,7 @@ _DOMAIN_RULES: list[dict[str, Any]] = [
         "keywords": {
             "photo": 6, "dsc": 6, "pxl": 6, "dcim": 7, "portrait": 6,
             "selfie": 7, "wallpaper": 7, "poster": 5, "logo": 5, "illustration": 6,
-            "podcast": 6, "vacation": 5, "wedding": 6, "birthday": 6,
+            "podcast": 6, "vacation": 5, "wedding": 6, "birthday": 6, "whatsapp": 4,
         },
         "tags": ["media", "photo"],
     },
@@ -326,6 +374,40 @@ _EXT_FALLBACK_FOLDERS: dict[str, tuple[str, str, list[str]]] = {
     ".css": ("Software & Code", "Stylesheets and UI rules", ["web", "css"]),
     ".csv": ("Spreadsheets & Data", "CSV tables, exports, and datasets", ["data", "csv"]),
     ".tsv": ("Spreadsheets & Data", "Tabular datasets and exports", ["data", "tsv"]),
+    ".xlsx": ("Spreadsheets & Data", "Excel workbooks and tabular datasets", ["data", "excel"]),
+    ".xls": ("Spreadsheets & Data", "Excel workbooks and tabular datasets", ["data", "excel"]),
+    ".ods": ("Spreadsheets & Data", "Spreadsheet workbooks and tables", ["data", "spreadsheet"]),
+    ".pptx": ("Work & Projects", "Presentations and slide decks", ["presentation", "slides"]),
+    ".ppt": ("Work & Projects", "Presentations and slide decks", ["presentation", "slides"]),
+    ".odp": ("Work & Projects", "Presentations and slide decks", ["presentation", "slides"]),
+    ".ipynb": ("Software & Code", "Jupyter/Colab notebooks", ["code", "notebook"]),
+    ".fastq": ("Bioinformatics & Genomics", "Sequencing reads and pipelines", ["bioinformatics", "fastq"]),
+    ".fq": ("Bioinformatics & Genomics", "Sequencing reads and pipelines", ["bioinformatics", "fastq"]),
+    ".fastq.gz": ("Bioinformatics & Genomics", "Compressed sequencing reads", ["bioinformatics", "fastq"]),
+    ".fq.gz": ("Bioinformatics & Genomics", "Compressed sequencing reads", ["bioinformatics", "fastq"]),
+    ".fasta": ("Bioinformatics & Genomics", "Reference sequences", ["bioinformatics", "fasta"]),
+    ".fa": ("Bioinformatics & Genomics", "Reference sequences", ["bioinformatics", "fasta"]),
+    ".fna": ("Bioinformatics & Genomics", "Nucleotide reference sequences", ["bioinformatics", "fasta"]),
+    ".fasta.gz": ("Bioinformatics & Genomics", "Compressed reference sequences", ["bioinformatics", "fasta"]),
+    ".fa.gz": ("Bioinformatics & Genomics", "Compressed reference sequences", ["bioinformatics", "fasta"]),
+    ".fna.gz": ("Bioinformatics & Genomics", "Compressed reference sequences", ["bioinformatics", "fasta"]),
+    ".bam": ("Bioinformatics & Genomics", "Aligned sequencing reads", ["bioinformatics", "bam"]),
+    ".bai": ("Bioinformatics & Genomics", "BAM alignment index", ["bioinformatics", "bam"]),
+    ".sam": ("Bioinformatics & Genomics", "Aligned sequencing reads", ["bioinformatics", "sam"]),
+    ".cram": ("Bioinformatics & Genomics", "Compressed alignment files", ["bioinformatics", "cram"]),
+    ".vcf": ("Bioinformatics & Genomics", "Variant call files", ["bioinformatics", "vcf"]),
+    ".vcf.gz": ("Bioinformatics & Genomics", "Compressed variant call files", ["bioinformatics", "vcf"]),
+    ".bcf": ("Bioinformatics & Genomics", "Binary variant call files", ["bioinformatics", "vcf"]),
+    ".bcf.gz": ("Bioinformatics & Genomics", "Compressed binary variant calls", ["bioinformatics", "vcf"]),
+    ".gtf": ("Bioinformatics & Genomics", "Genome annotation files", ["bioinformatics", "gtf"]),
+    ".gtf.gz": ("Bioinformatics & Genomics", "Compressed genome annotations", ["bioinformatics", "gtf"]),
+    ".gff": ("Bioinformatics & Genomics", "Genome feature annotations", ["bioinformatics", "gff"]),
+    ".gff3": ("Bioinformatics & Genomics", "Genome feature annotations", ["bioinformatics", "gff"]),
+    ".gff.gz": ("Bioinformatics & Genomics", "Compressed genome feature annotations", ["bioinformatics", "gff"]),
+    ".gff3.gz": ("Bioinformatics & Genomics", "Compressed genome feature annotations", ["bioinformatics", "gff"]),
+    ".bed": ("Bioinformatics & Genomics", "Genomic interval coordinates", ["bioinformatics", "bed"]),
+    ".bed.gz": ("Bioinformatics & Genomics", "Compressed genomic intervals", ["bioinformatics", "bed"]),
+    ".ciri": ("Bioinformatics & Genomics", "CIRI circRNA prediction output", ["bioinformatics", "circrna", "ciri"]),
     ".md": ("Notes & Writing", "Markdown notes, drafts, and docs", ["notes", "markdown"]),
     ".markdown": ("Notes & Writing", "Markdown notes, drafts, and docs", ["notes", "markdown"]),
     ".txt": ("Notes & Writing", "Plain text notes and snippets", ["notes", "text"]),
@@ -344,7 +426,7 @@ _EXT_FALLBACK_FOLDERS: dict[str, tuple[str, str, list[str]]] = {
 
 
 def has_external_ai() -> bool:
-    return bool(os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("AI_API_KEY", "").strip())
+    return bool(_build_ai_slots())
 
 
 def _tokenize(text: str) -> list[str]:
@@ -382,21 +464,55 @@ def _truncate_words(text: str, max_len: int) -> str:
     return cut.rstrip(" ,;:-") + "…"
 
 
+def _safe_parse_xml(xml_bytes: bytes) -> etree._Element | None:
+    if not xml_bytes or len(xml_bytes) > _MAX_XML_BYTES:
+        return None
+    try:
+        parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
+        return etree.fromstring(xml_bytes, parser=parser)
+    except Exception:
+        return None
+
+
+def _read_zip_xml_bounded(zf: zipfile.ZipFile, member: str, max_bytes: int = _MAX_XML_BYTES) -> bytes:
+    info = zf.getinfo(member)
+    if info.file_size > max_bytes:
+        return b""
+    with zf.open(info, "r") as fh:
+        raw = fh.read(max_bytes + 1)
+    return b"" if len(raw) > max_bytes else raw
+
+
+def _extract_office_core_props(zf: zipfile.ZipFile, max_chars: int = 800) -> str:
+    try:
+        raw = _read_zip_xml_bounded(zf, "docProps/core.xml", max_bytes=256 * 1024)
+    except KeyError:
+        return ""
+    root = _safe_parse_xml(raw)
+    if root is None:
+        return ""
+    wanted = {"title", "subject", "keywords", "description"}
+    vals: list[str] = []
+    for elem in root.iter():
+        local = elem.tag.split("}", 1)[-1] if isinstance(elem.tag, str) else ""
+        if local in wanted and elem.text and elem.text.strip():
+            vals.append(elem.text.strip())
+    return " ".join(vals)[:max_chars]
+
+
 def _extract_docx_text(data: bytes, max_chars: int = 6000) -> str:
     parts: list[str] = []
     total = 0
-    max_xml_bytes = 8 * 1024 * 1024
     try:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
-            info = zf.getinfo("word/document.xml")
-            if info.file_size > max_xml_bytes:
-                return ""
-            with zf.open(info, "r") as fh:
-                xml_bytes = fh.read(max_xml_bytes + 1)
-            if len(xml_bytes) > max_xml_bytes:
-                return ""
-        parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False)
-        root = etree.fromstring(xml_bytes, parser=parser)
+            meta = _extract_office_core_props(zf)
+            if meta:
+                parts.append(meta)
+                total += len(meta)
+            xml_bytes = _read_zip_xml_bounded(zf, "word/document.xml")
+        root = _safe_parse_xml(xml_bytes)
+        if root is None:
+            return "\n".join(parts)[:max_chars]
         for elem in root.iter():
             if elem.tag.endswith("}p"):
                 txt = "".join(t.text or "" for t in elem.iter() if t.tag.endswith("}t")).strip()
@@ -410,8 +526,144 @@ def _extract_docx_text(data: bytes, max_chars: int = 6000) -> str:
     return "\n".join(parts)[:max_chars]
 
 
+def _extract_xlsx_text(data: bytes, max_chars: int = 6000) -> str:
+    parts: list[str] = []
+    total = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            meta = _extract_office_core_props(zf)
+            if meta:
+                parts.append(meta)
+                total += len(meta)
+            names = set(zf.namelist())
+            if "xl/workbook.xml" in names:
+                wb_root = _safe_parse_xml(_read_zip_xml_bounded(zf, "xl/workbook.xml", max_bytes=1024 * 1024))
+                if wb_root is not None:
+                    sheets = [
+                        str(e.attrib.get("name", "")).strip()
+                        for e in wb_root.iter()
+                        if isinstance(e.tag, str) and e.tag.endswith("}sheet") and e.attrib.get("name")
+                    ]
+                    if sheets:
+                        line = "Sheets: " + ", ".join(sheets[:30])
+                        parts.append(line)
+                        total += len(line)
+            if total < max_chars and "xl/sharedStrings.xml" in names:
+                ss_root = _safe_parse_xml(_read_zip_xml_bounded(zf, "xl/sharedStrings.xml"))
+                if ss_root is not None:
+                    seen: set[str] = set()
+                    for elem in ss_root.iter():
+                        if isinstance(elem.tag, str) and elem.tag.endswith("}si"):
+                            txt = "".join(t.text or "" for t in elem.iter() if isinstance(t.tag, str) and t.tag.endswith("}t")).strip()
+                            if txt and txt not in seen:
+                                seen.add(txt)
+                                parts.append(txt)
+                                total += len(txt) + 1
+                                if total >= max_chars:
+                                    break
+            if total < 200:
+                sheet_files = sorted(n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n))
+                for sf in sheet_files[:3]:
+                    sh_root = _safe_parse_xml(_read_zip_xml_bounded(zf, sf))
+                    if sh_root is None:
+                        continue
+                    for elem in sh_root.iter():
+                        if isinstance(elem.tag, str) and elem.tag.endswith("}t") and elem.text and elem.text.strip():
+                            txt = elem.text.strip()
+                            parts.append(txt)
+                            total += len(txt) + 1
+                            if total >= max_chars:
+                                break
+                    if total >= max_chars:
+                        break
+    except Exception:
+        return "\n".join(parts)[:max_chars]
+    return "\n".join(parts)[:max_chars]
+
+
+def _extract_pptx_text(data: bytes, max_chars: int = 6000) -> str:
+    parts: list[str] = []
+    total = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            meta = _extract_office_core_props(zf)
+            if meta:
+                parts.append(meta)
+                total += len(meta)
+            slide_entries: list[tuple[int, str]] = []
+            for n in zf.namelist():
+                m = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", n)
+                if m:
+                    slide_entries.append((int(m.group(1)), n))
+            slide_entries.sort(key=lambda x: x[0])
+            for _, entry in slide_entries[:10]:
+                sl_root = _safe_parse_xml(_read_zip_xml_bounded(zf, entry, max_bytes=2 * 1024 * 1024))
+                if sl_root is None:
+                    continue
+                texts = [
+                    e.text.strip()
+                    for e in sl_root.iter()
+                    if isinstance(e.tag, str) and e.tag.endswith("}t") and e.text and e.text.strip()
+                ]
+                if texts:
+                    chunk = " ".join(texts)
+                    parts.append(chunk)
+                    total += len(chunk) + 1
+                    if total >= max_chars:
+                        break
+    except Exception:
+        return "\n".join(parts)[:max_chars]
+    return "\n".join(parts)[:max_chars]
+
+
+def _extract_odt_text(data: bytes, max_chars: int = 6000) -> str:
+    parts: list[str] = []
+    total = 0
+    try:
+        with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
+            root = _safe_parse_xml(_read_zip_xml_bounded(zf, "content.xml"))
+            if root is None:
+                return ""
+            for elem in root.iter():
+                if isinstance(elem.tag, str) and elem.tag.endswith("}p"):
+                    txt = "".join(t for t in elem.itertext()).strip()
+                    if txt:
+                        parts.append(txt)
+                        total += len(txt) + 1
+                        if total >= max_chars:
+                            break
+    except Exception:
+        return ""
+    return "\n".join(parts)[:max_chars]
+
+
+def _extract_ipynb_text(data: bytes, max_chars: int = 6000) -> str:
+    try:
+        nb = json.loads(data[:2_000_000].decode("utf-8-sig", errors="ignore"))
+    except Exception:
+        return ""
+    if not isinstance(nb, dict):
+        return ""
+    parts: list[str] = []
+    total = 0
+    for cell in nb.get("cells", [])[:40]:
+        if not isinstance(cell, dict):
+            continue
+        if cell.get("cell_type") not in {"markdown", "code"}:
+            continue
+        src = cell.get("source", "")
+        txt = "".join(str(x) for x in src) if isinstance(src, list) else str(src)
+        txt = txt.strip()
+        if txt:
+            parts.append(txt[:800])
+            total += len(txt[:800]) + 1
+            if total >= max_chars:
+                break
+    return "\n".join(parts)[:max_chars]
+
+
 def _extract_pdf_text(data: bytes, max_chars: int = 6000) -> str:
-    """Fast adaptive PDF text extraction: read pages 1-3 first; peek 4-5 only if sparse."""
+    """Fast adaptive PDF text extraction: metadata + pages 1-3 (peek 4-5 if sparse)."""
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception:
@@ -421,6 +673,12 @@ def _extract_pdf_text(data: bytes, max_chars: int = 6000) -> str:
             return ""
         chunks: list[str] = []
         total = 0
+        meta = doc.metadata or {}
+        meta_bits = [str(meta.get(k) or "").strip() for k in ("title", "subject", "keywords")]
+        meta_text = " ".join(b for b in meta_bits if b)
+        if meta_text:
+            chunks.append(meta_text)
+            total += len(meta_text)
         page_count = len(doc)
         first_limit = min(page_count, 3)
         for i in range(first_limit):
@@ -445,8 +703,91 @@ def _extract_pdf_text(data: bytes, max_chars: int = 6000) -> str:
         doc.close()
 
 
-def _extract_image_hint(file_name: str, data: bytes, need_data_url: bool = False) -> tuple[str, str | None]:
+_WIN_OCR_PS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType = WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Invoke-WinRtAwait($op, $resultType) {
+    $task = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+    $task.Wait(-1) | Out-Null
+    return $task.Result
+}
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) { return }
+$imgPath = $env:FILELOCK_OCR_IMG
+$file = Invoke-WinRtAwait ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+$stream = $null
+$bitmap = $null
+try {
+    $stream = Invoke-WinRtAwait ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $decoder = Invoke-WinRtAwait ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Invoke-WinRtAwait ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $ocrRes = Invoke-WinRtAwait ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    if ($ocrRes -and $ocrRes.Text) {
+        [Console]::Out.Write($ocrRes.Text)
+    }
+} finally {
+    if ($null -ne $bitmap) { $bitmap.Dispose() }
+    if ($null -ne $stream) { $stream.Dispose() }
+}
+""".strip()
+
+
+def _windows_ocr_image(im: Image.Image, max_chars: int = 4000, timeout_sec: float = 12.0) -> str:
+    """Offline OCR via Windows built-in Windows.Media.Ocr.OcrEngine (Windows-only)."""
+    if os.name != "nt" or os.environ.get("FILELOCK_DISABLE_WIN_OCR", "").strip() == "1":
+        return ""
+    w, h = im.size
+    if w < 40 or h < 40:
+        return ""
+    tmp_path: str | None = None
+    try:
+        work = im.convert("RGB")
+        if max(work.size) > 2600:
+            work.thumbnail((2600, 2600))
+        fd, tmp_path = tempfile.mkstemp(prefix="filelock_ocr_", suffix=".png")
+        os.close(fd)
+        work.save(tmp_path, format="PNG")
+        env = os.environ.copy()
+        env["FILELOCK_OCR_IMG"] = tmp_path
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _WIN_OCR_PS_SCRIPT],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            return ""
+        return (proc.stdout or "").strip()[:max_chars]
+    except Exception:
+        return ""
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _extract_image_hint(
+    file_name: str,
+    data: bytes,
+    need_data_url: bool = False,
+    include_ocr: bool = False,
+    max_ocr_chars: int = 4000,
+) -> tuple[str, str | None]:
     hint_parts: list[str] = []
+    ocr_text = ""
     data_url: str | None = None
     try:
         with Image.open(io.BytesIO(data)) as im:
@@ -457,6 +798,8 @@ def _extract_image_hint(file_name: str, data: bytes, need_data_url: bool = False
                 hint_parts.append("wide landscape screenshot or photo")
             elif ratio <= 0.62 and h >= 1000:
                 hint_parts.append("tall phone screenshot or scanned receipt")
+            if include_ocr:
+                ocr_text = _windows_ocr_image(im, max_chars=max_ocr_chars)
             if need_data_url and len(data) <= 3_500_000:
                 thumb = im.convert("RGB")
                 thumb.thumbnail((512, 512))
@@ -466,7 +809,10 @@ def _extract_image_hint(file_name: str, data: bytes, need_data_url: bool = False
                 data_url = f"data:image/jpeg;base64,{b64}"
     except Exception:
         pass
-    return "; ".join(hint_parts), data_url
+    header = "; ".join(hint_parts)
+    if ocr_text:
+        return f"{header}\n{ocr_text}" if header else ocr_text, data_url
+    return header, data_url
 
 
 def extract_file_content(
@@ -475,9 +821,10 @@ def extract_file_content(
     data: bytes,
     max_chars: int = 6000,
     include_image_data_url: bool | None = None,
+    include_ocr: bool = False,
 ) -> dict[str, Any]:
     need_img = has_external_ai() if include_image_data_url is None else include_image_data_url
-    ext = Path(file_name or "").suffix.lower()
+    ext = _effective_ext(file_name)
     mime = (mime_type or "").lower()
     excerpt = ""
     image_data_url: str | None = None
@@ -486,13 +833,27 @@ def extract_file_content(
         excerpt = _extract_pdf_text(data, max_chars=max_chars)
     elif ext == ".docx" or "wordprocessingml" in mime:
         excerpt = _extract_docx_text(data, max_chars=max_chars)
+    elif ext == ".xlsx" or "spreadsheetml" in mime:
+        excerpt = _extract_xlsx_text(data, max_chars=max_chars)
+    elif ext == ".pptx" or "presentationml" in mime:
+        excerpt = _extract_pptx_text(data, max_chars=max_chars)
+    elif ext == ".odt" or "opendocument.text" in mime:
+        excerpt = _extract_odt_text(data, max_chars=max_chars)
+    elif ext == ".ipynb":
+        excerpt = _extract_ipynb_text(data, max_chars=max_chars)
     elif ext in TEXT_EXTENSIONS or mime.startswith("text/") or mime in {"application/json", "application/xml"}:
         try:
-            excerpt = data[:100_000].decode("utf-8", errors="ignore")[:max_chars]
+            excerpt = data[:100_000].decode("utf-8-sig", errors="ignore")[:max_chars]
         except Exception:
             excerpt = ""
-    elif mime.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
-        excerpt, image_data_url = _extract_image_hint(file_name, data, need_data_url=need_img)
+    elif mime.startswith("image/") or ext in _IMAGE_EXTS:
+        excerpt, image_data_url = _extract_image_hint(
+            file_name,
+            data,
+            need_data_url=need_img,
+            include_ocr=include_ocr,
+            max_ocr_chars=min(max_chars, 4000),
+        )
 
     return {"excerpt": excerpt.strip(), "image_data_url": image_data_url}
 
@@ -552,7 +913,7 @@ def _classify_local(
     folders: list[dict[str, Any]],
 ) -> dict[str, Any]:
     topic_stem = _clean_stem_for_topic(file_name)
-    ext = Path(file_name or "").suffix.lower()
+    ext = _effective_ext(file_name)
 
     name_tokens = _tokenize(topic_stem)
     name_set = set(name_tokens)
@@ -566,6 +927,9 @@ def _classify_local(
         combined_freq[lt] += 2
     for nt in name_tokens:
         combined_freq[nt] += 5
+    if _RUN_ID_RE.match(Path(file_name or "").stem):
+        combined_freq["srr"] += 6
+        name_set.add("srr")
 
     # Small bigram awareness for exact phrases (e.g. "et al")
     excerpt_low = excerpt[:3000].lower()
@@ -770,11 +1134,343 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     return json.loads(txt[start : end + 1])
 
 
-def _call_optional_gemini(system: str, prompt: str, image_data_url: str | None) -> dict[str, Any] | None:
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not key:
+_DEFAULT_GEMINI_MODELS = (
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+)
+_DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+_DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+_DEFAULT_FALLBACK_DEADLINE_SEC = 12.0
+_DEFAULT_CALL_TIMEOUT_SEC = 5.0
+_MIN_REMAINING_BUDGET_SEC = 1.0
+_DAILY_QUOTA_COOLDOWN_SEC = 3600.0
+_AUTH_ERROR_COOLDOWN_SEC = 3600.0
+_MODEL_NOT_FOUND_COOLDOWN_SEC = 21600.0
+_RATE_LIMIT_BASE_SEC = 30.0
+_RATE_LIMIT_CAP_SEC = 600.0
+_TRANSIENT_BASE_SEC = 15.0
+_TRANSIENT_CAP_SEC = 60.0
+_MAX_BAD_OUTPUT_ATTEMPTS = 2
+_MAX_RETRY_AFTER_SEC = 3600.0
+
+
+@dataclass(frozen=True)
+class _AISlot:
+    provider: str
+    kind: str  # "gemini" | "openai"
+    base_url: str
+    api_key: str
+    key_id: str
+    model: str
+
+    @property
+    def slot_key(self) -> tuple[str, str, str]:
+        return (self.provider, self.key_id, self.model)
+
+    @property
+    def auth_key(self) -> tuple[str, str, str]:
+        return (self.provider, self.key_id, "*")
+
+    @property
+    def model_key(self) -> tuple[str, str, str]:
+        return (self.provider, "*", self.model)
+
+    @property
+    def label(self) -> str:
+        return f"{self.key_id}/{self.model}"
+
+
+@dataclass
+class _SlotHealth:
+    consecutive_failures: int = 0
+    cooldown_until: float = 0.0
+    last_error: str = ""
+
+
+@dataclass(frozen=True)
+class _CallOutcome:
+    status: str  # "ok" | "rate_limit" | "daily_quota" | "transient" | "auth_error" | "model_not_found" | "bad_request" | "bad_output"
+    data: dict[str, Any] | None = None
+    reason: str = ""
+    retry_after: float | None = None
+
+
+_FALLBACK_LOCK = threading.Lock()
+_SLOT_HEALTH: dict[tuple[str, str, str], _SlotHealth] = {}
+_RR_COUNTERS: dict[str, int] = {}
+
+
+def reset_ai_fallback_state() -> None:
+    """Clear in-memory circuit breaker cooldowns and round-robin counters."""
+    with _FALLBACK_LOCK:
+        _SLOT_HEALTH.clear()
+        _RR_COUNTERS.clear()
+
+
+def _split_csv_unique(raw: str) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in (raw or "").split(","):
+        val = part.strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def _key_fingerprint(provider: str, api_key: str) -> str:
+    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:6]
+    return f"{provider}#{digest}"
+
+
+def _clamp_env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        if not math.isfinite(val):
+            return default
+        return max(lo, min(hi, val))
+    except ValueError:
+        return default
+
+
+def _is_safe_http_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def _build_ai_slots() -> list[_AISlot]:
+    slots: list[_AISlot] = []
+    seen_slots: set[tuple[str, str, str]] = set()
+
+    def _add(provider: str, kind: str, base_url: str, api_key: str, model: str) -> None:
+        key = api_key.strip()
+        mdl = model.strip()
+        if not key or not mdl:
+            return
+        if kind == "openai" and not _is_safe_http_url(base_url):
+            return
+        key_id = _key_fingerprint(provider, key)
+        dedup_key = (provider, key_id, mdl)
+        if dedup_key in seen_slots:
+            return
+        seen_slots.add(dedup_key)
+        slots.append(
+            _AISlot(
+                provider=provider,
+                kind=kind,
+                base_url=base_url.rstrip("/"),
+                api_key=key,
+                key_id=key_id,
+                model=mdl,
+            )
+        )
+
+    # Tier 1: Gemini (supports GEMINI_API_KEYS + GEMINI_API_KEY and GEMINI_MODELS + GEMINI_MODEL).
+    gemini_keys = _split_csv_unique(
+        ",".join(
+            [
+                os.environ.get("GEMINI_API_KEYS", ""),
+                os.environ.get("GEMINI_API_KEY", ""),
+            ]
+        )
+    )
+    explicit_models_raw = os.environ.get("GEMINI_MODELS", "").strip()
+    if explicit_models_raw:
+        gemini_models = _split_csv_unique(explicit_models_raw) or list(_DEFAULT_GEMINI_MODELS)
+    else:
+        primary_model = os.environ.get("GEMINI_MODEL", "").strip()
+        gemini_models = _split_csv_unique(",".join([primary_model, *_DEFAULT_GEMINI_MODELS]))
+
+    if gemini_keys and gemini_models:
+        # Order model-outer / key-inner so healthy keys rotate across the fastest model first.
+        with _FALLBACK_LOCK:
+            rr_idx = _RR_COUNTERS.get("gemini", 0)
+        offset = rr_idx % len(gemini_keys)
+        rotated_keys = gemini_keys[offset:] + gemini_keys[:offset]
+        for model in gemini_models:
+            for key in rotated_keys:
+                _add("gemini", "gemini", "", key, model)
+
+    # Tier 2: Primary OpenAI-compatible provider (AI_API_KEYS / AI_API_KEY).
+    ai_keys = _split_csv_unique(
+        ",".join(
+            [
+                os.environ.get("AI_API_KEYS", ""),
+                os.environ.get("AI_API_KEY", ""),
+            ]
+        )
+    )
+    ai_base = (os.environ.get("AI_BASE_URL", _DEFAULT_OPENAI_BASE_URL).strip() or _DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    ai_models_raw = os.environ.get("AI_MODELS", "").strip()
+    if ai_models_raw:
+        ai_models = _split_csv_unique(ai_models_raw) or [_DEFAULT_OPENAI_MODEL]
+    else:
+        ai_model = os.environ.get("AI_MODEL", _DEFAULT_OPENAI_MODEL).strip() or _DEFAULT_OPENAI_MODEL
+        ai_models = [ai_model]
+
+    if ai_keys and ai_models:
+        with _FALLBACK_LOCK:
+            rr_idx = _RR_COUNTERS.get("openai-compatible", 0)
+        offset = rr_idx % len(ai_keys)
+        rotated_ai_keys = ai_keys[offset:] + ai_keys[:offset]
+        for model in ai_models:
+            for key in rotated_ai_keys:
+                _add("openai-compatible", "openai", ai_base, key, model)
+
+    # Tier 2b: Optional extra providers JSON list (e.g. Groq, OpenRouter, Together).
+    extra_raw = os.environ.get("AI_FALLBACK_PROVIDERS", "").strip()
+    if extra_raw:
+        try:
+            parsed = json.loads(extra_raw)
+        except (ValueError, json.JSONDecodeError):
+            parsed = []
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if not isinstance(entry, dict):
+                    continue
+                pname = re.sub(r"[^a-z0-9_-]", "-", str(entry.get("name") or "custom").strip().lower()).strip("-") or "custom"
+                pbase = str(entry.get("baseUrl") or entry.get("base_url") or _DEFAULT_OPENAI_BASE_URL).strip().rstrip("/")
+                pkind = "gemini" if str(entry.get("kind") or "").strip().lower() == "gemini" else "openai"
+                keys: list[str] = []
+                env_name = str(entry.get("apiKeyEnv") or entry.get("api_key_env") or "").strip()
+                if env_name:
+                    keys.extend(_split_csv_unique(os.environ.get(env_name, "")))
+                inline_key = str(entry.get("apiKey") or entry.get("api_key") or "").strip()
+                if inline_key:
+                    keys.extend(_split_csv_unique(inline_key))
+                keys = _split_csv_unique(",".join(keys))
+                raw_models = entry.get("models")
+                if isinstance(raw_models, list) and raw_models:
+                    models = _split_csv_unique(",".join(str(m) for m in raw_models))
+                else:
+                    models = _split_csv_unique(str(entry.get("model") or ""))
+                for model in models:
+                    for key in keys:
+                        _add(pname, pkind, pbase, key, model)
+
+    return slots
+
+
+def _advance_rr_counter(provider: str) -> None:
+    with _FALLBACK_LOCK:
+        _RR_COUNTERS[provider] = _RR_COUNTERS.get(provider, 0) + 1
+
+
+def _is_slot_cooling_down(slot: _AISlot, now: float) -> str | None:
+    with _FALLBACK_LOCK:
+        for key, tag in (
+            (slot.auth_key, "auth_cooldown"),
+            (slot.model_key, "model_cooldown"),
+            (slot.slot_key, "slot_cooldown"),
+        ):
+            st = _SLOT_HEALTH.get(key)
+            if st and now < st.cooldown_until:
+                return f"{tag}:{st.last_error}" if st.last_error else tag
+    return None
+
+
+def _jitter(seconds: float) -> float:
+    return seconds * random.uniform(0.8, 1.2)
+
+
+def _record_slot_success(slot: _AISlot) -> None:
+    with _FALLBACK_LOCK:
+        for key in (slot.slot_key, slot.auth_key, slot.model_key):
+            _SLOT_HEALTH.pop(key, None)
+
+
+def _record_slot_failure(slot: _AISlot, outcome: _CallOutcome, now: float) -> None:
+    if outcome.status in {"ok", "bad_request", "bad_output"}:
+        return
+    with _FALLBACK_LOCK:
+        if outcome.status == "auth_error":
+            st = _SLOT_HEALTH.setdefault(slot.auth_key, _SlotHealth())
+            st.consecutive_failures += 1
+            st.cooldown_until = now + _AUTH_ERROR_COOLDOWN_SEC
+            st.last_error = outcome.reason or "http_401"
+            return
+        if outcome.status == "model_not_found":
+            st = _SLOT_HEALTH.setdefault(slot.model_key, _SlotHealth())
+            st.consecutive_failures += 1
+            st.cooldown_until = now + _MODEL_NOT_FOUND_COOLDOWN_SEC
+            st.last_error = outcome.reason or "http_404"
+            return
+        st = _SLOT_HEALTH.setdefault(slot.slot_key, _SlotHealth())
+        st.consecutive_failures += 1
+        st.last_error = outcome.reason or outcome.status
+        exp = min(st.consecutive_failures - 1, 5)
+        if outcome.status == "daily_quota":
+            delay = _DAILY_QUOTA_COOLDOWN_SEC
+        elif outcome.status == "rate_limit":
+            if outcome.retry_after is not None and outcome.retry_after > 0:
+                delay = min(_MAX_RETRY_AFTER_SEC, outcome.retry_after)
+            else:
+                delay = min(_RATE_LIMIT_CAP_SEC, _RATE_LIMIT_BASE_SEC * (2 ** exp))
+                delay = _jitter(delay)
+        else:  # transient
+            delay = min(_TRANSIENT_CAP_SEC, _TRANSIENT_BASE_SEC * (2 ** exp))
+            delay = _jitter(delay)
+        st.cooldown_until = now + delay
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if not headers:
         return None
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    raw = None
+    try:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        if math.isfinite(val) and val > 0:
+            return min(_MAX_RETRY_AFTER_SEC, val)
+    except ValueError:
+        return None
+    return None
+
+
+def _classify_http_error(exc: urllib.error.HTTPError) -> _CallOutcome:
+    code = int(getattr(exc, "code", 0) or 0)
+    retry_after = _parse_retry_after(getattr(exc, "headers", None))
+    body_snippet = ""
+    try:
+        raw = exc.read(2048)
+        if raw:
+            body_snippet = raw.decode("utf-8", errors="ignore").lower()
+    except Exception:
+        body_snippet = ""
+    if code == 429:
+        if any(tok in body_snippet for tok in ("per day", "perday", "daily", "rpd", "exceeded your current quota")):
+            return _CallOutcome("daily_quota", reason="http_429_daily", retry_after=retry_after)
+        return _CallOutcome("rate_limit", reason="http_429", retry_after=retry_after)
+    if code in {401, 403}:
+        return _CallOutcome("auth_error", reason=f"http_{code}")
+    if code == 404:
+        return _CallOutcome("model_not_found", reason="http_404")
+    if code in {400, 413, 422}:
+        return _CallOutcome("bad_request", reason=f"http_{code}")
+    if code >= 500 or code == 408:
+        return _CallOutcome("transient", reason=f"http_{code}")
+    return _CallOutcome("transient", reason=f"http_{code or 'err'}")
+
+
+def _invoke_gemini_slot(
+    slot: _AISlot,
+    system: str,
+    prompt: str,
+    image_data_url: str | None,
+    timeout: float,
+) -> _CallOutcome:
     parts: list[dict[str, Any]] = [{"text": f"{system}\n\n{prompt}\n\nRespond ONLY with a valid JSON object."}]
     if image_data_url and "," in image_data_url and image_data_url.startswith("data:"):
         hdr, b64 = image_data_url.split(",", 1)
@@ -784,28 +1480,34 @@ def _call_optional_gemini(system: str, prompt: str, image_data_url: str | None) 
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
     }).encode("utf-8")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{slot.model}:generateContent"
     req = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json", "x-goog-api-key": key},
+        headers={"Content-Type": "application/json", "x-goog-api-key": slot.api_key},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         text = payload["candidates"][0]["content"]["parts"][0]["text"]
-        return _extract_json_object(text)
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, TypeError, AttributeError, ValueError, json.JSONDecodeError):
-        return None
+        return _CallOutcome("ok", data=_extract_json_object(text))
+    except urllib.error.HTTPError as exc:
+        return _classify_http_error(exc)
+    except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        reason = "timeout" if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower() else "network_error"
+        return _CallOutcome("transient", reason=reason)
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError, json.JSONDecodeError):
+        return _CallOutcome("bad_output", reason="invalid_json")
 
 
-def _call_optional_openai_compat(system: str, prompt: str, image_data_url: str | None) -> dict[str, Any] | None:
-    key = os.environ.get("AI_API_KEY", "").strip()
-    if not key:
-        return None
-    base = (os.environ.get("AI_BASE_URL", "https://api.openai.com/v1").strip() or "https://api.openai.com/v1").rstrip("/")
-    model = os.environ.get("AI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+def _invoke_openai_slot(
+    slot: _AISlot,
+    system: str,
+    prompt: str,
+    image_data_url: str | None,
+    timeout: float,
+) -> _CallOutcome:
     user_content: Any = prompt
     if image_data_url:
         user_content = [
@@ -813,7 +1515,7 @@ def _call_optional_openai_compat(system: str, prompt: str, image_data_url: str |
             {"type": "image_url", "image_url": {"url": image_data_url}},
         ]
     body = json.dumps({
-        "model": model,
+        "model": slot.model,
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
         "messages": [
@@ -822,26 +1524,160 @@ def _call_optional_openai_compat(system: str, prompt: str, image_data_url: str |
         ],
     }).encode("utf-8")
     req = urllib.request.Request(
-        f"{base}/chat/completions",
+        f"{slot.base_url}/chat/completions",
         data=body,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {slot.api_key}"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         text = payload["choices"][0]["message"]["content"]
-        return _extract_json_object(text)
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, KeyError, IndexError, TypeError, AttributeError, ValueError, json.JSONDecodeError):
+        return _CallOutcome("ok", data=_extract_json_object(text))
+    except urllib.error.HTTPError as exc:
+        return _classify_http_error(exc)
+    except (TimeoutError, urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        reason = "timeout" if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower() else "network_error"
+        return _CallOutcome("transient", reason=reason)
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError, json.JSONDecodeError):
+        return _CallOutcome("bad_output", reason="invalid_json")
+
+
+def _call_slot(
+    slot: _AISlot,
+    system: str,
+    prompt: str,
+    image_data_url: str | None,
+    timeout: float,
+) -> _CallOutcome:
+    if slot.kind == "gemini":
+        return _invoke_gemini_slot(slot, system, prompt, image_data_url, timeout)
+    return _invoke_openai_slot(slot, system, prompt, image_data_url, timeout)
+
+
+def _run_with_fallback(
+    system: str,
+    prompt: str,
+    image_data_url: str | None,
+    validator: Callable[[dict[str, Any]], bool],
+) -> tuple[_AISlot | None, dict[str, Any] | None, dict[str, Any]]:
+    started = time.monotonic()
+    slots = _build_ai_slots()
+    total_budget = _clamp_env_float("AI_FALLBACK_DEADLINE_SEC", _DEFAULT_FALLBACK_DEADLINE_SEC, 1.0, 60.0)
+    per_call_cap = _clamp_env_float("AI_FALLBACK_CALL_TIMEOUT_SEC", _DEFAULT_CALL_TIMEOUT_SEC, 1.0, 30.0)
+    deadline = started + total_budget
+
+    reasons: list[str] = []
+    attempts = 0
+    bad_output_count = 0
+    advanced_providers: set[str] = set()
+
+    for slot in slots:
+        now = time.monotonic()
+        cool_reason = _is_slot_cooling_down(slot, now)
+        if cool_reason:
+            reasons.append(f"{slot.label}:{cool_reason}")
+            continue
+
+        remaining = deadline - now
+        if remaining < _MIN_REMAINING_BUDGET_SEC:
+            reasons.append("deadline_exceeded")
+            break
+
+        if slot.provider not in advanced_providers:
+            advanced_providers.add(slot.provider)
+            _advance_rr_counter(slot.provider)
+
+        timeout = min(per_call_cap, remaining)
+        attempts += 1
+        outcome = _call_slot(slot, system, prompt, image_data_url, timeout)
+
+        if outcome.status == "ok" and isinstance(outcome.data, dict):
+            if validator(outcome.data):
+                _record_slot_success(slot)
+                meta = {
+                    "model": slot.model,
+                    "keySlot": slot.key_id,
+                    "attempts": attempts,
+                    "fallbackReason": "; ".join(reasons)[:240] if reasons else None,
+                    "latencyMs": int((time.monotonic() - started) * 1000),
+                }
+                return slot, outcome.data, meta
+            outcome = _CallOutcome("bad_output", reason="schema_invalid")
+
+        if outcome.status == "bad_output":
+            bad_output_count += 1
+            reasons.append(f"{slot.label}:{outcome.reason}")
+            if bad_output_count >= _MAX_BAD_OUTPUT_ATTEMPTS:
+                break
+            continue
+
+        if outcome.status == "bad_request":
+            reasons.append(f"{slot.label}:{outcome.reason}")
+            break
+
+        _record_slot_failure(slot, outcome, time.monotonic())
+        reasons.append(f"{slot.label}:{outcome.reason}")
+
+    fail_meta = {
+        "attempts": attempts,
+        "fallbackReason": "; ".join(reasons)[:240] if reasons else "all_slots_unavailable",
+        "latencyMs": int((time.monotonic() - started) * 1000),
+    }
+    return None, None, fail_meta
+
+
+def _call_optional_gemini(system: str, prompt: str, image_data_url: str | None) -> dict[str, Any] | None:
+    keys = _split_csv_unique(",".join([os.environ.get("GEMINI_API_KEYS", ""), os.environ.get("GEMINI_API_KEY", "")]))
+    if not keys:
         return None
+    primary = os.environ.get("GEMINI_MODEL", "").strip()
+    models = _split_csv_unique(os.environ.get("GEMINI_MODELS", "")) or _split_csv_unique(",".join([primary, *_DEFAULT_GEMINI_MODELS]))
+    slot = _AISlot("gemini", "gemini", "", keys[0], _key_fingerprint("gemini", keys[0]), models[0])
+    outcome = _invoke_gemini_slot(slot, system, prompt, image_data_url, _DEFAULT_CALL_TIMEOUT_SEC)
+    return outcome.data if outcome.status == "ok" else None
+
+
+def _call_optional_openai_compat(system: str, prompt: str, image_data_url: str | None) -> dict[str, Any] | None:
+    keys = _split_csv_unique(",".join([os.environ.get("AI_API_KEYS", ""), os.environ.get("AI_API_KEY", "")]))
+    if not keys:
+        return None
+    base = (os.environ.get("AI_BASE_URL", _DEFAULT_OPENAI_BASE_URL).strip() or _DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    model = os.environ.get("AI_MODEL", _DEFAULT_OPENAI_MODEL).strip() or _DEFAULT_OPENAI_MODEL
+    slot = _AISlot("openai-compatible", "openai", base, keys[0], _key_fingerprint("openai-compatible", keys[0]), model)
+    outcome = _invoke_openai_slot(slot, system, prompt, image_data_url, _DEFAULT_CALL_TIMEOUT_SEC)
+    return outcome.data if outcome.status == "ok" else None
 
 
 def ai_engine_info() -> dict[str, Any]:
-    if os.environ.get("GEMINI_API_KEY", "").strip():
-        return {"engine": "gemini", "label": f"Gemini ({os.environ.get('GEMINI_MODEL', 'gemini-2.5-flash').strip()}) + local fallback", "external_ai": True}
-    if os.environ.get("AI_API_KEY", "").strip():
-        return {"engine": "openai-compatible", "label": f"LLM ({os.environ.get('AI_MODEL', 'gpt-4o-mini').strip()}) + local fallback", "external_ai": True}
-    return {"engine": "local-smart", "label": "Fast built-in sorter (100% free, private, no API key)", "external_ai": False}
+    slots = _build_ai_slots()
+    if not slots:
+        return {
+            "engine": "local-smart",
+            "label": "Fast built-in sorter (100% free, private, no API key)",
+            "external_ai": False,
+            "slots": [],
+        }
+    now = time.monotonic()
+    primary = slots[0]
+    slot_meta = [
+        {
+            "provider": s.provider,
+            "keySlot": s.key_id,
+            "model": s.model,
+            "coolingDown": bool(_is_slot_cooling_down(s, now)),
+        }
+        for s in slots
+    ]
+    fallback_count = max(0, len(slots) - 1)
+    extra = f" + {fallback_count} fallback(s)" if fallback_count else ""
+    prefix = "Gemini" if primary.provider == "gemini" else f"LLM ({primary.provider})"
+    return {
+        "engine": primary.provider,
+        "label": f"{prefix} ({primary.model}){extra} + local fallback",
+        "external_ai": True,
+        "slots": slot_meta,
+    }
 
 
 def classify_file(
@@ -874,13 +1710,14 @@ def classify_file(
         + (f"Content excerpt:\n\"\"\"\n{excerpt[:6000]}\n\"\"\"" if excerpt else "Content excerpt: (none extractable)")
     )
 
-    llm_out = _call_optional_gemini(system, prompt, image_data_url)
-    engine = "gemini"
-    if llm_out is None:
-        llm_out = _call_optional_openai_compat(system, prompt, image_data_url)
-        engine = "openai-compatible"
+    slot, llm_out, meta = _run_with_fallback(
+        system,
+        prompt,
+        image_data_url,
+        validator=lambda obj: bool(str(obj.get("folder", "")).strip()),
+    )
 
-    if isinstance(llm_out, dict) and str(llm_out.get("folder", "")).strip():
+    if slot is not None and isinstance(llm_out, dict):
         fname = _clean_folder_name(llm_out.get("folder", "Unsorted"))
         is_new = fname.lower() not in existing_names
         if not is_new:
@@ -902,10 +1739,13 @@ def classify_file(
             "tags": [t for t in tags if t],
             "reason": str(llm_out.get("reason", "")).strip()[:240],
             "confidence": round(conf, 2),
-            "engine": engine,
+            "engine": slot.provider,
+            **meta,
         }
 
-    return _classify_local(file_name, mime_type, size, excerpt, folders)
+    local_res = _classify_local(file_name, mime_type, size, excerpt, folders)
+    local_res.update(meta)
+    return local_res
 
 
 def summarize_file(
@@ -927,13 +1767,14 @@ def summarize_file(
         f"File name: {file_name}\nType: {mime_type}\n\n"
         + (f"Content:\n\"\"\"\n{excerpt[:10000]}\n\"\"\"" if excerpt else "Content: (not extractable as text)")
     )
-    llm_out = _call_optional_gemini(system, prompt, image_data_url)
-    engine = "gemini"
-    if llm_out is None:
-        llm_out = _call_optional_openai_compat(system, prompt, image_data_url)
-        engine = "openai-compatible"
+    slot, llm_out, meta = _run_with_fallback(
+        system,
+        prompt,
+        image_data_url,
+        validator=lambda obj: bool(str(obj.get("summary", "")).strip()),
+    )
 
-    if isinstance(llm_out, dict) and str(llm_out.get("summary", "")).strip():
+    if slot is not None and isinstance(llm_out, dict):
         raw_kps = llm_out.get("keyPoints")
         raw_tags = llm_out.get("tags")
         kps = [_truncate_words(str(x).strip(), 90) for x in (raw_kps if isinstance(raw_kps, list) else []) if str(x).strip()][:5]
@@ -942,8 +1783,9 @@ def summarize_file(
             "summary": _truncate_words(str(llm_out["summary"]).strip(), 320),
             "keyPoints": kps,
             "tags": [t for t in tags if t],
-            "engine": engine,
+            "engine": slot.provider,
+            **meta,
         }
 
     summary, kps, tags = _extractive_summary(file_name, mime_type, excerpt, max_summary_len=320)
-    return {"summary": summary, "keyPoints": kps, "tags": tags, "engine": "local-smart"}
+    return {"summary": summary, "keyPoints": kps, "tags": tags, "engine": "local-smart", **meta}
