@@ -622,18 +622,34 @@ def cmd_sort(args: argparse.Namespace) -> dict[str, Any]:
         for d in sorted(root.iterdir())
         if d.is_dir() and not d.name.startswith(".")
     ]
+    use_ai = bool(getattr(args, "use_ai", False))
+    enable_ocr = bool(getattr(args, "ocr", True))
+    ai_ready = use_ai and ai_sorter.has_external_ai()
     results: list[dict[str, Any]] = []
     for f in candidates:
         mime = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
         sz = f.stat().st_size
         excerpt = ""
+        image_data_url: str | None = None
         if f.suffix.lower() != ".locked" and sz <= 25 * 1024 * 1024:
             try:
-                ext_info = ai_sorter.extract_file_content(f.name, mime, f.read_bytes(), max_chars=6000, include_image_data_url=False)
+                ext_info = ai_sorter.extract_file_content(
+                    f.name,
+                    mime,
+                    f.read_bytes(),
+                    max_chars=6000,
+                    include_image_data_url=ai_ready,
+                    include_ocr=enable_ocr,
+                )
                 excerpt = ext_info.get("excerpt", "")
+                image_data_url = ext_info.get("image_data_url")
             except Exception:
                 excerpt = ""
-        decision = ai_sorter._classify_local(f.name, mime, sz, excerpt, folder_hints)
+                image_data_url = None
+        if ai_ready:
+            decision = ai_sorter.classify_file(f.name, mime, sz, excerpt, folder_hints, image_data_url=image_data_url)
+        else:
+            decision = ai_sorter._classify_local(f.name, mime, sz, excerpt, folder_hints)
         folder_name = re.sub(r'[\\/:*?"<>|]+', "-", str(decision.get("folder") or "Unsorted")).strip(" .") or "Unsorted"
         if not any(h["name"].lower() == folder_name.lower() for h in folder_hints):
             folder_hints.append({"name": folder_name, "description": str(decision.get("folderDescription") or "")})
@@ -650,6 +666,9 @@ def cmd_sort(args: argparse.Namespace) -> dict[str, Any]:
             "destination": str(dst_path),
             "reason": str(decision.get("reason") or ""),
             "confidence": float(decision.get("confidence") or 0.0),
+            "summary": str(decision.get("summary") or ""),
+            "tags": list(decision.get("tags") or []),
+            "engine": str(decision.get("engine") or "local-smart"),
         })
     return {"ok": True, "command": "sort", "dry_run": bool(args.dry_run), "items": results}
 
@@ -767,10 +786,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dl.add_argument("--json", action="store_true")
     p_dl.set_defaults(func=cmd_digilocker_check)
 
-    p_sort = sub.add_parser("sort", help="Locally auto-sort a folder into topic subfolders (zero network).")
+    p_sort = sub.add_parser("sort", help="Locally auto-sort a folder into topic subfolders (zero network by default).")
     p_sort.add_argument("folder", help="Folder to sort.")
     p_sort.add_argument("--dry-run", action="store_true", help="Preview moves without modifying files.")
     p_sort.add_argument("--recursive", action="store_true")
+    p_sort.add_argument("--use-ai", action="store_true", help="Use GEMINI_API_KEY/AI_API_KEY classifier when configured.")
+    p_sort.add_argument("--ocr", action=argparse.BooleanOptionalAction, default=True, help="Use offline Windows OCR on images when sorting.")
     p_sort.add_argument("--json", action="store_true")
     p_sort.set_defaults(func=cmd_sort)
 

@@ -313,11 +313,13 @@ def sort_folder(
     folder: str,
     dry_run: bool = True,
     recursive: bool = False,
+    use_ai: bool = False,
+    ocr: bool = True,
 ) -> dict[str, Any]:
-    """Locally auto-sort a folder into topic subfolders (zero network). Defaults to dry_run=True."""
+    """Locally auto-sort a folder into topic subfolders (uses offline Windows OCR by default). Defaults to dry_run=True."""
     _check_path_allowed(folder)
     _check_tree_no_symlink_escape(folder, recursive=recursive)
-    args = _ns(command="sort", folder=folder, dry_run=dry_run, recursive=recursive)
+    args = _ns(command="sort", folder=folder, dry_run=dry_run, recursive=recursive, use_ai=use_ai, ocr=ocr)
     return filelock_cli.cmd_sort(args)
 
 
